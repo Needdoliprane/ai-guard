@@ -41,6 +41,11 @@ import type {
   EphemeralSandboxViewV1,
 } from "../ephemeral-sandboxes-model.ts";
 import { EphemeralSandboxesPanel } from "../components/EphemeralSandboxesPanel.tsx";
+import {
+  collectDataWorkspaceOptions,
+  formatDataWorkspaceLabel,
+  type DataWorkspaceOption,
+} from "../data-workspace-display.ts";
 import { can } from "../access-model.ts";
 import {
   SESSION_PREPARE_TTL_MS,
@@ -197,6 +202,11 @@ export function SessionsView({
   const [wsKillReason, setWsKillReason] = useState("");
   const [wsKillRemoveVolume, setWsKillRemoveVolume] = useState(false);
   const [wsInspectTarget, setWsInspectTarget] = useState<PersistentWorkspaceRecordV1 | null>(null);
+  const [wsDataWorkspaceFilter, setWsDataWorkspaceFilter] = useState<string>("all");
+  const [dwsKillTarget, setDwsKillTarget] = useState<DataWorkspaceOption | null>(null);
+  const [dwsKillReason, setDwsKillReason] = useState("");
+  const [dwsKillRemoveVolumes, setDwsKillRemoveVolumes] = useState(false);
+  const [dwsKillBusy, setDwsKillBusy] = useState(false);
 
   // Mode 2 Ephemeral Sandboxes & Isolation Proofs state
   const [ephemeralSandboxes, setEphemeralSandboxes] = useState<EphemeralSandboxListResponseV1 | null>(null);
@@ -471,6 +481,36 @@ export function SessionsView({
       }
     } finally {
       setWorkspaceBusy(target.workspace_id, false);
+    }
+  };
+
+  const handleDataWorkspaceKillConfirm = async () => {
+    if (!dwsKillTarget || dwsKillBusy) return;
+    const target = dwsKillTarget;
+    setDwsKillBusy(true);
+    try {
+      const resp = await api.killDataWorkspace(
+        target.id,
+        dwsKillReason || "dashboard_data_workspace_kill_switch",
+        dwsKillRemoveVolumes,
+      );
+      toast.success(
+        locale === "fr"
+          ? `Kill-Switch activé sur « ${target.label} » (${resp.killed_persistent_workspace_ids.length} atelier(s), ${resp.revoked_mission_ids.length} run(s), ${resp.ui_sessions_revoked} session(s) UI révoquée(s)).`
+          : `Kill-Switch activated on "${target.label}" (${resp.killed_persistent_workspace_ids.length} workspace(s), ${resp.revoked_mission_ids.length} run(s), ${resp.ui_sessions_revoked} UI session(s) revoked).`,
+      );
+      setDwsKillTarget(null);
+      setDwsKillReason("");
+      setDwsKillRemoveVolumes(false);
+      await loadTargetsAndSessions();
+    } catch (err) {
+      if (!(err instanceof HumanSuperseded)) {
+        setDwsKillTarget(null);
+        toast.error(err instanceof Error ? err.message : String(err));
+        await loadTargetsAndSessions();
+      }
+    } finally {
+      setDwsKillBusy(false);
     }
   };
 
@@ -816,6 +856,11 @@ export function SessionsView({
         locale={locale}
         onRefresh={() => void loadTargetsAndSessions()}
         onKill={handleEphemeralSandboxKill}
+        onKillDataWorkspace={(opt) => {
+          setDwsKillTarget(opt);
+          setDwsKillReason("");
+          setDwsKillRemoveVolumes(false);
+        }}
         onNavigateApprovals={onNavigate ? () => onNavigate("approvals") : undefined}
       />
 
@@ -1679,7 +1724,14 @@ export function SessionsView({
           </Button>
         </div>
       ) : null}
-      {unleashWorkspaces.length > 0 ? (
+      {unleashWorkspaces.length > 0 ? (() => {
+        const wsOptions = collectDataWorkspaceOptions(unleashWorkspaces, locale);
+        const selectedWsOption = wsOptions.find((opt) => opt.id === wsDataWorkspaceFilter) ?? null;
+        const visibleWorkspaces =
+          wsDataWorkspaceFilter === "all"
+            ? unleashWorkspaces
+            : unleashWorkspaces.filter((ws) => ws.data_workspace_id === wsDataWorkspaceFilter);
+        return (
         <Card data-testid="persistent-unleash-workspaces-card">
           <CardHeader
             title={
@@ -1694,11 +1746,65 @@ export function SessionsView({
             }
             action={
               <Badge tone="indigo">
-                {unleashWorkspaces.filter((ws) => ws.state === "RUNNING").length} /{" "}
-                {unleashWorkspaces.length} {locale === "fr" ? "actif(s)" : "running"}
+                {visibleWorkspaces.filter((ws) => ws.state === "RUNNING").length} /{" "}
+                {visibleWorkspaces.length} {locale === "fr" ? "actif(s)" : "running"}
               </Badge>
             }
           />
+          {wsOptions.length > 0 ? (
+            <div
+              className="mx-5 mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg)]/60 px-3 py-2"
+              data-testid="pw-data-workspace-filter-bar"
+            >
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
+                  {locale === "fr" ? "Workspace :" : "Workspace:"}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setWsDataWorkspaceFilter("all")}
+                  className={cn(
+                    "rounded-full border px-2.5 py-0.5 text-xs font-medium cursor-pointer transition-colors",
+                    wsDataWorkspaceFilter === "all"
+                      ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-ink)]"
+                      : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:text-[var(--ink)]",
+                  )}
+                >
+                  {locale === "fr" ? "Tous" : "All"}
+                </button>
+                {wsOptions.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setWsDataWorkspaceFilter(opt.id)}
+                    className={cn(
+                      "rounded-full border px-2.5 py-0.5 text-xs font-medium cursor-pointer transition-colors",
+                      wsDataWorkspaceFilter === opt.id
+                        ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-ink)]"
+                        : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:text-[var(--ink)]",
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              {selectedWsOption ? (
+                <Button
+                  variant="danger"
+                  size="sm"
+                  data-testid="pw-data-workspace-kill-switch-btn"
+                  onClick={() => {
+                    setDwsKillTarget(selectedWsOption);
+                    setDwsKillReason("");
+                    setDwsKillRemoveVolumes(false);
+                  }}
+                >
+                  <OctagonX className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{`Kill-Switch · ${selectedWsOption.label}`}</span>
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
           <div className="overflow-x-auto">
             <table className="ag-table ag-table-stack">
               <thead>
@@ -1712,14 +1818,26 @@ export function SessionsView({
                 </tr>
               </thead>
               <tbody>
-                {unleashWorkspaces.map((ws) => {
+                {visibleWorkspaces.map((ws) => {
                   const busy = wsReadFailed || wsBusyIds.has(ws.workspace_id);
                   const canPause = ws.state === "RUNNING";
                   const canKill = ws.state !== "KILLED";
+                  const dataWsLabel = formatDataWorkspaceLabel(
+                    ws.data_workspace_slug,
+                    ws.data_workspace_id,
+                    locale,
+                  );
                   return (
                     <tr key={ws.workspace_id} data-testid={`pw-row-${ws.workspace_id}`}>
                       <td data-label="Workspace">
-                        <div className="font-medium text-[var(--ink)]">{ws.label}</div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium text-[var(--ink)]">{ws.label}</span>
+                          {dataWsLabel ? (
+                            <Badge tone="indigo" data-testid="persistent-workspace-data-badge">
+                              {dataWsLabel}
+                            </Badge>
+                          ) : null}
+                        </div>
                         <div className="text-xs text-[var(--ink-muted)]">
                           {locale === "fr" ? `Génération #${ws.generation}` : `Generation #${ws.generation}`}
                           {ws.latest_checkpoint_sha256
@@ -1803,7 +1921,8 @@ export function SessionsView({
             </table>
           </div>
         </Card>
-      ) : null}
+        );
+      })() : null}
 
       {/* Structured Inspection Drawer for Persistent Sessions */}
       <InspectionDrawer
@@ -1940,6 +2059,57 @@ export function SessionsView({
             {locale === "fr"
               ? "Supprimer définitivement le volume persistant /workspace"
               : "Permanently delete the persistent /workspace volume"}
+          </label>
+        </div>
+      </ConfirmDialog>
+
+      <ConfirmDialog
+        open={dwsKillTarget !== null}
+        onClose={() => setDwsKillTarget(null)}
+        onConfirm={() => void handleDataWorkspaceKillConfirm()}
+        loading={dwsKillBusy}
+        dataTestId="dws-kill-dialog"
+        title={
+          locale === "fr"
+            ? `Kill-Switch Workspace — ${dwsKillTarget?.label ?? ""}`
+            : `Workspace Kill-Switch — ${dwsKillTarget?.label ?? ""}`
+        }
+        body={
+          locale === "fr"
+            ? "Révoque immédiatement tous les ateliers persistants, WebSockets/SSE actifs et runs éphémères de ce workspace métier sans affecter les autres workspaces du tenant."
+            : "Immediately revokes all persistent workspaces, active WebSockets/SSE streams, and ephemeral runs in this business workspace without affecting sibling workspaces in the tenant."
+        }
+        confirmLabel={t("emergencyStopAction")}
+        confirmVariant="danger"
+      >
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <label htmlFor="dws-kill-reason" className="block text-xs font-semibold text-[var(--ink)]">
+              {t("decisionReasonLabel")}
+            </label>
+            <input
+              id="dws-kill-reason"
+              type="text"
+              maxLength={256}
+              value={dwsKillReason}
+              onChange={(e) => setDwsKillReason(e.target.value)}
+              data-testid="dws-kill-reason-input"
+              placeholder={
+                locale === "fr" ? "Motif du Kill-Switch workspace…" : "Reason for workspace Kill-Switch…"
+              }
+              className="h-9 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg)] px-3 text-sm text-[var(--ink)]"
+            />
+          </div>
+          <label className="flex items-center gap-2 text-xs text-[var(--ink-secondary)]">
+            <input
+              type="checkbox"
+              checked={dwsKillRemoveVolumes}
+              onChange={(e) => setDwsKillRemoveVolumes(e.target.checked)}
+              data-testid="dws-kill-remove-volumes"
+            />
+            {locale === "fr"
+              ? "Supprimer définitivement les volumes persistants /workspace de ce workspace"
+              : "Permanently delete persistent /workspace volumes for this workspace"}
           </label>
         </div>
       </ConfirmDialog>

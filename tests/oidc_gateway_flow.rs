@@ -108,6 +108,7 @@ impl Fixture {
                 revision: "mapping-1".into(),
                 default_capabilities: BTreeSet::from([HumanCapabilityV1::ReadMetadata]),
                 rules: vec![],
+                ..Default::default()
             },
         };
         let router = Self::router_with_ca(&store, &audit, &config, ca_bundle_pem.clone());

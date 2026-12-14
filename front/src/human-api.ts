@@ -76,10 +76,12 @@ import {
   type EphemeralSandboxViewV1,
 } from "./ephemeral-sandboxes-model.ts";
 import {
+  parseDataWorkspaceKillSwitchResponse,
   parsePersistentWorkspaceDeleteResponse,
   parsePersistentWorkspaceList,
   parsePersistentWorkspaceRecord,
   persistentWorkspaceUrls,
+  type DataWorkspaceKillSwitchResponseV1,
   type PersistentWorkspaceDeleteResponseV1,
   type PersistentWorkspaceRecordV1,
 } from "./persistent-workspaces-model.ts";
@@ -292,7 +294,7 @@ export class HumanApiClient {
       !(body === undefined && /^\/api\/v1\/human\/owned\/sessions\/[0-9a-f-]{36}\/conversation$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/owned\/sessions\/messages\/[0-9a-f-]{36}$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/guard\/telemetry\?window=(?:1h|6h|24h|7d)$/.test(path)) &&
-      !(body === undefined && /^\/api\/v1\/human\/approvals$/.test(path)) &&
+      !(body === undefined && /^\/api\/v1\/human\/approvals(?:\?data_workspace_id=[0-9a-f-]{36})?$/.test(path)) &&
       !(body !== undefined && (() => {
         const m = /^\/api\/v1\/human\/approvals\/([^/#?]+)\/decide$/.exec(path);
         if (!m || !m[1]) return false;
@@ -302,10 +304,11 @@ export class HumanApiClient {
       !(body !== undefined && /^\/api\/v1\/egress\/policies\/(?:inspect|replace|revoke)$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/capabilities$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/policy\/(?:simulate|explain)$/.test(path)) &&
-      !(body === undefined && path === ephemeralSandboxUrls.list()) &&
+      !(body === undefined && /^\/api\/v1\/human\/ephemeral-sandboxes(?:\?data_workspace_id=[0-9a-f-]{36})?$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/ephemeral-sandboxes\/[0-9a-f-]{36}\/kill$/.test(path)) &&
-      !(body === undefined && path === persistentWorkspaceUrls.list()) &&
+      !(body === undefined && /^\/api\/v1\/human\/persistent-workspaces(?:\?data_workspace_id=[0-9a-f-]{36})?$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/persistent-workspaces\/[0-9a-f-]{36}\/(?:pause|kill)$/.test(path)) &&
+      !(body !== undefined && /^\/api\/v1\/human\/data-workspaces\/[0-9a-f-]{36}\/kill-switch$/.test(path)) &&
       !/^\/api\/v1\/human\/persistent-sessions$/.test(path) &&
       !(body === undefined && /^\/api\/v1\/human\/persistent-sessions\/[0-9a-f-]{36}$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/persistent-sessions\/[0-9a-f-]{36}\/(?:exec|checkpoint|detach|attach|stop|revoke)$/.test(path))) throw new HumanContractError();
@@ -917,6 +920,30 @@ export class HumanApiClient {
     if (receipt.workspace_id !== workspaceId || receipt.state !== "KILLED" || receipt.volume_removed !== removeVolume) {
       throw new HumanContractError();
     }
+    return receipt;
+  }
+  /** Trigger an immediate Kill-Switch scoped to one business/data workspace (ovpt.workspaces.v1). */
+  async killDataWorkspace(
+    dataWorkspaceId: string,
+    reason: string,
+    removeVolumes = false,
+    signal?: AbortSignal,
+  ): Promise<DataWorkspaceKillSwitchResponseV1> {
+    const snapshot = this.#snapshot(true);
+    const text = JSON.stringify({
+      reason: reason.trim() || "dashboard_data_workspace_kill_switch",
+      remove_volumes: removeVolumes,
+    });
+    const response = await this.#request(
+      persistentWorkspaceUrls.killDataWorkspace(dataWorkspaceId),
+      snapshot,
+      signal,
+      false,
+      text,
+    );
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    const receipt = this.#finishRead(parseDataWorkspaceKillSwitchResponse(body.value), snapshot, signal);
+    if (receipt.data_workspace_id !== dataWorkspaceId) throw new HumanContractError();
     return receipt;
   }
   /** List Mode 2 ephemeral sandboxes & real-time isolation proofs for the authenticated tenant. */

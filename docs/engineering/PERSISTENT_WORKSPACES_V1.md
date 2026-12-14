@@ -148,7 +148,8 @@ Where `key` is the 32-byte key mounted read-only (`0400`) at `/run/secrets/ui-pr
 - `GET /api/v1/human/persistent-workspaces` — returns workspaces scoped to the authenticated human's tenant (filtered to `owner_principal_id` in personal mode; full tenant in `Administration` mode; empty list when Mode 2 is inactive).
 - `POST /api/v1/human/persistent-workspaces/{workspace_id}/pause` — pauses a running workspace (requires `StopSession` or `Administration`, re-verifies active context before mutating).
 - `POST /api/v1/human/persistent-workspaces/{workspace_id}/kill` — activates live Kill-Switch (revokes UI sessions/WebSockets and destroys container/Pod).
+- `POST /api/v1/human/data-workspaces/{data_workspace_id}/kill-switch` — activates a live Kill-Switch scoped to one business/data workspace `(tenant_id, data_workspace_id)` (`ovpt.workspaces.v1`), immediately revoking its persistent ateliers, WebSockets/SSE, and ephemeral runs without affecting sibling workspaces of the same tenant.
 
 The dashboard confirms an emergency stop only when the receipt identifies the requested workspace, reports `KILLED` and matches the volume removal choice. A conflicting receipt leaves the outcome unconfirmed.
 
-Le tableau de bord confirme un arrêt d’urgence uniquement si le reçu désigne l’espace demandé, indique `KILLED` et respecte le choix de suppression du volume. Un reçu contradictoire laisse le résultat incertain.
+Le tableau de bord confirme un arrêt d’urgence uniquement si le reçu désigne l’espace demandé, indique `KILLED` et respecte le choix de suppression du volume. Un reçu contradictoire laisse le résultat incertain. En mode local open-source (aucun `data_workspace_id` présent), aucun filtre ni bouton Kill-Switch par workspace métier n'est affiché afin de préserver une interface épurée.

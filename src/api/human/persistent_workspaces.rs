@@ -14,9 +14,12 @@
 //!   `KillSwitchCoordinator` so live WebSockets/SSE drop immediately.
 
 use super::*;
-use crate::aifm::persistent_workspaces::{
-    KillPersistentWorkspaceRequestV1, PERSISTENT_WORKSPACE_SCHEMA_V1,
-    PersistentWorkspaceActionRequestV1, PersistentWorkspaceListResponseV1,
+use crate::aifm::{
+    DataWorkspaceKillSwitchRequestV1, DataWorkspaceKillSwitchResponseV1,
+    persistent_workspaces::{
+        KillPersistentWorkspaceRequestV1, PERSISTENT_WORKSPACE_SCHEMA_V1,
+        PersistentWorkspaceActionRequestV1, PersistentWorkspaceListResponseV1,
+    },
 };
 use uuid::Uuid;
 
@@ -25,6 +28,8 @@ pub(crate) const PERSISTENT_WORKSPACE_PAUSE_ROUTE: &str =
     "/human/persistent-workspaces/{workspace_id}/pause";
 pub(crate) const PERSISTENT_WORKSPACE_KILL_ROUTE: &str =
     "/human/persistent-workspaces/{workspace_id}/kill";
+pub(crate) const DATA_WORKSPACE_KILL_SWITCH_ROUTE: &str =
+    "/human/data-workspaces/{data_workspace_id}/kill-switch";
 
 const CONTROL_BODY_MAX_BYTES: usize = 4 * 1024;
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -36,6 +41,7 @@ pub(in crate::api) fn is_persistent_workspace_human_template(template: &str) -> 
             PERSISTENT_WORKSPACES_ROUTE
                 | PERSISTENT_WORKSPACE_PAUSE_ROUTE
                 | PERSISTENT_WORKSPACE_KILL_ROUTE
+                | DATA_WORKSPACE_KILL_SWITCH_ROUTE
         )
     )
 }
@@ -51,6 +57,11 @@ pub(in crate::api) fn routes() -> Router<GatewayState> {
         .route(
             PERSISTENT_WORKSPACE_KILL_ROUTE,
             post(kill_workspace)
+                .layer(axum::extract::DefaultBodyLimit::max(CONTROL_BODY_MAX_BYTES)),
+        )
+        .route(
+            DATA_WORKSPACE_KILL_SWITCH_ROUTE,
+            post(kill_data_workspace)
                 .layer(axum::extract::DefaultBodyLimit::max(CONTROL_BODY_MAX_BYTES)),
         )
 }
@@ -229,12 +240,15 @@ async fn list_workspaces(
     headers: HeaderMap,
     request_uri: axum::http::Uri,
 ) -> ApiResult<Json<PersistentWorkspaceListResponseV1>> {
-    if request_uri.query().is_some() {
+    let requested_dws = parse_optional_data_workspace_query(&request_uri)?;
+    if let (Some(req_dws), Some(allowed)) = (requested_dws, proof.authorized_data_workspaces())
+        && !allowed.allows_workspace_id(req_dws)
+    {
         return Err(failure(
-            StatusCode::BAD_REQUEST,
-            "invalid_request",
-            "Unexpected query parameters.",
-            "retry",
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            "You are not authorized to inspect persistent workspaces for this workspace.",
+            "review_permissions",
         ));
     }
     let (_context, caller) = resolve_caller(&state, &proof, &headers, false).await?;
@@ -256,8 +270,12 @@ async fn list_workspaces(
     } else {
         Some(caller.principal_id)
     };
-    let resp = tokio::task::spawn_blocking(move || {
-        service.list_persistent_workspaces_for_human(tenant_uuid, owner_filter.as_deref())
+    let mut resp = tokio::task::spawn_blocking(move || {
+        service.list_persistent_workspaces_for_human_scoped(
+            tenant_uuid,
+            owner_filter.as_deref(),
+            requested_dws,
+        )
     })
     .await
     .map_err(|_| {
@@ -269,6 +287,11 @@ async fn list_workspaces(
         )
     })?
     .map_err(map_aifm_error)?;
+    if let Some(allowed) = proof.authorized_data_workspaces() {
+        resp.items.retain(|item| {
+            allowed.allows(item.data_workspace_id, item.data_workspace_slug.as_deref())
+        });
+    }
     Ok(Json(resp))
 }
 
@@ -389,4 +412,74 @@ async fn kill_workspace(
     })?
     .map_err(map_aifm_error)?;
     Ok(Json(resp))
+}
+
+async fn kill_data_workspace(
+    proof: VerifiedHuman,
+    State(state): State<GatewayState>,
+    Path(data_workspace_raw): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> ApiResult<Json<DataWorkspaceKillSwitchResponseV1>> {
+    let data_workspace_id = parse_workspace_id(&data_workspace_raw)?;
+    let (context, caller) = resolve_caller(&state, &proof, &headers, true).await?;
+    if !caller.is_admin
+        && let Some(allowed) = proof.authorized_data_workspaces()
+        && !allowed.allows_workspace_id(data_workspace_id)
+    {
+        return Err(failure(
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            "You are not authorized to trigger Kill-Switch for this workspace.",
+            "review_permissions",
+        ));
+    }
+    let req: DataWorkspaceKillSwitchRequestV1 = read_optional_json(body).await?;
+    let Some(service) = state.aifm.as_ref().cloned() else {
+        return Err(failure(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Mode 2 workspaces are not active on this gateway.",
+            "none",
+        ));
+    };
+    let Ok(tenant_uuid) = Uuid::parse_str(&caller.tenant_id) else {
+        return Err(failure(
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            "Tenant is not bound to this workspace installation.",
+            "review_permissions",
+        ));
+    };
+    if service.tenant_id() != tenant_uuid {
+        return Err(failure(
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            "Tenant is not bound to this workspace installation.",
+            "review_permissions",
+        ));
+    }
+    // PNC-G4: verify active human context BEFORE mutating.
+    verify_still_active(&state, &proof, &headers, &context).await?;
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .unwrap_or("dashboard_data_workspace_kill_switch")
+        .to_owned();
+    let revocation_id = format!("human-dws-ks-{}", Uuid::new_v4());
+    let ks = Arc::clone(state.kill_switch());
+    let report = service
+        .kill_switch_revoke_data_workspace(
+            data_workspace_id,
+            &revocation_id,
+            &caller.principal_id,
+            &reason,
+            req.remove_volumes,
+            &ks,
+        )
+        .await
+        .map_err(map_aifm_error)?;
+    Ok(Json(report))
 }

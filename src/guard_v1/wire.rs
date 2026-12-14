@@ -430,6 +430,10 @@ pub struct SubjectV1_1 {
     pub role_id: Option<String>,
     #[serde(default)]
     pub role_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_slug: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1302,6 +1306,7 @@ pub fn validate_revocation_subject(
         "skill_version" => "skill:",
         "control_plane" => "control_plane:",
         "mission" => "mission:",
+        "data_workspace" => "data_workspace:",
         "tenant" => "tenant:",
         _ => {
             return Err(WireValidationError::InvalidRequest(
@@ -1318,6 +1323,15 @@ pub fn validate_revocation_subject(
     if rest.trim().is_empty() {
         return Err(WireValidationError::InvalidRequest(
             "subject_key identifier suffix is empty",
+        ));
+    }
+    if subject_kind == "data_workspace"
+        && !uuid::Uuid::parse_str(rest)
+            .ok()
+            .is_some_and(|u| !u.is_nil() && u.to_string() == rest)
+    {
+        return Err(WireValidationError::InvalidRequest(
+            "data_workspace subject_key must be data_workspace:<canonical-non-nil-uuid>",
         ));
     }
     if matches!(subject_kind, "role_version" | "skill_version") {

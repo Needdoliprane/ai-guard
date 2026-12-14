@@ -140,6 +140,10 @@ pub struct HumanEventMetadataV1 {
     pub actor_display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_slug: Option<String>,
     pub decision: Option<crate::model::Outcome>,
 }
 

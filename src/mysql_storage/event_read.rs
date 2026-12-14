@@ -58,6 +58,9 @@ impl<'q> Selection<'q> {
             || q.project_id
                 .as_ref()
                 .is_some_and(|id| e.project_id.as_ref() != Some(id))
+            || q.data_workspace_id.as_deref().is_some_and(|id| {
+                e.data.get("data_workspace_id").and_then(|v| v.as_str()) != Some(id)
+            })
             || q.kind.as_ref().is_some_and(|kind| &e.kind != kind)
             || q.decision.as_deref().is_some_and(|outcome| {
                 e.decision.as_ref().map(|d| d.outcome.as_str()) != Some(outcome)
@@ -111,4 +114,51 @@ fn query_millis(raw: &str, time: DateTime<FixedOffset>) -> Option<i64> {
     // Round to milliseconds with the same per-second clamp as julianday.
     let ms = ((time.timestamp_subsec_nanos() + 500_000) / 1_000_000).min(999);
     Some(time.timestamp() * 1000 + i64::from(ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Event;
+    use serde_json::json;
+
+    #[test]
+    fn mysql_event_selection_filters_by_data_workspace_id() {
+        let ws_b = uuid::Uuid::new_v4().to_string();
+        let ws_d = uuid::Uuid::new_v4().to_string();
+
+        let mut ev_b = Event::new("control.guard_v1.evaluate");
+        ev_b.data = json!({ "data_workspace_id": ws_b, "data_workspace_slug": "juridique-b" });
+        let stored_b = StoredEvent {
+            seq: 1,
+            received_at: "2026-12-14T00:00:00Z".into(),
+            prev_hash: "0".repeat(64),
+            hash: "a".repeat(64),
+            event: ev_b,
+        };
+        let payload_b = serde_json::to_string(&stored_b.event).unwrap();
+
+        let mut ev_d = Event::new("control.guard_v1.evaluate");
+        ev_d.data = json!({ "data_workspace_id": ws_d, "data_workspace_slug": "finance-d" });
+        let stored_d = StoredEvent {
+            seq: 2,
+            received_at: "2026-12-14T00:00:01Z".into(),
+            prev_hash: "a".repeat(64),
+            hash: "b".repeat(64),
+            event: ev_d,
+        };
+        let payload_d = serde_json::to_string(&stored_d.event).unwrap();
+
+        let query = EventQuery {
+            data_workspace_id: Some(ws_b.clone()),
+            ..EventQuery::default()
+        };
+        let mut sel = Selection::new(&query).unwrap();
+        sel.inspect(&stored_b, &payload_b).unwrap();
+        sel.inspect(&stored_d, &payload_d).unwrap();
+        let matched = sel.into_events();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].seq, 1);
+        assert_eq!(matched[0].event.data["data_workspace_id"], json!(ws_b));
+    }
 }

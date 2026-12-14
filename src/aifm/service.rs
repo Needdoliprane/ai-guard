@@ -10,7 +10,8 @@ use crate::{
             AifmAuthenticator, AifmMachineCredentialConfig, AifmMachineIdentity, AifmMachineRole,
         },
         model::{
-            AifmErrorCodeV1, AifmErrorEnvelopeV1, EPHEMERAL_SANDBOX_LIST_V1,
+            AifmErrorCodeV1, AifmErrorEnvelopeV1, DATA_WORKSPACE_KILL_SWITCH_V1,
+            DataWorkspaceKillSwitchResponseV1, DataWorkspaceQuotaV1, EPHEMERAL_SANDBOX_LIST_V1,
             EphemeralSandboxIsolationV1, EphemeralSandboxListResponseV1, EphemeralSandboxViewV1,
             MISSION_CANCEL_REQUEST_V1, MISSION_REMOVE_REQUEST_V1, MissionAdmissionViewV1,
             MissionMutationRequestV1, MissionObservationV1, MissionOperationRequestV1,
@@ -314,6 +315,20 @@ pub struct AifmConfigV1 {
     /// Optional CDX-GUARD-002 persistent workspace runtime backend attached by `agentsandbox gateway`.
     #[serde(default)]
     pub persistent_workspaces: Option<PersistentWorkspaceBackendConfigV1>,
+    /// When `true`, Mode 2 ephemeral runs and persistent workspaces MUST bind an explicit
+    /// business `data_workspace_id` (`ovpt.workspaces.v1`). Default `false` for backward compatibility.
+    #[serde(default)]
+    pub require_data_workspace: bool,
+    /// Optional default active ephemeral-mission cap per `(tenant_id, data_workspace_id)`,
+    /// strictly bounded by global `max_active_missions`.
+    #[serde(default)]
+    pub max_active_missions_per_data_workspace: Option<u32>,
+    /// Optional default non-killed persistent workspace cap per `(tenant_id, data_workspace_id)`.
+    #[serde(default)]
+    pub max_persistent_workspaces_per_data_workspace: Option<u32>,
+    /// Optional per-`data_workspace_id` quota overrides (each bounded by global tenant caps).
+    #[serde(default)]
+    pub data_workspace_quotas: std::collections::BTreeMap<Uuid, DataWorkspaceQuotaV1>,
 }
 
 impl AifmConfigV1 {
@@ -342,6 +357,37 @@ impl AifmConfigV1 {
             (1..=1000).contains(&self.max_active_missions),
             "max_active_missions must be between 1 and 1000"
         );
+        if let Some(limit) = self.max_active_missions_per_data_workspace {
+            ensure!(
+                (1..=self.max_active_missions).contains(&limit),
+                "max_active_missions_per_data_workspace must be between 1 and max_active_missions"
+            );
+        }
+        if let Some(limit) = self.max_persistent_workspaces_per_data_workspace {
+            ensure!(
+                (1..=1000).contains(&limit),
+                "max_persistent_workspaces_per_data_workspace must be between 1 and 1000"
+            );
+        }
+        ensure!(
+            self.data_workspace_quotas.len() <= 256,
+            "data_workspace_quotas supports at most 256 explicit entries"
+        );
+        for (ws_id, quota) in &self.data_workspace_quotas {
+            ensure!(!ws_id.is_nil(), "data_workspace_quotas key cannot be nil");
+            if let Some(limit) = quota.max_active_missions {
+                ensure!(
+                    (1..=self.max_active_missions).contains(&limit),
+                    "per-workspace max_active_missions must be between 1 and global max_active_missions"
+                );
+            }
+            if let Some(limit) = quota.max_persistent_workspaces {
+                ensure!(
+                    (1..=1000).contains(&limit),
+                    "per-workspace max_persistent_workspaces must be between 1 and 1000"
+                );
+            }
+        }
         ensure!(
             (1..=300).contains(&self.policy_freshness_window_seconds),
             "policy_freshness_window_seconds must be between 1 and 300"
@@ -606,6 +652,14 @@ impl From<AifmStoreError> for AifmServiceError {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DataWorkspacePolicyConfigV1 {
+    pub require_data_workspace: bool,
+    pub max_active_missions_per_data_workspace: Option<u32>,
+    pub max_persistent_workspaces_per_data_workspace: Option<u32>,
+    pub data_workspace_quotas: std::collections::BTreeMap<Uuid, DataWorkspaceQuotaV1>,
+}
+
 pub struct AifmServiceRuntimeOptions {
     pub tenant_id: Uuid,
     pub installation_id: Uuid,
@@ -648,6 +702,7 @@ pub struct AifmService {
     warm_pool: std::sync::OnceLock<Arc<WarmPoolManager>>,
     egress_policy: std::sync::OnceLock<AifmServerEgressPolicyV1>,
     ui_proxy_origin: std::sync::OnceLock<String>,
+    data_workspace_policy: std::sync::OnceLock<DataWorkspacePolicyConfigV1>,
     state_dir: PathBuf,
     persistent_workspace_backend: std::sync::OnceLock<Arc<dyn PersistentWorkspaceBackend>>,
     workspace_transitions: Mutex<HashSet<Uuid>>,
@@ -757,6 +812,13 @@ impl AifmService {
             Arc::new(SystemClock),
             &effective_redactor,
         )?;
+        service.attach_data_workspace_policy(DataWorkspacePolicyConfigV1 {
+            require_data_workspace: config.require_data_workspace,
+            max_active_missions_per_data_workspace: config.max_active_missions_per_data_workspace,
+            max_persistent_workspaces_per_data_workspace: config
+                .max_persistent_workspaces_per_data_workspace,
+            data_workspace_quotas: config.data_workspace_quotas.clone(),
+        })?;
         if let Some(wp_cfg) = config.warm_pool {
             let wp_db = config.state_dir.join("aifm_warm_pool.sqlite");
             let mgr = WarmPoolManager::open_durable(&wp_db, wp_cfg)
@@ -1011,6 +1073,7 @@ impl AifmService {
             warm_pool: std::sync::OnceLock::new(),
             egress_policy: std::sync::OnceLock::new(),
             ui_proxy_origin: std::sync::OnceLock::new(),
+            data_workspace_policy: std::sync::OnceLock::new(),
             state_dir: state_dir.to_path_buf(),
             persistent_workspace_backend: std::sync::OnceLock::new(),
             workspace_transitions: Mutex::new(HashSet::new()),
@@ -1036,6 +1099,88 @@ impl AifmService {
         self.ui_proxy_origin
             .set(normalized)
             .map_err(|_| anyhow::anyhow!("AIFM ui_proxy_origin already attached"))
+    }
+
+    /// Attach business data-workspace scoping and per-workspace quota policy (`ovpt.workspaces.v1`).
+    pub fn attach_data_workspace_policy(&self, policy: DataWorkspacePolicyConfigV1) -> Result<()> {
+        if let Some(limit) = policy.max_active_missions_per_data_workspace {
+            ensure!(
+                (1..=self.max_active_missions).contains(&limit),
+                "max_active_missions_per_data_workspace out of bounds"
+            );
+        }
+        if let Some(limit) = policy.max_persistent_workspaces_per_data_workspace {
+            ensure!(
+                (1..=1000).contains(&limit),
+                "max_persistent_workspaces_per_data_workspace out of bounds"
+            );
+        }
+        for (ws_id, quota) in &policy.data_workspace_quotas {
+            ensure!(!ws_id.is_nil(), "data_workspace_quotas key cannot be nil");
+            if let Some(limit) = quota.max_active_missions {
+                ensure!(
+                    (1..=self.max_active_missions).contains(&limit),
+                    "per-workspace max_active_missions exceeds tenant quota"
+                );
+            }
+            if let Some(limit) = quota.max_persistent_workspaces {
+                ensure!(
+                    (1..=1000).contains(&limit),
+                    "per-workspace max_persistent_workspaces out of bounds"
+                );
+            }
+        }
+        self.data_workspace_policy
+            .set(policy)
+            .map_err(|_| anyhow::anyhow!("AIFM data workspace policy already attached"))
+    }
+
+    pub fn require_data_workspace(&self) -> bool {
+        self.data_workspace_policy
+            .get()
+            .is_some_and(|p| p.require_data_workspace)
+    }
+
+    fn verify_data_workspace_scope(
+        &self,
+        resource_ws: Option<Uuid>,
+        requested_ws: Option<Uuid>,
+    ) -> std::result::Result<(), AifmServiceError> {
+        if let Some(req_ws) = requested_ws {
+            if resource_ws != Some(req_ws) {
+                return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+            }
+        } else if self.require_data_workspace() && resource_ws.is_some() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        Ok(())
+    }
+
+    fn max_active_missions_for_data_workspace(
+        &self,
+        data_workspace_id: Option<Uuid>,
+    ) -> Option<u32> {
+        let ws = data_workspace_id?;
+        let policy = self.data_workspace_policy.get()?;
+        policy
+            .data_workspace_quotas
+            .get(&ws)
+            .and_then(|q| q.max_active_missions)
+            .or(policy.max_active_missions_per_data_workspace)
+            .map(|limit| limit.min(self.max_active_missions))
+    }
+
+    fn max_persistent_workspaces_for_data_workspace(
+        &self,
+        data_workspace_id: Option<Uuid>,
+    ) -> Option<u32> {
+        let ws = data_workspace_id?;
+        let policy = self.data_workspace_policy.get()?;
+        policy
+            .data_workspace_quotas
+            .get(&ws)
+            .and_then(|q| q.max_persistent_workspaces)
+            .or(policy.max_persistent_workspaces_per_data_workspace)
     }
 
     /// Return the configured dedicated `/ui-proxy/*` origin, if set.
@@ -1117,12 +1262,22 @@ impl AifmService {
         }
         req.validate()
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+        if self.require_data_workspace() && req.data_workspace_id.is_none() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+        }
         if let Some(req_tenant) = req.tenant_id
             && req_tenant != self.tenant_id
         {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         if self.store.is_tenant_revoked(self.tenant_id)? {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+        }
+        if let Some(dws_id) = req.data_workspace_id
+            && self
+                .store
+                .is_data_workspace_revoked(self.tenant_id, dws_id)?
+        {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
         // CDX-GUARD-002: Refuse workspace reservation fail-closed (503) if no runtime backend
@@ -1142,6 +1297,7 @@ impl AifmService {
             .to_owned();
         let proxy_hmac_key = generate_proxy_hmac_key()
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        let dws_quota = self.max_persistent_workspaces_for_data_workspace(req.data_workspace_id);
         let record = PersistentWorkspaceRecordV1 {
             schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
             workspace_id,
@@ -1172,9 +1328,17 @@ impl AifmService {
             expires_at: now.saturating_add(i64::try_from(req.ttl_secs).unwrap_or(604_800)),
             killed_at: None,
             kill_reason: None,
+            data_workspace_id: req.data_workspace_id,
+            data_workspace_slug: req.data_workspace_slug,
         };
         self.store
-            .create_persistent_workspace(&record, &proxy_hmac_key, &identity.credential_id, now)
+            .create_persistent_workspace(
+                &record,
+                &proxy_hmac_key,
+                &identity.credential_id,
+                dws_quota,
+                now,
+            )
             .map_err(AifmServiceError::from)
     }
 
@@ -1183,6 +1347,16 @@ impl AifmService {
         identity: &AifmMachineIdentity,
         path_installation_id: Uuid,
         owner_filter: Option<&str>,
+    ) -> std::result::Result<PersistentWorkspaceListResponseV1, AifmServiceError> {
+        self.list_persistent_workspaces_scoped(identity, path_installation_id, owner_filter, None)
+    }
+
+    pub fn list_persistent_workspaces_scoped(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        owner_filter: Option<&str>,
+        data_workspace_filter: Option<Uuid>,
     ) -> std::result::Result<PersistentWorkspaceListResponseV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
         // CDX-GUARD-024: Restrict workspace read listing strictly to `read` or `mission_operator`.
@@ -1193,10 +1367,14 @@ impl AifmService {
             validate_principal_id(owner)
                 .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
         }
+        if data_workspace_filter.is_some_and(|id| id.is_nil()) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+        }
         let items = self.store.list_persistent_workspaces(
             self.installation_id,
             self.tenant_id,
             owner_filter,
+            data_workspace_filter,
         )?;
         Ok(PersistentWorkspaceListResponseV1 {
             schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
@@ -1210,6 +1388,23 @@ impl AifmService {
         path_installation_id: Uuid,
         workspace_id: Uuid,
         owner_scope: Option<&str>,
+    ) -> std::result::Result<PersistentWorkspaceRecordV1, AifmServiceError> {
+        self.get_persistent_workspace_scoped(
+            identity,
+            path_installation_id,
+            workspace_id,
+            owner_scope,
+            None,
+        )
+    }
+
+    pub fn get_persistent_workspace_scoped(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        workspace_id: Uuid,
+        owner_scope: Option<&str>,
+        requested_data_workspace_id: Option<Uuid>,
     ) -> std::result::Result<PersistentWorkspaceRecordV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
         if !identity.role.can_read_mission() {
@@ -1235,6 +1430,7 @@ impl AifmService {
         {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
+        self.verify_data_workspace_scope(record.data_workspace_id, requested_data_workspace_id)?;
         Ok(record)
     }
 
@@ -1243,13 +1439,13 @@ impl AifmService {
         identity: &AifmMachineIdentity,
         path_installation_id: Uuid,
         workspace_id: Uuid,
-        _req: PersistentWorkspaceActionRequestV1,
+        req: PersistentWorkspaceActionRequestV1,
     ) -> std::result::Result<PersistentWorkspaceRecordV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
         if !identity.role.can_operate_mission() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
-        if workspace_id.is_nil() {
+        if workspace_id.is_nil() || req.data_workspace_id.is_some_and(|id| id.is_nil()) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
         }
         if self.store.is_tenant_revoked(self.tenant_id)? {
@@ -1264,6 +1460,14 @@ impl AifmService {
         else {
             return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
         };
+        self.verify_data_workspace_scope(record.data_workspace_id, req.data_workspace_id)?;
+        if let Some(dws_id) = record.data_workspace_id
+            && self
+                .store
+                .is_data_workspace_revoked(self.tenant_id, dws_id)?
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+        }
         let now = self.clock.now_unix();
         if !record.can_start_at(now) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
@@ -1308,8 +1512,15 @@ impl AifmService {
         if !identity.role.can_operate_mission() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
-        if workspace_id.is_nil() {
+        if workspace_id.is_nil() || req.data_workspace_id.is_some_and(|id| id.is_nil()) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+        }
+        if let Some(record) = self.store.get_persistent_workspace(
+            self.installation_id,
+            self.tenant_id,
+            workspace_id,
+        )? {
+            self.verify_data_workspace_scope(record.data_workspace_id, req.data_workspace_id)?;
         }
         let reason = req.reason.as_deref().unwrap_or("operator_pause");
         self.pause_persistent_workspace_internal(workspace_id, &identity.credential_id, reason)
@@ -1364,11 +1575,26 @@ impl AifmService {
         path_installation_id: Uuid,
         workspace_id: Uuid,
     ) -> std::result::Result<PersistentWorkspaceCheckpointResponseV1, AifmServiceError> {
+        self.checkpoint_persistent_workspace_scoped(
+            identity,
+            path_installation_id,
+            workspace_id,
+            None,
+        )
+    }
+
+    pub fn checkpoint_persistent_workspace_scoped(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        workspace_id: Uuid,
+        requested_data_workspace_id: Option<Uuid>,
+    ) -> std::result::Result<PersistentWorkspaceCheckpointResponseV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
         if !identity.role.can_operate_mission() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
-        if workspace_id.is_nil() {
+        if workspace_id.is_nil() || requested_data_workspace_id.is_some_and(|id| id.is_nil()) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
         }
         let Some(record) = self.store.get_persistent_workspace(
@@ -1379,6 +1605,7 @@ impl AifmService {
         else {
             return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
         };
+        self.verify_data_workspace_scope(record.data_workspace_id, requested_data_workspace_id)?;
         if record.state == PersistentWorkspaceStateV1::Killed {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
@@ -1428,7 +1655,10 @@ impl AifmService {
         if !identity.role.can_operate_mission() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
-        if workspace_id.is_nil() || req.schema_version != PERSISTENT_WORKSPACE_SCHEMA_V1 {
+        if workspace_id.is_nil()
+            || req.schema_version != PERSISTENT_WORKSPACE_SCHEMA_V1
+            || req.data_workspace_id.is_some_and(|id| id.is_nil())
+        {
             return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
         }
         validate_principal_id(&req.owner_principal_id)
@@ -1453,6 +1683,17 @@ impl AifmService {
         };
         if record.owner_principal_id != req.owner_principal_id {
             // Strict zero-IDOR: cross-owner UI ticket issuance is always 403 Forbidden.
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        self.verify_data_workspace_scope(record.data_workspace_id, req.data_workspace_id)?;
+        if let Some(dws_id) = record.data_workspace_id
+            && (self
+                .store
+                .is_data_workspace_revoked(self.tenant_id, dws_id)?
+                || kill_switch
+                    .is_data_workspace_revoked(&tenant_str, dws_id)
+                    .is_some())
+        {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         if kill_switch.is_egress_revoked(
@@ -1484,19 +1725,50 @@ impl AifmService {
         raw_ticket: &str,
         kill_switch: &KillSwitchCoordinator,
     ) -> std::result::Result<(String, VerifiedUiProxySessionV1), UiProxyAccessError> {
+        self.exchange_persistent_workspace_ui_ticket_scoped(
+            workspace_id,
+            raw_ticket,
+            None,
+            kill_switch,
+        )
+    }
+
+    pub fn exchange_persistent_workspace_ui_ticket_scoped(
+        &self,
+        workspace_id: Uuid,
+        raw_ticket: &str,
+        expected_data_workspace_id: Option<Uuid>,
+        kill_switch: &KillSwitchCoordinator,
+    ) -> std::result::Result<(String, VerifiedUiProxySessionV1), UiProxyAccessError> {
         let tenant_str = self.tenant_id.to_string();
         if kill_switch.is_tenant_revoked(&tenant_str).is_some()
             || kill_switch.is_egress_revoked(&tenant_str, &workspace_id.to_string(), "", None)
         {
             return Err(UiProxyAccessError::Forbidden("kill_switch_revoked"));
         }
+        if let Some(dws_id) = expected_data_workspace_id
+            && kill_switch
+                .is_data_workspace_revoked(&tenant_str, dws_id)
+                .is_some()
+        {
+            return Err(UiProxyAccessError::Forbidden("data_workspace_revoked"));
+        }
         let now = self.clock.now_unix();
-        self.store.exchange_persistent_workspace_ui_ticket(
+        let (raw_session, session) = self.store.exchange_persistent_workspace_ui_ticket(
             workspace_id,
             raw_ticket,
+            expected_data_workspace_id,
             DEFAULT_UI_SESSION_TTL_SECS,
             now,
-        )
+        )?;
+        if let Some(dws_id) = session.data_workspace_id
+            && kill_switch
+                .is_data_workspace_revoked(&tenant_str, dws_id)
+                .is_some()
+        {
+            return Err(UiProxyAccessError::Forbidden("data_workspace_revoked"));
+        }
+        Ok((raw_session, session))
     }
 
     pub fn validate_persistent_workspace_ui_session(
@@ -1514,6 +1786,11 @@ impl AifmService {
         let tenant_str = session.tenant_id.to_string();
         if kill_switch.is_tenant_revoked(&tenant_str).is_some()
             || kill_switch.is_egress_revoked(&tenant_str, &workspace_id.to_string(), "", None)
+            || session.data_workspace_id.is_some_and(|dws_id| {
+                kill_switch
+                    .is_data_workspace_revoked(&tenant_str, dws_id)
+                    .is_some()
+            })
         {
             return Err(UiProxyAccessError::Forbidden("kill_switch_revoked"));
         }
@@ -1532,8 +1809,15 @@ impl AifmService {
         if !identity.role.can_operate_mission() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
-        if workspace_id.is_nil() {
+        if workspace_id.is_nil() || req.data_workspace_id.is_some_and(|id| id.is_nil()) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+        }
+        if let Some(record) = self.store.get_persistent_workspace(
+            self.installation_id,
+            self.tenant_id,
+            workspace_id,
+        )? {
+            self.verify_data_workspace_scope(record.data_workspace_id, req.data_workspace_id)?;
         }
         let reason = req.reason.as_deref().unwrap_or("operator_kill_switch");
         self.kill_persistent_workspace_internal(
@@ -1621,6 +1905,15 @@ impl AifmService {
         tenant_id: Uuid,
         owner_filter: Option<&str>,
     ) -> std::result::Result<PersistentWorkspaceListResponseV1, AifmServiceError> {
+        self.list_persistent_workspaces_for_human_scoped(tenant_id, owner_filter, None)
+    }
+
+    pub fn list_persistent_workspaces_for_human_scoped(
+        &self,
+        tenant_id: Uuid,
+        owner_filter: Option<&str>,
+        data_workspace_filter: Option<Uuid>,
+    ) -> std::result::Result<PersistentWorkspaceListResponseV1, AifmServiceError> {
         if tenant_id != self.tenant_id {
             return Ok(PersistentWorkspaceListResponseV1 {
                 schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
@@ -1631,6 +1924,7 @@ impl AifmService {
             self.installation_id,
             self.tenant_id,
             owner_filter,
+            data_workspace_filter,
         )?;
         Ok(PersistentWorkspaceListResponseV1 {
             schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
@@ -1770,12 +2064,50 @@ impl AifmService {
             pod_uid: row.pod_uid.clone(),
             job_name: row.job_name.clone(),
             job_uid: row.job_uid.clone(),
+            data_workspace_id: row.data_workspace_id,
+            data_workspace_slug: row.data_workspace_slug.clone(),
         }
+    }
+
+    pub fn list_mission_operations_scoped(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        data_workspace_filter: Option<Uuid>,
+        limit: usize,
+    ) -> std::result::Result<Vec<MissionObservationV1>, AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        if !identity.role.can_read_mission() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if data_workspace_filter.is_some_and(|id| id.is_nil()) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+        }
+        let now = self.clock.now_unix();
+        let rows = self.store.list_mission_operations_for_tenant(
+            self.installation_id,
+            self.tenant_id,
+            data_workspace_filter,
+            limit,
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|row| self.redact_observation(row.to_observation(now)))
+            .collect())
     }
 
     pub async fn list_ephemeral_sandboxes_for_human(
         &self,
         tenant_id: Uuid,
+    ) -> std::result::Result<EphemeralSandboxListResponseV1, AifmServiceError> {
+        self.list_ephemeral_sandboxes_for_human_scoped(tenant_id, None)
+            .await
+    }
+
+    pub async fn list_ephemeral_sandboxes_for_human_scoped(
+        &self,
+        tenant_id: Uuid,
+        data_workspace_filter: Option<Uuid>,
     ) -> std::result::Result<EphemeralSandboxListResponseV1, AifmServiceError> {
         if tenant_id != self.tenant_id {
             return Ok(EphemeralSandboxListResponseV1 {
@@ -1791,6 +2123,7 @@ impl AifmService {
         let initial_rows = self.store.list_mission_operations_for_tenant(
             self.installation_id,
             self.tenant_id,
+            data_workspace_filter,
             100,
         )?;
         // Reconcile any operation with pending delete/cancel against K8s so `DESTROYED`
@@ -1820,6 +2153,7 @@ impl AifmService {
             self.store.list_mission_operations_for_tenant(
                 self.installation_id,
                 self.tenant_id,
+                data_workspace_filter,
                 100,
             )?
         } else {
@@ -1911,6 +2245,7 @@ impl AifmService {
                 job_uid: row.job_uid.clone(),
                 pod_uid: row.pod_uid.clone(),
                 reason: Some(reason_final),
+                data_workspace_id: row.data_workspace_id,
             };
             let _ = self
                 .remove_mission_operation(
@@ -2323,6 +2658,9 @@ impl AifmService {
         }
         req.validate()
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+        if self.require_data_workspace() && req.mission.data_workspace_id.is_none() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+        }
         if req.mission.tenant_id != identity.tenant_id
             || req.mission.installation_id != identity.installation_id
         {
@@ -2468,6 +2806,7 @@ impl AifmService {
         );
 
         // Persist durable intention and enforce tenant/installation quota BEFORE K8s CREATE.
+        let dws_limit = self.max_active_missions_for_data_workspace(req.mission.data_workspace_id);
         let reserved = match self.store.reserve_mission_operation(
             self.installation_id,
             self.tenant_id,
@@ -2479,6 +2818,7 @@ impl AifmService {
             self.backend.namespace(),
             &job_name,
             self.max_active_missions,
+            dws_limit,
             now_after_rc,
         )? {
             ReserveMissionOutcome::Existing(existing) => {
@@ -2748,12 +3088,19 @@ impl AifmService {
             worker_mtls_identity,
             active_deadline_seconds: profile.active_deadline_seconds(),
             resume_context,
+            data_workspace_id: reserved.data_workspace_id,
+            data_workspace_slug: reserved.data_workspace_slug.clone(),
         };
 
         // Pre-dispatch revocation/cancellation guard: abort without creating a K8s Job
         // if a concurrent cancel/remove/kill-switch committed after reservation.
         if self.store.is_tenant_revoked(self.tenant_id)?
             || self.store.is_mission_revoked(reserved.mission_id)?
+            || reserved.data_workspace_id.is_some_and(|dws_id| {
+                self.store
+                    .is_data_workspace_revoked(self.tenant_id, dws_id)
+                    .unwrap_or(true)
+            })
             || self
                 .store
                 .get_operation(self.installation_id, self.tenant_id, reserved.operation_id)?
@@ -3041,6 +3388,12 @@ impl AifmService {
         }
         req.validate(expected_schema, operation_id)
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+        if let Some(existing) =
+            self.store
+                .get_operation(self.installation_id, self.tenant_id, operation_id)?
+        {
+            self.verify_data_workspace_scope(existing.data_workspace_id, req.data_workspace_id)?;
+        }
         let request_sha256 = canonical_json_sha256(&req)
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
 
@@ -3248,6 +3601,12 @@ impl AifmService {
         }
         req.validate(operation_id)
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+        if let Some(existing) =
+            self.store
+                .get_operation(self.installation_id, self.tenant_id, operation_id)?
+        {
+            self.verify_data_workspace_scope(existing.data_workspace_id, req.data_workspace_id)?;
+        }
         let request_sha256 = canonical_json_sha256(&req)
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
 
@@ -3466,6 +3825,14 @@ impl AifmService {
             .store
             .get_operation(self.installation_id, self.tenant_id, suspended_operation_id)?
             .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::NotFound))?;
+        self.verify_data_workspace_scope(op1.data_workspace_id, req.data_workspace_id)?;
+        if let Some(dws_id) = op1.data_workspace_id
+            && self
+                .store
+                .is_data_workspace_revoked(self.tenant_id, dws_id)?
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+        }
 
         let now = self.clock.now_unix();
         if self.store.is_mission_revoked(op1.mission_id)?
@@ -3533,6 +3900,7 @@ impl AifmService {
         let job_name =
             deterministic_job_name(op1.mission_id, req.resume_attempt_id, next_generation);
 
+        let dws_limit = self.max_active_missions_for_data_workspace(op1.data_workspace_id);
         let reserved_op2 = match self.store.reserve_mission_resume(
             self.installation_id,
             self.tenant_id,
@@ -3545,6 +3913,7 @@ impl AifmService {
             self.backend.namespace(),
             &job_name,
             self.max_active_missions,
+            dws_limit,
             now_after_rc,
         )? {
             ReserveMissionOutcome::Existing(existing) => {
@@ -3606,6 +3975,29 @@ impl AifmService {
                 .store
                 .revoke_all_tenant_workspace_ui_sessions(self.tenant_id, now_unix);
             let _ = self.workspace_ui_revocations.send((Uuid::nil(), u64::MAX));
+        } else if let KillSwitchScope::DataWorkspace {
+            tenant_id,
+            data_workspace_id,
+        } = &record.scope
+            && *tenant_id == my_tenant
+        {
+            let _ = self.store.revoke_data_workspace_ui_sessions_only(
+                self.tenant_id,
+                *data_workspace_id,
+                now_unix,
+            );
+            if let Ok(workspaces) = self.store.list_persistent_workspaces(
+                self.installation_id,
+                self.tenant_id,
+                None,
+                Some(*data_workspace_id),
+            ) {
+                for ws in workspaces {
+                    let _ = self
+                        .workspace_ui_revocations
+                        .send((ws.workspace_id, u64::MAX));
+                }
+            }
         }
         let Some(wp) = self.warm_pool.get() else {
             return;
@@ -3753,6 +4145,109 @@ impl AifmService {
             report.cleanup_confirmed = false;
         }
         Ok(report)
+    }
+
+    /// Scoped kill-switch for one `(tenant_id, data_workspace_id)` (`ovpt.workspaces.v1`):
+    /// - Activates `KillSwitchScope::DataWorkspace` immediately (cutting WebSockets/SSE for B only).
+    /// - Durably revokes `(tenant_id, data_workspace_id)`, its UI tickets/sessions, and its active runs.
+    /// - Kills all persistent workspaces bound to B and deletes all ephemeral Jobs/Pods bound to B.
+    /// - Leaves sibling data workspaces (e.g. D in the same tenant) 100% untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn kill_switch_revoke_data_workspace(
+        &self,
+        data_workspace_id: Uuid,
+        revocation_id: &str,
+        actor_id: &str,
+        reason: &str,
+        remove_volumes: bool,
+        kill_switch: &KillSwitchCoordinator,
+    ) -> std::result::Result<DataWorkspaceKillSwitchResponseV1, AifmServiceError> {
+        if data_workspace_id.is_nil() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+        }
+        let now = self.clock.now_unix();
+        // 1. Audit-before-effect: durably persist revocation + revoke B's ephemeral runs &
+        //    UI tickets/sessions BEFORE firing live kill-switch listeners so the durable audit
+        //    trail is committed first and `revoked_ui_pre` counts every revoked UI session.
+        let (affected_ops, affected_pws, revoked_ui_pre) = self
+            .store
+            .record_kill_switch_revocation_for_data_workspace(
+                self.installation_id,
+                self.tenant_id,
+                data_workspace_id,
+                revocation_id,
+                actor_id,
+                reason,
+                now,
+            )?;
+
+        // 2. Fire live KillSwitchCoordinator so every active WS/SSE for `data_workspace_id`
+        //    drops immediately (sibling data workspaces stay unaffected).
+        let _ = kill_switch.activate(KillSwitchRecord {
+            revocation_id: revocation_id.to_owned(),
+            scope: KillSwitchScope::DataWorkspace {
+                tenant_id: self.tenant_id.to_string(),
+                data_workspace_id,
+            },
+            reason: reason.to_owned(),
+            actor_id: actor_id.to_owned(),
+            revoked_at_ms: now.saturating_mul(1_000).max(1),
+        });
+
+        // 3. Notify UI proxy channel for every persistent workspace belonging to B.
+        for pw in &affected_pws {
+            let _ = self
+                .workspace_ui_revocations
+                .send((pw.workspace_id, u64::MAX));
+        }
+
+        // 4. Delete all ephemeral mission Jobs/Pods bound to B.
+        let mut mission_ids: Vec<Uuid> = affected_ops.iter().map(|r| r.mission_id).collect();
+        mission_ids.sort();
+        mission_ids.dedup();
+        if let Some(wp) = self.warm_pool.get() {
+            let now_ms = now.saturating_mul(1_000).max(1);
+            for mid in &mission_ids {
+                let _ = wp.terminate_pods_for_mission(self.tenant_id, *mid, now_ms);
+            }
+        }
+        let mission_report = self
+            .kill_switch_delete_operations(mission_ids, affected_ops, actor_id)
+            .await?;
+
+        // 5. Destroy all non-killed persistent workspaces bound to B.
+        let mut killed_pw_ids = Vec::with_capacity(affected_pws.len());
+        let mut total_ui_revoked = revoked_ui_pre;
+        let mut cleanup_confirmed = mission_report.cleanup_confirmed;
+        for pw in affected_pws {
+            match self.kill_persistent_workspace_internal(
+                pw.workspace_id,
+                actor_id,
+                reason,
+                remove_volumes,
+                kill_switch,
+            ) {
+                Ok(resp) => {
+                    killed_pw_ids.push(resp.workspace_id);
+                    total_ui_revoked = total_ui_revoked.saturating_add(resp.ui_sessions_revoked);
+                }
+                Err(_) => {
+                    cleanup_confirmed = false;
+                }
+            }
+        }
+
+        Ok(DataWorkspaceKillSwitchResponseV1 {
+            schema_version: DATA_WORKSPACE_KILL_SWITCH_V1.to_owned(),
+            tenant_id: self.tenant_id,
+            data_workspace_id,
+            revocation_id: revocation_id.to_owned(),
+            revoked_mission_ids: mission_report.revoked_mission_ids,
+            affected_operation_ids: mission_report.affected_operation_ids,
+            killed_persistent_workspace_ids: killed_pw_ids,
+            ui_sessions_revoked: total_ui_revoked,
+            cleanup_confirmed,
+        })
     }
 
     /// Resolve a `mission_id`, `operation_id`, `pod_uid`, or `job_name` identifier
@@ -4303,6 +4798,42 @@ impl AifmService {
             page_limit,
         )?;
         Ok(BrowserEgressPermitListResponseV1 { items, next_cursor })
+    }
+
+    /// Scoped browser egress permit list supporting optional `data_workspace_id` filtering
+    /// via the immutable `(tenant_id, mission_id -> data_workspace_id)` binding in `mission_operations`.
+    pub fn list_browser_egress_permits_scoped_http(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        mission_id: Option<Uuid>,
+        data_workspace_id: Option<Uuid>,
+        cursor: Option<&str>,
+        limit: Option<usize>,
+    ) -> std::result::Result<BrowserEgressPermitListResponseV1, AifmServiceError> {
+        let mut resp = self.list_browser_egress_permits_http(
+            identity,
+            path_installation_id,
+            mission_id,
+            cursor,
+            limit,
+        )?;
+        if let Some(dws_id) = data_workspace_id {
+            let allowed_missions: std::collections::HashSet<Uuid> = self
+                .store
+                .list_mission_operations_for_tenant(
+                    self.installation_id,
+                    self.tenant_id,
+                    Some(dws_id),
+                    500,
+                )?
+                .into_iter()
+                .map(|row| row.mission_id)
+                .collect();
+            resp.items
+                .retain(|item| allowed_missions.contains(&item.mission_id));
+        }
+        Ok(resp)
     }
 
     /// AUD-GUARD-003: Revoke a durable browser egress `connect-permit` via HTTP.

@@ -1905,6 +1905,8 @@ fn workspace_record(
         workspace_id: ws_id,
         installation_id: Uuid::new_v4(),
         tenant_id: Uuid::new_v4(),
+        data_workspace_id: None,
+        data_workspace_slug: None,
         owner_principal_id: "alice".into(),
         owner_display_name: "Alice".into(),
         label: "Workspace network".into(),

@@ -1502,6 +1502,14 @@ fn encode_scope(scope: &KillSwitchScope) -> (&'static str, String, String, Strin
             String::new(),
             String::new(),
         ),
+        KillSwitchScope::DataWorkspace {
+            data_workspace_id, ..
+        } => (
+            "data_workspace",
+            data_workspace_id.to_string(),
+            String::new(),
+            String::new(),
+        ),
         KillSwitchScope::Subject {
             subject_kind,
             subject_key,
@@ -1554,6 +1562,15 @@ fn decode_scope(
             Ok(KillSwitchScope::Mission {
                 tenant_id: tenant_id.to_owned(),
                 mission_id,
+            })
+        }
+        "data_workspace" => {
+            let data_workspace_id = Uuid::parse_str(a).map_err(|e| {
+                PersistentSessionError::Store(format!("corrupt revocation data_workspace_id: {e}"))
+            })?;
+            Ok(KillSwitchScope::DataWorkspace {
+                tenant_id: tenant_id.to_owned(),
+                data_workspace_id,
             })
         }
         "subject" => Ok(KillSwitchScope::Subject {

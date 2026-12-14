@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 pub const HEADER_REQUEST_ID: &str = "x-request-id";
 pub const HEADER_TRACEPARENT: &str = "traceparent";
+pub const HEADER_DATA_WORKSPACE_ID: &str = "x-aiguard-data-workspace-id";
 
 pub const SERVICE_GATEWAY: &str = "ai-guard-gateway";
 pub const SERVICE_DASHBOARD: &str = "ai-guard-dashboard";
@@ -211,6 +212,7 @@ impl RequestCorrelation {
 #[derive(Clone, Debug, Default)]
 pub struct ResponseLogMeta {
     pub tenant_id: Option<String>,
+    pub data_workspace_id: Option<String>,
     pub actor_type: Option<&'static str>,
     pub error_code: Option<String>,
 }
@@ -375,6 +377,17 @@ pub async fn http_observability_middleware(
     let path = sanitize_http_path(request.uri().path());
     let corr = RequestCorrelation::from_headers(request.headers());
     let default_actor = infer_actor_type(&path, request.headers());
+    let header_data_workspace_id = request
+        .headers()
+        .get(HEADER_DATA_WORKSPACE_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .and_then(|raw| {
+            Uuid::parse_str(raw)
+                .ok()
+                .filter(|id| !id.is_nil() && id.to_string() == raw)
+        })
+        .map(|id| id.to_string());
     request.extensions_mut().insert(corr.clone());
 
     let mut response = next.run(request).await;
@@ -407,6 +420,14 @@ pub async fn http_observability_middleware(
             && !tenant.is_empty()
         {
             map.insert("tenant_id".into(), json!(sanitize_log_text(tenant)));
+        }
+        if let Some(dws) = meta
+            .as_ref()
+            .and_then(|m| m.data_workspace_id.as_deref())
+            .or(header_data_workspace_id.as_deref())
+            && !dws.is_empty()
+        {
+            map.insert("data_workspace_id".into(), json!(sanitize_log_text(dws)));
         }
         map.insert("actor_type".into(), json!(actor_type));
         map.insert("http_method".into(), json!(method));

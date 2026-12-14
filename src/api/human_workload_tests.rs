@@ -196,6 +196,7 @@ async fn admitted_oidc_proof_rechecks_workload_collision_on_authentication_and_r
                 revision: "collision-1".into(),
                 default_capabilities: BTreeSet::from([HumanCapabilityV1::ReadMetadata]),
                 rules: vec![],
+                ..Default::default()
             },
         },
         audit,

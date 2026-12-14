@@ -22,6 +22,8 @@ export interface PersistentWorkspaceRecordV1 {
   workspace_id: string;
   installation_id: string;
   tenant_id: string;
+  data_workspace_id?: string;
+  data_workspace_slug?: string;
   owner_principal_id: string;
   owner_display_name: string;
   label: string;
@@ -55,6 +57,18 @@ export interface PersistentWorkspaceDeleteResponseV1 {
   ui_sessions_revoked: number;
 }
 
+export interface DataWorkspaceKillSwitchResponseV1 {
+  schema_version: string;
+  tenant_id: string;
+  data_workspace_id: string;
+  revocation_id: string;
+  revoked_mission_ids: string[];
+  affected_operation_ids: string[];
+  killed_persistent_workspace_ids: string[];
+  ui_sessions_revoked: number;
+  cleanup_confirmed: boolean;
+}
+
 const STATES = new Set<PersistentWorkspaceStateV1>([
   "PROVISIONING",
   "RUNNING",
@@ -67,10 +81,20 @@ const STATES = new Set<PersistentWorkspaceStateV1>([
 const RUNTIMES = new Set<PersistentWorkspaceRuntimeKindV1>(["docker", "kubernetes"]);
 
 export const persistentWorkspaceUrls = {
-  list: () => "/api/v1/human/persistent-workspaces",
+  list: (dataWorkspaceId?: string) => {
+    if (dataWorkspaceId !== undefined) {
+      if (!uuid(dataWorkspaceId)) throw new HumanContractError();
+      return `/api/v1/human/persistent-workspaces?data_workspace_id=${dataWorkspaceId}`;
+    }
+    return "/api/v1/human/persistent-workspaces";
+  },
   action: (workspaceId: string, action: "pause" | "kill") => {
     if (!uuid(workspaceId)) throw new HumanContractError();
     return `/api/v1/human/persistent-workspaces/${workspaceId}/${action}`;
+  },
+  killDataWorkspace: (dataWorkspaceId: string) => {
+    if (!uuid(dataWorkspaceId)) throw new HumanContractError();
+    return `/api/v1/human/data-workspaces/${dataWorkspaceId}/kill-switch`;
   },
 };
 
@@ -117,6 +141,14 @@ export function parsePersistentWorkspaceRecord(value: unknown): PersistentWorksp
     workspace_id: value.workspace_id,
     installation_id: value.installation_id,
     tenant_id: value.tenant_id,
+    data_workspace_id:
+      typeof value.data_workspace_id === "string" && uuid(value.data_workspace_id)
+        ? value.data_workspace_id
+        : undefined,
+    data_workspace_slug:
+      typeof value.data_workspace_slug === "string" && value.data_workspace_slug.length <= 64
+        ? value.data_workspace_slug
+        : undefined,
     owner_principal_id: value.owner_principal_id,
     owner_display_name: value.owner_display_name,
     label: value.label,
@@ -182,6 +214,40 @@ export function parsePersistentWorkspaceDeleteResponse(
     state: value.state as PersistentWorkspaceStateV1,
     volume_removed: value.volume_removed,
     ui_sessions_revoked: value.ui_sessions_revoked,
+  };
+}
+
+export function parseDataWorkspaceKillSwitchResponse(
+  value: unknown,
+): DataWorkspaceKillSwitchResponseV1 {
+  if (
+    !object(value) ||
+    value.schema_version !== "ai-guard.data-workspace-kill-switch.v1" ||
+    typeof value.tenant_id !== "string" ||
+    !uuid(value.tenant_id) ||
+    typeof value.data_workspace_id !== "string" ||
+    !uuid(value.data_workspace_id) ||
+    typeof value.revocation_id !== "string" ||
+    !Array.isArray(value.revoked_mission_ids) ||
+    !Array.isArray(value.affected_operation_ids) ||
+    !Array.isArray(value.killed_persistent_workspace_ids) ||
+    typeof value.ui_sessions_revoked !== "number" ||
+    typeof value.cleanup_confirmed !== "boolean"
+  ) {
+    throw new HumanContractError();
+  }
+  return {
+    schema_version: value.schema_version,
+    tenant_id: value.tenant_id,
+    data_workspace_id: value.data_workspace_id,
+    revocation_id: value.revocation_id,
+    revoked_mission_ids: value.revoked_mission_ids.filter((id): id is string => typeof id === "string"),
+    affected_operation_ids: value.affected_operation_ids.filter((id): id is string => typeof id === "string"),
+    killed_persistent_workspace_ids: value.killed_persistent_workspace_ids.filter(
+      (id): id is string => typeof id === "string",
+    ),
+    ui_sessions_revoked: value.ui_sessions_revoked,
+    cleanup_confirmed: value.cleanup_confirmed,
   };
 }
 

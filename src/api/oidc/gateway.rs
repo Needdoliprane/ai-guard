@@ -1344,6 +1344,11 @@ fn install_until_with(
         owe_owned_close(&mut registry, debt);
         return Err(error);
     }
+    let authorized_data_workspaces = oidc
+        .config
+        .mapping
+        .resolve_authorized_data_workspaces(access.claims())
+        .map_err(|_| credential_invalid())?;
     let proof = OidcHumanProof {
         principal,
         authentication_id: session_id.to_string(),
@@ -1354,6 +1359,7 @@ fn install_until_with(
             + Duration::from_secs(expires_at.saturating_sub(now).max(0) as u64),
         ceiling,
         mapping_revision: oidc.config.mapping.revision.clone(),
+        authorized_data_workspaces,
     };
     registry.sessions.insert(
         session_id.to_string(),
@@ -3355,6 +3361,11 @@ fn install_rotation_with(
     if let Some(write) = owned_write.as_ref() {
         write.check()?;
     }
+    let authorized_data_workspaces = oidc
+        .config
+        .mapping
+        .resolve_authorized_data_workspaces(access.claims())
+        .map_err(|_| credential_invalid())?;
     let previous_proof = session.proof.clone();
     session.binding = binding.clone();
     session.access = Arc::new(access);
@@ -3380,6 +3391,7 @@ fn install_rotation_with(
         .min(session.created + SESSION_MAX_AGE),
         ceiling,
         mapping_revision: oidc.config.mapping.revision.clone(),
+        authorized_data_workspaces,
     };
     drop(registry);
     state.human.retire_oidc_contexts(&previous_proof);

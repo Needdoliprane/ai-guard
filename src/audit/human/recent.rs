@@ -172,6 +172,16 @@ impl Store {
                 };
                 let resource_display_name = Some(format_resource_display_name(&resource));
                 let actor_display_name = event_actor_display_name(tx, &event);
+                let data_workspace_id = event
+                    .data
+                    .get("data_workspace_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                let data_workspace_slug = event
+                    .data
+                    .get("data_workspace_slug")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
                 let mut item = HumanEventItemV1 {
                     metadata: HumanEventMetadataV1 {
                         id: event.id,
@@ -184,6 +194,8 @@ impl Store {
                         resource,
                         actor_display_name,
                         resource_display_name,
+                        data_workspace_id,
+                        data_workspace_slug,
                         decision: event
                             .decision
                             .as_ref()

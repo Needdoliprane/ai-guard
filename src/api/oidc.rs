@@ -16,7 +16,7 @@ use crate::{
     },
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use uuid::Uuid;
 #[cfg(test)]
 mod cookie_fixation_tests;
@@ -28,6 +28,48 @@ use registry::{
     ANONYMOUS_WEB_START_SLOTS, RegistryTenantKey, RegistryTenantLimits, VerifiedRegistryTenants,
 };
 
+/// Authorized business/data workspaces (`ovpt.workspaces.v1`) resolved deterministically
+/// from enterprise OIDC claims (`workspace_claim_paths`, e.g. `["groups", "affectation"]`).
+/// Never weakens `tenant_id` isolation (always intersected with the authenticated tenant).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorizedDataWorkspacesV1 {
+    pub allowed_slugs: BTreeSet<String>,
+    pub allowed_ids: BTreeSet<Uuid>,
+    pub matched_claim_paths: Vec<String>,
+}
+
+impl AuthorizedDataWorkspacesV1 {
+    /// Returns true if the caller may access a resource scoped to `(data_workspace_id, data_workspace_slug)`.
+    pub fn allows(
+        &self,
+        data_workspace_id: Option<Uuid>,
+        data_workspace_slug: Option<&str>,
+    ) -> bool {
+        match data_workspace_id {
+            None => self.allowed_slugs.contains("public"),
+            Some(id) => {
+                self.allowed_ids.contains(&id)
+                    || data_workspace_slug
+                        .and_then(crate::aifm::normalize_data_workspace_slug)
+                        .is_some_and(|slug| self.allowed_slugs.contains(&slug))
+            }
+        }
+    }
+
+    pub fn allows_str(
+        &self,
+        data_workspace_id: Option<&str>,
+        data_workspace_slug: Option<&str>,
+    ) -> bool {
+        let parsed = data_workspace_id.and_then(|raw| Uuid::parse_str(raw).ok());
+        self.allows(parsed, data_workspace_slug)
+    }
+
+    pub fn allows_workspace_id(&self, data_workspace_id: Uuid) -> bool {
+        self.allowed_ids.contains(&data_workspace_id)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct OidcHumanProof {
     pub principal: PrincipalRefV1,
@@ -38,6 +80,7 @@ pub(super) struct OidcHumanProof {
     pub deadline: Instant,
     pub ceiling: BTreeSet<HumanCapabilityV1>,
     pub mapping_revision: String,
+    pub authorized_data_workspaces: Option<AuthorizedDataWorkspacesV1>,
 }
 struct Session {
     proof: OidcHumanProof,
@@ -181,12 +224,32 @@ pub struct OidcClaimRuleV1 {
     pub equals: String,
     pub capabilities: BTreeSet<HumanCapabilityV1>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OidcClaimsMappingV1 {
     pub revision: String,
     pub default_capabilities: BTreeSet<HumanCapabilityV1>,
     pub rules: Vec<OidcClaimRuleV1>,
+    /// Optional Enterprise OIDC claim paths for `ovpt.workspaces.v1` workspace scoping
+    /// (default when enabled: `["groups"]`, configurable e.g. `["groups", "affectation"]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_claim_paths: Option<Vec<String>>,
+    /// Optional delimiter used when a matched workspace claim is a single delimited string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_value_delimiter: Option<String>,
+    /// Optional prefix required and stripped from matched workspace claim values (e.g. `"ws-"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_prefix_filter: Option<String>,
+    /// Optional wildcard/exact deny patterns excluded from resolved workspaces (e.g. `"*-admin"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_deny_patterns: Vec<String>,
+    /// Optional explicit mapping from claim value or canonical slug to `data_workspace_id` UUID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workspace_bindings: BTreeMap<String, Uuid>,
+    /// Whether the `"public"` baseline workspace is implicitly included when workspace scoping
+    /// is enabled (default `true` per `ovpt.workspaces.v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_include_public: Option<bool>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -250,6 +313,7 @@ impl OidcGatewayConfigV1 {
                 "ambiguous OIDC claim mapping"
             );
         }
+        self.mapping.validate_workspace_config()?;
         // Offline validation precedes opening or initializing the private audit.
         OidcProvider::new(self.provider.clone())?;
         Ok(())
@@ -295,6 +359,231 @@ impl OidcClaimsMappingV1 {
         }
         Ok(capabilities)
     }
+
+    pub fn workspace_scoping_enabled(&self) -> bool {
+        self.workspace_claim_paths.is_some()
+            || self.workspace_value_delimiter.is_some()
+            || self.workspace_prefix_filter.is_some()
+            || !self.workspace_deny_patterns.is_empty()
+            || !self.workspace_bindings.is_empty()
+            || self.workspace_include_public.is_some()
+    }
+
+    pub fn validate_workspace_config(&self) -> anyhow::Result<()> {
+        if let Some(paths) = &self.workspace_claim_paths {
+            anyhow::ensure!(
+                !paths.is_empty() && paths.len() <= 16,
+                "invalid workspace_claim_paths length"
+            );
+            for path in paths {
+                anyhow::ensure!(
+                    safe_text(path, 256)
+                        && path
+                            .split('.')
+                            .all(|seg| !seg.trim().is_empty() && seg.len() <= 128),
+                    "invalid workspace_claim_paths entry"
+                );
+            }
+        }
+        if let Some(delim) = &self.workspace_value_delimiter {
+            anyhow::ensure!(
+                !delim.is_empty() && delim.len() <= 8 && !delim.chars().any(char::is_control),
+                "invalid workspace_value_delimiter"
+            );
+        }
+        if let Some(prefix) = &self.workspace_prefix_filter {
+            anyhow::ensure!(safe_text(prefix, 64), "invalid workspace_prefix_filter");
+        }
+        anyhow::ensure!(
+            self.workspace_deny_patterns.len() <= 64
+                && self
+                    .workspace_deny_patterns
+                    .iter()
+                    .all(|pat| safe_text(pat, 128)),
+            "invalid workspace_deny_patterns"
+        );
+        anyhow::ensure!(
+            self.workspace_bindings.len() <= 512
+                && self
+                    .workspace_bindings
+                    .iter()
+                    .all(|(k, id)| safe_text(k, 128) && !id.is_nil()),
+            "invalid workspace_bindings"
+        );
+        Ok(())
+    }
+
+    /// Resolve authorized business/data workspaces from OIDC JWT claims (`ovpt.workspaces.v1`,
+    /// Option 3 Hybrid `groups` / `affectation`). Returns `Ok(None)` when enterprise workspace
+    /// scoping is not enabled (zero impact on local open-source mode).
+    pub fn resolve_authorized_data_workspaces(
+        &self,
+        claims: &Value,
+    ) -> anyhow::Result<Option<AuthorizedDataWorkspacesV1>> {
+        if !self.workspace_scoping_enabled() {
+            return Ok(None);
+        }
+        let default_paths = ["groups".to_owned()];
+        let paths: &[String] = self
+            .workspace_claim_paths
+            .as_deref()
+            .unwrap_or(&default_paths);
+
+        let mut allowed_slugs = BTreeSet::new();
+        let mut allowed_ids = BTreeSet::new();
+        let mut matched_claim_paths = Vec::new();
+
+        for path in paths {
+            let mut current = claims;
+            let mut absent = false;
+            for segment in path.split('.') {
+                let Some(obj) = current.as_object() else {
+                    absent = true;
+                    break;
+                };
+                match obj.get(segment) {
+                    Some(next) => current = next,
+                    None => {
+                        absent = true;
+                        break;
+                    }
+                }
+            }
+            if absent || current.is_null() {
+                continue;
+            }
+            let raw_values: Vec<String> = match current {
+                Value::Array(arr) => {
+                    anyhow::ensure!(arr.len() <= 256, "workspace claim array exceeds limit");
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item.as_str().ok_or_else(|| {
+                            anyhow::anyhow!("workspace claim element must be string")
+                        })?;
+                        anyhow::ensure!(safe_text(s, 256), "invalid workspace claim element");
+                        out.push(s.to_owned());
+                    }
+                    out
+                }
+                Value::String(s) => {
+                    anyhow::ensure!(
+                        s.len() <= 4096 && !s.chars().any(char::is_control),
+                        "invalid workspace claim string"
+                    );
+                    if let Some(delim) = &self.workspace_value_delimiter {
+                        s.split(delim.as_str())
+                            .map(str::trim)
+                            .filter(|part| !part.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    } else if s.trim().is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![s.trim().to_owned()]
+                    }
+                }
+                _ => anyhow::bail!("unsupported OIDC workspace claim JSON type"),
+            };
+            if raw_values.is_empty() {
+                continue;
+            }
+            matched_claim_paths.push(path.clone());
+            for raw in raw_values {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if self
+                    .workspace_deny_patterns
+                    .iter()
+                    .any(|pat| wildcard_match_ci(pat, trimmed))
+                {
+                    continue;
+                }
+                let after_prefix = match &self.workspace_prefix_filter {
+                    Some(prefix) => match trimmed.strip_prefix(prefix.as_str()) {
+                        Some(rest) => rest.trim(),
+                        None => continue,
+                    },
+                    None => trimmed,
+                };
+                if after_prefix.is_empty() {
+                    continue;
+                }
+                // Strip optional `:<role>` suffix (e.g. `"finance:editor"` -> `"finance"`).
+                let ws_token = after_prefix
+                    .split_once(':')
+                    .map(|(head, _)| head.trim())
+                    .unwrap_or(after_prefix);
+                if ws_token.is_empty() {
+                    continue;
+                }
+                if let Some(bound_id) = self
+                    .workspace_bindings
+                    .get(trimmed)
+                    .or_else(|| self.workspace_bindings.get(after_prefix))
+                    .or_else(|| self.workspace_bindings.get(ws_token))
+                {
+                    allowed_ids.insert(*bound_id);
+                }
+                if let Ok(parsed_uuid) = Uuid::parse_str(ws_token)
+                    && !parsed_uuid.is_nil()
+                {
+                    allowed_ids.insert(parsed_uuid);
+                }
+                if let Some(slug) = crate::aifm::normalize_data_workspace_slug(ws_token) {
+                    if let Some(bound_id) = self.workspace_bindings.get(&slug) {
+                        allowed_ids.insert(*bound_id);
+                    }
+                    allowed_slugs.insert(slug);
+                }
+            }
+        }
+
+        if self.workspace_include_public.unwrap_or(true) {
+            allowed_slugs.insert("public".to_owned());
+            if let Some(public_id) = self.workspace_bindings.get("public") {
+                allowed_ids.insert(*public_id);
+            }
+        }
+
+        Ok(Some(AuthorizedDataWorkspacesV1 {
+            allowed_slugs,
+            allowed_ids,
+            matched_claim_paths,
+        }))
+    }
+}
+
+fn wildcard_match_ci(pattern: &str, candidate: &str) -> bool {
+    let p = pattern.to_ascii_lowercase();
+    let c = candidate.to_ascii_lowercase();
+    if !p.contains('*') {
+        return p == c;
+    }
+    let parts: Vec<&str> = p.split('*').collect();
+    let mut rest = c.as_str();
+    let starts_with_wild = p.starts_with('*');
+    let ends_with_wild = p.ends_with('*');
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx == 0 && !starts_with_wild {
+            let Some(after) = rest.strip_prefix(part) else {
+                return false;
+            };
+            rest = after;
+        } else if idx + 1 == parts.len() && !ends_with_wild {
+            return rest.ends_with(part);
+        } else {
+            let Some(pos) = rest.find(part) else {
+                return false;
+            };
+            rest = &rest[pos + part.len()..];
+        }
+    }
+    true
 }
 
 /// An explicitly configured provider and separate operator-private audit.

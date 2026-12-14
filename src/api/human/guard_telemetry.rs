@@ -136,8 +136,16 @@ pub(super) async fn approvals_list(
     headers: HeaderMap,
     request_uri: axum::http::Uri,
 ) -> ApiResult<Json<HumanApprovalsResponseV1>> {
-    if request_uri.query().is_some() {
-        return Err(invalid_request());
+    let requested_dws = parse_optional_data_workspace_query(&request_uri)?;
+    if let (Some(req_dws), Some(allowed)) = (requested_dws, proof.authorized_data_workspaces())
+        && !allowed.allows_workspace_id(req_dws)
+    {
+        return Err(failure(
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            "You are not authorized to inspect approvals for this workspace.",
+            "review_permissions",
+        ));
     }
     let selected = headers.clone();
     run_human(&state, &proof, Some(&selected), move |state, proof| {
@@ -148,7 +156,20 @@ pub(super) async fn approvals_list(
             .ok_or_else(human_sources::unavailable)?;
         let index = owned_context_source(&state, &proof, &tenant)?;
         let store = tenant.store.sqlite_api()?;
-        let body = owned.human_approvals(index, store, &scope, &proof.redactor)?;
+        let mut body = owned.human_approvals(index, store, &scope, &proof.redactor)?;
+        if let Some(allowed) = proof.authorized_data_workspaces() {
+            body.items.retain(|item| {
+                allowed.allows_str(
+                    item.data_workspace_id.as_deref(),
+                    item.data_workspace_slug.as_deref(),
+                )
+            });
+        }
+        if let Some(req_dws) = requested_dws {
+            let req_str = req_dws.to_string();
+            body.items
+                .retain(|item| item.data_workspace_id.as_deref() == Some(req_str.as_str()));
+        }
         reauthenticate(&state, &proof)?;
         let (current, _, _) = selected_context(&state, &proof, &headers)?;
         if current.id != context.id

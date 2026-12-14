@@ -23,7 +23,7 @@ mod lifetime;
 use super::GatewayState;
 use crate::aifm::persistent_workspaces::{
     UI_PROXY_COOKIE_NAME, UI_PROXY_PATH_PREFIX, UiProxyAccessError, VerifiedUiProxySessionV1,
-    sign_proxy_identity_headers,
+    sign_proxy_identity_headers_scoped,
 };
 use crate::guard_v1::kill_switch::{KillSwitchRecord, KillSwitchScope};
 use axum::{
@@ -195,6 +195,8 @@ const UPSTREAM_HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 #[serde(deny_unknown_fields)]
 struct ExchangeTicketBody {
     ticket: String,
+    #[serde(default)]
+    data_workspace_id: Option<Uuid>,
 }
 
 pub(super) fn routes() -> Router<GatewayState> {
@@ -311,9 +313,26 @@ fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
     None
 }
 
+fn extract_optional_data_workspace_header(
+    headers: &HeaderMap,
+) -> Result<Option<Uuid>, &'static str> {
+    let Some(val) = headers.get(crate::observability::HEADER_DATA_WORKSPACE_ID) else {
+        return Ok(None);
+    };
+    let raw = val
+        .to_str()
+        .map_err(|_| "invalid_data_workspace_id")?
+        .trim();
+    let Some(parsed) = parse_workspace_id(raw) else {
+        return Err("invalid_data_workspace_id");
+    };
+    Ok(Some(parsed))
+}
+
 async fn exchange_ticket_post(
     State(state): State<GatewayState>,
     Path(workspace_raw): Path<String>,
+    headers: HeaderMap,
     body: Body,
 ) -> Response {
     let Some(service) = state.aifm.as_ref().cloned() else {
@@ -321,6 +340,12 @@ async fn exchange_ticket_post(
     };
     let Some(workspace_id) = parse_workspace_id(&workspace_raw) else {
         return invalid_workspace_id_response();
+    };
+    let header_dws = match extract_optional_data_workspace_header(&headers) {
+        Ok(v) => v,
+        Err(reason) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": reason }))).into_response();
+        }
     };
     let Ok(bytes) = axum::body::to_bytes(body, MAX_EXCHANGE_BODY_BYTES).await else {
         return (
@@ -336,9 +361,29 @@ async fn exchange_ticket_post(
         )
             .into_response();
     };
+    if let (Some(body_id), Some(hdr_id)) = (req.data_workspace_id, header_dws)
+        && body_id != hdr_id
+    {
+        return access_error_response(UiProxyAccessError::Forbidden(
+            "data_workspace_scope_mismatch",
+        ));
+    }
+    if req.data_workspace_id.is_some_and(|id| id.is_nil()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_data_workspace_id" })),
+        )
+            .into_response();
+    }
+    let expected_data_workspace_id = req.data_workspace_id.or(header_dws);
     let ks = std::sync::Arc::clone(state.kill_switch());
     let result = tokio::task::spawn_blocking(move || {
-        service.exchange_persistent_workspace_ui_ticket(workspace_id, &req.ticket, &ks)
+        service.exchange_persistent_workspace_ui_ticket_scoped(
+            workspace_id,
+            &req.ticket,
+            expected_data_workspace_id,
+            &ks,
+        )
     })
     .await;
     let (raw_session, verified) = match result {
@@ -349,20 +394,30 @@ async fn exchange_ticket_post(
     let Some(cookie) = build_session_cookie_header(workspace_id, &raw_session) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let mut resp = (
-        StatusCode::OK,
-        Json(json!({
-            "authenticated": true,
-            "workspace_id": verified.workspace_id,
-            "tenant_id": verified.tenant_id,
-            "owner_principal_id": verified.owner_principal_id,
-            "generation": verified.generation,
-            "ui_base_path": format!("{UI_PROXY_PATH_PREFIX}/{}", verified.workspace_id),
-            "expires_at": verified.expires_at,
-        })),
-    )
-        .into_response();
+    let mut payload = json!({
+        "authenticated": true,
+        "workspace_id": verified.workspace_id,
+        "tenant_id": verified.tenant_id,
+        "owner_principal_id": verified.owner_principal_id,
+        "generation": verified.generation,
+        "ui_base_path": format!("{UI_PROXY_PATH_PREFIX}/{}", verified.workspace_id),
+        "expires_at": verified.expires_at,
+    });
+    if let Some(dws) = verified.data_workspace_id {
+        payload["data_workspace_id"] = json!(dws);
+    }
+    if let Some(slug) = &verified.data_workspace_slug {
+        payload["data_workspace_slug"] = json!(slug);
+    }
+    let mut resp = (StatusCode::OK, Json(payload)).into_response();
     resp.headers_mut().insert(header::SET_COOKIE, cookie);
+    resp.extensions_mut()
+        .insert(crate::observability::ResponseLogMeta {
+            tenant_id: Some(verified.tenant_id.to_string()),
+            data_workspace_id: verified.data_workspace_id.map(|id| id.to_string()),
+            actor_type: Some("user"),
+            error_code: None,
+        });
     apply_ui_proxy_security_headers(&mut resp);
     resp
 }
@@ -387,17 +442,18 @@ fn signed_identity_headers(
     session: &VerifiedUiProxySessionV1,
     ts_unix: i64,
 ) -> Option<Vec<(&'static str, String)>> {
-    let sig = sign_proxy_identity_headers(
+    let sig = sign_proxy_identity_headers_scoped(
         &session.proxy_hmac_key,
         session.tenant_id,
         &session.owner_principal_id,
         &session.owner_display_name,
         session.workspace_id,
+        session.data_workspace_id,
         session.generation,
         ts_unix,
     )
     .ok()?;
-    Some(vec![
+    let mut out = vec![
         ("x-aiguard-tenant-id", session.tenant_id.to_string()),
         (
             "x-aiguard-owner-principal",
@@ -411,7 +467,14 @@ fn signed_identity_headers(
         ("x-aiguard-generation", session.generation.to_string()),
         ("x-aiguard-auth-ts", ts_unix.to_string()),
         ("x-aiguard-auth-sig", sig),
-    ])
+    ];
+    if let Some(dws_id) = session.data_workspace_id {
+        out.push(("x-aiguard-data-workspace-id", dws_id.to_string()));
+    }
+    if let Some(slug) = &session.data_workspace_slug {
+        out.push(("x-aiguard-data-workspace-slug", slug.clone()));
+    }
+    Some(out)
 }
 
 fn is_hop_by_hop_or_stripped_request_header(name: &str) -> bool {
@@ -471,6 +534,10 @@ fn revocation_matches_session(
             tenant_id,
             mission_id,
         } => *tenant_id == my_tenant && *mission_id == session.workspace_id,
+        KillSwitchScope::DataWorkspace {
+            tenant_id,
+            data_workspace_id,
+        } => *tenant_id == my_tenant && session.data_workspace_id == Some(*data_workspace_id),
         _ => false,
     }
 }
@@ -561,16 +628,24 @@ async fn proxy_workspace_inner(
         && request.headers().contains_key("sec-websocket-key");
 
     // The upstream and the downstream queue must observe the same end of access.
+    let log_meta = crate::observability::ResponseLogMeta {
+        tenant_id: Some(verified.tenant_id.to_string()),
+        data_workspace_id: verified.data_workspace_id.map(|id| id.to_string()),
+        actor_type: Some("user"),
+        error_code: None,
+    };
     let remaining = service.ui_session_remaining(verified.expires_at);
     let endpoint = verified.internal_ui_endpoint.clone();
     let end = lifetime::session_end(remaining, async move {
         wait_for_session_revocation(&mut ws_rev_rx, &mut ks_rx, &verified).await
     });
-    if is_ws_upgrade {
-        return proxy_websocket(&endpoint, signed_headers, rest, request, end).await;
-    }
-
-    proxy_http_or_sse(&endpoint, signed_headers, rest, request, end).await
+    let mut response = if is_ws_upgrade {
+        proxy_websocket(&endpoint, signed_headers, rest, request, end).await
+    } else {
+        proxy_http_or_sse(&endpoint, signed_headers, rest, request, end).await
+    };
+    response.extensions_mut().insert(log_meta);
+    response
 }
 
 async fn wait_for_session_revocation(

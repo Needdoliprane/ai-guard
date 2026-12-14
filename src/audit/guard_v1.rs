@@ -191,6 +191,33 @@ pub(crate) fn validate_replay_event(db: &Connection, stored: &StoredEvent) -> an
                     .context("invalid GuardPort duration_us telemetry field")?;
                 projection["duration_us"] = json!(parsed);
             }
+            if let Some(dws_id) = stored
+                .event
+                .data
+                .get("data_workspace_id")
+                .and_then(Value::as_str)
+            {
+                anyhow::ensure!(
+                    uuid::Uuid::parse_str(dws_id)
+                        .ok()
+                        .is_some_and(|u| !u.is_nil() && u.to_string() == dws_id),
+                    "invalid GuardPort data_workspace_id event field"
+                );
+                projection["data_workspace_id"] = json!(dws_id);
+            }
+            if let Some(dws_slug) = stored
+                .event
+                .data
+                .get("data_workspace_slug")
+                .and_then(Value::as_str)
+            {
+                anyhow::ensure!(
+                    projection.get("data_workspace_id").is_some()
+                        && crate::aifm::valid_data_workspace_slug(dws_slug),
+                    "invalid GuardPort data_workspace_slug event field"
+                );
+                projection["data_workspace_slug"] = json!(dws_slug);
+            }
             anyhow::ensure!(
                 stored.event.data == projection,
                 "guard_v1 evaluation projection differs from its event"
@@ -415,6 +442,8 @@ pub struct NewGuardEvaluation<'a> {
     pub target_scope: &'a str,
     pub project_id: Option<&'a str>,
     pub agent_id: Option<&'a str>,
+    pub data_workspace_id: Option<&'a str>,
+    pub data_workspace_slug: Option<&'a str>,
     pub observed_at_ms: i64,
     pub duration_us: Option<u64>,
 }
@@ -433,6 +462,10 @@ pub struct HumanApprovalDecisionRecord {
     pub actor_principal: crate::identity::PrincipalRefV1,
     pub actor_display_name: String,
     pub decided_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_slug: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1112,6 +1145,12 @@ impl Store {
             event.data["duration_us"] =
                 json!(duration_us.min(crate::guard_v1::jcs::MAX_SAFE_INTEGER));
         }
+        if let Some(dws_id) = new_eval.data_workspace_id {
+            event.data["data_workspace_id"] = json!(dws_id);
+        }
+        if let Some(dws_slug) = new_eval.data_workspace_slug {
+            event.data["data_workspace_slug"] = json!(dws_slug);
+        }
         let (event, payload) = prepare_guard_event(&self.redactor, event)?;
         let stored = self.append_in_transaction(&tx, event, payload)?;
 
@@ -1741,6 +1780,16 @@ impl Store {
             return Err(IdentityFailureV1::Conflict.into());
         }
 
+        let (eval_dws_id, eval_dws_slug): (Option<String>, Option<String>) = tx
+            .query_row(
+                "SELECT json_extract(payload,'$.data.data_workspace_id'),
+                        json_extract(payload,'$.data.data_workspace_slug')
+                 FROM events WHERE seq=?1",
+                [eval.audit_seq],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((None, None));
         let decided_at = chrono::Utc::now().to_rfc3339();
         let record = HumanApprovalDecisionRecord {
             operation_id: operation_id.to_owned(),
@@ -1751,6 +1800,8 @@ impl Store {
             actor_principal: actor_principal.clone(),
             actor_display_name: actor_display_name.to_owned(),
             decided_at,
+            data_workspace_id: eval_dws_id,
+            data_workspace_slug: eval_dws_slug,
         };
         let mut event = Event::new(APPROVAL_DECISION_KIND);
         event.source = "ai-guard-gateway".into();

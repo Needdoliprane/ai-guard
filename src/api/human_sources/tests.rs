@@ -1812,6 +1812,7 @@ async fn head_on_owned_human_identity_and_owned_oidc_post_query_strings_return_4
                 revision: "test-1".into(),
                 default_capabilities: BTreeSet::from([HumanCapabilityV1::ReadMetadata]),
                 rules: vec![],
+                ..Default::default()
             },
         },
         audit,

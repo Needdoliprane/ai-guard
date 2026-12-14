@@ -58,6 +58,8 @@ export interface EphemeralSandboxViewV1 {
   pod_uid?: string;
   job_name: string;
   job_uid?: string;
+  data_workspace_id?: string;
+  data_workspace_slug?: string;
 }
 
 export interface EphemeralSandboxListResponseV1 {
@@ -89,7 +91,13 @@ export const EPHEMERAL_SANDBOX_STAGES: readonly EphemeralSandboxDisplayStatusV1[
 ];
 
 export const ephemeralSandboxUrls = {
-  list: () => "/api/v1/human/ephemeral-sandboxes",
+  list: (dataWorkspaceId?: string) => {
+    if (dataWorkspaceId !== undefined) {
+      if (!uuid(dataWorkspaceId)) throw new HumanContractError();
+      return `/api/v1/human/ephemeral-sandboxes?data_workspace_id=${dataWorkspaceId}`;
+    }
+    return "/api/v1/human/ephemeral-sandboxes";
+  },
   kill: (operationId: string) => {
     if (!uuid(operationId)) throw new HumanContractError();
     return `/api/v1/human/ephemeral-sandboxes/${operationId}/kill`;
@@ -201,6 +209,14 @@ export function parseEphemeralSandboxView(value: unknown): EphemeralSandboxViewV
     pod_uid: typeof value.pod_uid === "string" ? value.pod_uid : undefined,
     job_name: value.job_name,
     job_uid: typeof value.job_uid === "string" ? value.job_uid : undefined,
+    data_workspace_id:
+      typeof value.data_workspace_id === "string" && uuid(value.data_workspace_id)
+        ? value.data_workspace_id
+        : undefined,
+    data_workspace_slug:
+      typeof value.data_workspace_slug === "string" && value.data_workspace_slug.length <= 64
+        ? value.data_workspace_slug
+        : undefined,
   };
 }
 
