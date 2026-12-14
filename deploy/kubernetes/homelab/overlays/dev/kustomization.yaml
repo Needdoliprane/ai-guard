@@ -5,6 +5,7 @@ resources:
   - ../../base
 components:
   - ../../components/interconnect-aifm-guardport
+  - ../../components/aifm-worker-v2-egress
 patches:
   - path: gateway-pvc-patch.yaml
 images:

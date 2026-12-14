@@ -6,6 +6,7 @@ resources:
   - pdb.yaml
 components:
   - ../../components/interconnect-aifm-guardport
+  - ../../components/aifm-worker-v2-egress
 patches:
   - path: dashboard-patch.yaml
   - path: ingress-patch.yaml
