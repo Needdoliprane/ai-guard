@@ -59,8 +59,8 @@ use crate::{
         DeleteJobOutcome, JobLaunchSpec, JobResumeContextV1, KubernetesAuthorityV1,
         KubernetesCredentials, KubernetesError, KubernetesJobBackend, KubernetesJobError,
         MissionRequestPurpose, MissionResourceProfileV1, MissionRuntimeBackend, ObservedJob,
-        ObservedJobPod, ProjectedTokenSpec, RuntimeClassObservation, WorkerMtlsIdentitySpec,
-        deterministic_job_name, valid_dns_subdomain, valid_immutable_image,
+        ObservedJobPod, ProjectedTokenSpec, RuntimeClassObservation, WorkerLaunchContextV1,
+        WorkerMtlsIdentitySpec, deterministic_job_name, valid_dns_subdomain, valid_immutable_image,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -1115,6 +1115,11 @@ impl AifmService {
         self.egress_policy
             .set(policy)
             .map_err(|_| anyhow::anyhow!("AIFM server egress policy already attached"))
+    }
+
+    fn worker_c12_origin(&self) -> Option<(String, u16)> {
+        let endpoint = self.egress_policy.get()?.c12_control_endpoint.as_ref()?;
+        Some((endpoint.host.clone(), endpoint.port))
     }
 
     /// Attach a dedicated isolated browser origin for `/ui-proxy/workspaces/*` (PISTE-GUARD-04).
@@ -2919,6 +2924,39 @@ impl AifmService {
             );
             return Err(AifmServiceError::new(AifmErrorCodeV1::SandboxNotQualified));
         }
+        // OPUS-031: no deployed component enforces permits, kill-switch WorkerEgress and
+        // anti-SSRF on worker-v2-web web egress. Refuse the profile until a mediator is wired.
+        if profile == MissionResourceProfileV1::WorkerV2Web {
+            let _ = self.store.record_refusal(
+                self.installation_id,
+                self.tenant_id,
+                &identity.credential_id,
+                "mission.refused.sandbox_not_qualified",
+                &json!({
+                    "operation_id": operation_id,
+                    "profile": profile_name,
+                    "reason": "web_egress_mediator_unavailable",
+                }),
+                self.clock.now_unix(),
+            );
+            return Err(AifmServiceError::new(AifmErrorCodeV1::SandboxNotQualified));
+        }
+        // OPUS-027: worker-v2* requires the authoritative C12 origin to emit AIGUARD_C12_BASE_URL.
+        if profile.is_worker_v2() && self.worker_c12_origin().is_none() {
+            let _ = self.store.record_refusal(
+                self.installation_id,
+                self.tenant_id,
+                &identity.credential_id,
+                "mission.refused.sandbox_not_qualified",
+                &json!({
+                    "operation_id": operation_id,
+                    "profile": profile_name,
+                    "reason": "missing_c12_control_endpoint",
+                }),
+                self.clock.now_unix(),
+            );
+            return Err(AifmServiceError::new(AifmErrorCodeV1::SandboxNotQualified));
+        }
         if profile.requires_worker_projected_token()
             && ProjectedTokenSpec::is_forbidden_k8s_api_audience_str(&self.projected_token_audience)
         {
@@ -3133,6 +3171,20 @@ impl AifmService {
             _ => None,
         };
 
+        let worker_launch = match profile.is_worker_v2() {
+            false => None,
+            true => {
+                let (host, port) = self
+                    .worker_c12_origin()
+                    .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::SandboxNotQualified))?;
+                Some(WorkerLaunchContextV1::from_c12_endpoint(
+                    &host,
+                    port,
+                    &reserved.request.mission.policy_digest,
+                ))
+            }
+        };
+
         let spec = JobLaunchSpec {
             cluster_id: self.backend.cluster_id().to_owned(),
             namespace: self.backend.namespace().to_owned(),
@@ -3154,6 +3206,7 @@ impl AifmService {
             resume_context,
             data_workspace_id: reserved.data_workspace_id,
             data_workspace_slug: reserved.data_workspace_slug.clone(),
+            worker_launch,
         };
 
         // Pre-dispatch revocation/cancellation guard: abort without creating a K8s Job
