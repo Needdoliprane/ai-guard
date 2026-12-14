@@ -4167,9 +4167,13 @@ impl AifmService {
             _ => return,
         };
         if let Err(err) = res {
-            eprintln!(
-                "warm-pool pod termination failed on live kill-switch callback for tenant={} revocation_id={}",
-                self.tenant_id, record.revocation_id
+            crate::observability::gateway_warn_with(
+                &format!(
+                    "warm-pool pod termination failed on live kill-switch callback for tenant={} revocation_id={}",
+                    self.tenant_id, record.revocation_id
+                ),
+                Some(&my_tenant),
+                record.scope.data_workspace_id(),
             );
             let _ = self.store.record_refusal(
                 self.installation_id,
@@ -4204,9 +4208,14 @@ impl AifmService {
             )
         {
             warm_pool_term_failed = true;
-            eprintln!(
-                "warm-pool pod termination failed during mission kill-switch for tenant={} mission_id={} revocation_id={}",
-                self.tenant_id, mission_id, revocation_id
+            let tenant_str = self.tenant_id.to_string();
+            crate::observability::gateway_warn_with(
+                &format!(
+                    "warm-pool pod termination failed during mission kill-switch for tenant={} mission_id={} revocation_id={}",
+                    self.tenant_id, mission_id, revocation_id
+                ),
+                Some(&tenant_str),
+                None,
             );
             let _ = self.store.record_refusal(
                 self.installation_id,
@@ -4255,9 +4264,14 @@ impl AifmService {
                 wp.terminate_pods_for_tenant(self.tenant_id, now.saturating_mul(1_000).max(1))
         {
             warm_pool_term_failed = true;
-            eprintln!(
-                "warm-pool pod termination failed during tenant kill-switch for tenant={} revocation_id={}",
-                self.tenant_id, revocation_id
+            let tenant_str = self.tenant_id.to_string();
+            crate::observability::gateway_warn_with(
+                &format!(
+                    "warm-pool pod termination failed during tenant kill-switch for tenant={} revocation_id={}",
+                    self.tenant_id, revocation_id
+                ),
+                Some(&tenant_str),
+                None,
             );
             let _ = self.store.record_refusal(
                 self.installation_id,

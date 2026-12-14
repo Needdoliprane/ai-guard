@@ -309,6 +309,49 @@ pub fn log_service_event(service: &str, level: &str, message: &str, extra: &[(&s
     emit_json_object(&map, false);
 }
 
+/// Non-fatal gateway warning (kill-switch, revocation, reconciliation) as one canonical
+/// NDJSON `warn` line on `stdout`, instead of raw `eprintln!` text outside the contract.
+pub(crate) fn gateway_warn(message: &str) {
+    log_service_event(SERVICE_GATEWAY, "warn", message, &[]);
+}
+
+/// [`gateway_warn`] with structured `tenant_id` and optional `data_workspace_id` context fields.
+pub(crate) fn gateway_warn_with(
+    message: &str,
+    tenant_id: Option<&str>,
+    data_workspace_id: Option<Uuid>,
+) {
+    let mut extra = Vec::with_capacity(2);
+    if let Some(tenant) = tenant_id.filter(|t| !t.is_empty()) {
+        extra.push(("tenant_id", json!(tenant)));
+    }
+    if let Some(dws) = data_workspace_id.filter(|id| !id.is_nil()) {
+        extra.push(("data_workspace_id", json!(dws.to_string())));
+    }
+    log_service_event(SERVICE_GATEWAY, "warn", message, &extra);
+}
+
+/// [`gateway_warn`] counterpart for a kill-switch background task that panicked.
+pub(crate) fn gateway_error(message: &str) {
+    log_service_event(SERVICE_GATEWAY, "error", message, &[]);
+}
+
+/// [`gateway_error`] with structured `tenant_id` and optional `data_workspace_id` context fields.
+pub(crate) fn gateway_error_with(
+    message: &str,
+    tenant_id: Option<&str>,
+    data_workspace_id: Option<Uuid>,
+) {
+    let mut extra = Vec::with_capacity(2);
+    if let Some(tenant) = tenant_id.filter(|t| !t.is_empty()) {
+        extra.push(("tenant_id", json!(tenant)));
+    }
+    if let Some(dws) = data_workspace_id.filter(|id| !id.is_nil()) {
+        extra.push(("data_workspace_id", json!(dws.to_string())));
+    }
+    log_service_event(SERVICE_GATEWAY, "error", message, &extra);
+}
+
 fn default_error_code(status: StatusCode) -> Option<&'static str> {
     match status.as_u16() {
         400 => Some("HTTP_400_BAD_REQUEST"),

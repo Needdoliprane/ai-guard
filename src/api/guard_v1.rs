@@ -3330,9 +3330,22 @@ async fn flush_pending_revocation_debt(state: &GatewayState, tenant_id: &str) {
                     .clear_persisted_revocation_debt(&debt.tenant_id, &debt.req.revocation_id);
             }
             Ok(Err(_)) | Err(_) => {
-                eprintln!(
-                    "guard_v1 revocation catch-up audit write still unavailable for tenant={} revocation_id={}; re-queued",
-                    debt.tenant_id, debt.req.revocation_id
+                let dws_id = (debt.req.subject_kind == "data_workspace")
+                    .then(|| {
+                        debt.req
+                            .subject_key
+                            .strip_prefix("data_workspace:")
+                            .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+                            .filter(|id| !id.is_nil())
+                    })
+                    .flatten();
+                crate::observability::gateway_warn_with(
+                    &format!(
+                        "guard_v1 revocation catch-up audit write still unavailable for tenant={} revocation_id={}; re-queued",
+                        debt.tenant_id, debt.req.revocation_id
+                    ),
+                    Some(&debt.tenant_id),
+                    dws_id,
                 );
                 state.guard_v1.enqueue_revocation_debt(debt);
             }
@@ -3740,9 +3753,13 @@ async fn activate_kill_switch_from_revocation(
                     Err(err) => {
                         // PNC-G5: Never silently swallow K8s/store errors during kill-switch;
                         // log non-secret diagnostic and keep live Mission/WorkerEgress kill-switch active.
-                        eprintln!(
-                            "ai-guard kill-switch warning: AIFM mission revocation propagation failed for revocation_id={} code={:?}; live kill-switch remains active",
-                            row.revocation_id, err.code
+                        crate::observability::gateway_warn_with(
+                            &format!(
+                                "ai-guard kill-switch warning: AIFM mission revocation propagation failed for revocation_id={} code={:?}; live kill-switch remains active",
+                                row.revocation_id, err.code
+                            ),
+                            Some(tenant_id),
+                            None,
                         );
                         None
                     }
@@ -3777,9 +3794,13 @@ async fn activate_kill_switch_from_revocation(
                         cleanup_confirmed: rep.cleanup_confirmed,
                     }),
                     Err(err) => {
-                        eprintln!(
-                            "ai-guard kill-switch warning: AIFM data_workspace revocation propagation failed for revocation_id={} code={:?}; live data_workspace kill-switch remains active",
-                            row.revocation_id, err.code
+                        crate::observability::gateway_warn_with(
+                            &format!(
+                                "ai-guard kill-switch warning: AIFM data_workspace revocation propagation failed for revocation_id={} code={:?}; live data_workspace kill-switch remains active",
+                                row.revocation_id, err.code
+                            ),
+                            Some(tenant_id),
+                            Some(dws_id),
                         );
                         None
                     }
@@ -3794,9 +3815,13 @@ async fn activate_kill_switch_from_revocation(
         {
             Ok(rep) => Some(rep),
             Err(err) => {
-                eprintln!(
-                    "ai-guard kill-switch warning: AIFM tenant-wide revocation propagation failed for revocation_id={} code={:?}; live tenant kill-switch remains active",
-                    row.revocation_id, err.code
+                crate::observability::gateway_warn_with(
+                    &format!(
+                        "ai-guard kill-switch warning: AIFM tenant-wide revocation propagation failed for revocation_id={} code={:?}; live tenant kill-switch remains active",
+                        row.revocation_id, err.code
+                    ),
+                    Some(tenant_id),
+                    None,
                 );
                 None
             }
@@ -3826,9 +3851,13 @@ async fn activate_kill_switch_from_revocation(
                 {
                     Ok(rep) => Some(rep),
                     Err(err) => {
-                        eprintln!(
-                            "ai-guard kill-switch warning: AIFM identifier revocation propagation failed for revocation_id={} code={:?}; live WorkerEgress kill-switch remains active",
-                            row.revocation_id, err.code
+                        crate::observability::gateway_warn_with(
+                            &format!(
+                                "ai-guard kill-switch warning: AIFM identifier revocation propagation failed for revocation_id={} code={:?}; live WorkerEgress kill-switch remains active",
+                                row.revocation_id, err.code
+                            ),
+                            Some(tenant_id),
+                            None,
                         );
                         None
                     }
@@ -3943,9 +3972,13 @@ pub(super) async fn record_durable_mission_revocation(
     match write_res {
         Ok(Ok(_)) => {}
         Ok(Err(_)) | Err(_) => {
-            eprintln!(
-                "failed to durably mirror AIFM mission revocation to GuardPort SQLite for tenant={} mission_id={}; queued for catch-up",
-                tenant_id, mission_id
+            crate::observability::gateway_warn_with(
+                &format!(
+                    "failed to durably mirror AIFM mission revocation to GuardPort SQLite for tenant={} mission_id={}; queued for catch-up",
+                    tenant_id, mission_id
+                ),
+                Some(tenant_id),
+                None,
             );
             state.guard_v1.enqueue_revocation_debt(debt);
         }
