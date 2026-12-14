@@ -378,6 +378,7 @@ struct LoopbackPersistentWorkspaceBackend {
     volumes_root: PathBuf,
     running: Mutex<HashMap<Uuid, LiveUnleashServer>>,
     fail_kill: std::sync::atomic::AtomicBool,
+    fail_start: std::sync::atomic::AtomicBool,
 }
 
 impl LoopbackPersistentWorkspaceBackend {
@@ -387,6 +388,7 @@ impl LoopbackPersistentWorkspaceBackend {
             volumes_root,
             running: Mutex::new(HashMap::new()),
             fail_kill: std::sync::atomic::AtomicBool::new(false),
+            fail_start: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -411,6 +413,12 @@ impl PersistentWorkspaceBackend for LoopbackPersistentWorkspaceBackend {
             .lock()
             .expect("lock running")
             .insert(record.workspace_id, srv);
+        if self.fail_start.load(Ordering::Acquire) {
+            return Err(PersistentWorkspaceBackendError::new(
+                "simulated failure after the workload was launched",
+                true,
+            ));
+        }
         Ok(endpoint)
     }
 
@@ -2799,4 +2807,104 @@ async fn opus_035_minimum_idle_sleep_is_touched_before_the_threshold() {
     gw.clock.advance(29);
     assert_eq!(browse().await.unwrap().status(), StatusCode::OK);
     assert_eq!(last_active(), BASE_NOW + 30);
+}
+
+/// OPUS-038: a start that fails after the runtime launched the workload destroys it, keeps the
+/// volume and leaves the workspace startable.
+#[tokio::test]
+async fn opus_038_failed_start_destroys_the_launched_workload() {
+    let h = boot_test_gateway().await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", h.addr);
+    let inst = h.installation_id;
+    let created: Value = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&create_workspace_payload(
+            "alice@entreprise-a",
+            "Alice Martin",
+            "OPUS-038 start failure",
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_id = created["workspace_id"].as_str().unwrap().to_owned();
+    let workspace_id = Uuid::parse_str(&ws_id).unwrap();
+    let volume_dir = h
+        .backend
+        .volume_dir(created["volume_name"].as_str().unwrap());
+    let start_url =
+        format!("{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}/start");
+
+    h.backend.fail_start.store(true, Ordering::Release);
+    let failed = client
+        .post(&start_url)
+        .bearer_auth(AIFM_OP_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        !h.backend
+            .running
+            .lock()
+            .unwrap()
+            .contains_key(&workspace_id),
+        "OPUS-038: the workload launched by the failed start is still running"
+    );
+    assert!(volume_dir.exists(), "the volume must survive the cleanup");
+
+    h.backend.fail_start.store(false, Ordering::Release);
+    let started: Value = client
+        .post(&start_url)
+        .bearer_auth(AIFM_OP_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(started["state"], "RUNNING");
+    assert_eq!(started["generation"], 2);
+}
+
+/// OPUS-038: `.status.podIP` is empty right after `kubectl apply`; the backend must wait for the
+/// Pod to be Ready before reading it.
+#[test]
+fn opus_038_kubernetes_start_waits_for_pod_ready_before_reading_pod_ip() {
+    let dir = TempDir::new().unwrap();
+    let ready = dir.path().join("ready");
+    let kubectl = dir.path().join("kubectl");
+    fs::write(
+        &kubectl,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n\
+             *' apply -f -') cat >/dev/null ;;\n\
+             *' wait --for=condition=Ready pod/'*) : > '{ready}' ;;\n\
+             *'jsonpath={{.status.podIP}}') [ -f '{ready}' ] && printf 10.0.0.9 ;;\n\
+             esac\nexit 0\n",
+            ready = ready.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o700)).unwrap();
+    let backend = agentsandbox::aifm::KubernetesPersistentWorkspaceBackend::new(
+        kubectl,
+        None,
+        "ai-guard".into(),
+        "local-path".into(),
+        "ai-guard-unleash-workspace-worker".into(),
+        "gvisor".into(),
+        None,
+    );
+    let record = workspace_record(agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1::Kubernetes);
+    assert_eq!(
+        backend.start_workspace(&record, &[0x42u8; 32]),
+        Ok("http://10.0.0.9:3000".to_owned())
+    );
 }

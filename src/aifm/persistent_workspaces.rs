@@ -1706,6 +1706,23 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
             .output();
         self.apply_json(&pod)?;
 
+        let pod_ref = format!("pod/{}", record.workload_name);
+        let ready = self
+            .kubectl_cmd()
+            .args(["wait", "--for=condition=Ready", &pod_ref, "--timeout=60s"])
+            .output()
+            .map_err(|e| {
+                PersistentWorkspaceBackendError::new(format!("kubectl wait pod failed: {e}"), true)
+            })?;
+        if !ready.status.success() {
+            return Err(PersistentWorkspaceBackendError::new(
+                format!(
+                    "workspace pod not Ready: {}",
+                    String::from_utf8_lossy(&ready.stderr).trim()
+                ),
+                true,
+            ));
+        }
         let ip_out = self
             .kubectl_cmd()
             .args([

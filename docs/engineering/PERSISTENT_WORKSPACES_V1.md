@@ -62,6 +62,10 @@ Pause and kill require a successful backend response before recording `PAUSED` o
 
 La pause et l’arrêt exigent une réponse positive du moteur avant d’enregistrer `PAUSED` ou `KILLED`. Un moteur indisponible entraîne un `503`, même si le volume est conservé. Les accès déjà révoqués par la demande d’arrêt restent révoqués.
 
+A start that fails in the backend destroys any workload already launched, keeps the volume and returns `503`; state and generation are unchanged. On Kubernetes the backend waits up to 60 s for the Pod to be `Ready` before reading its IP.
+
+Un démarrage en échec côté moteur détruit la charge déjà lancée, conserve le volume et renvoie `503` ; l’état et la génération ne changent pas. Sous Kubernetes, le moteur attend jusqu’à 60 s que le Pod soit `Ready` avant de lire son IP.
+
 Retrying a confirmed stop preserves its timestamp, reason and generation. Each retry remains audited and can still request volume removal.
 
 La répétition d’un arrêt confirmé conserve son horodatage, son motif et sa génération. Chaque nouvelle demande reste auditée et peut encore demander la suppression du volume.

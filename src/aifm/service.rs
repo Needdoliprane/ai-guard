@@ -1484,6 +1484,10 @@ impl AifmService {
         )?;
         let endpoint = backend
             .start_workspace(&record, &proxy_hmac_key)
+            .inspect_err(|_| {
+                // A failed start may have launched the workload: never leave it unregistered.
+                let _ = backend.kill_workspace(&record, false);
+            })
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
         match self.store.mark_persistent_workspace_running(
             self.installation_id,
