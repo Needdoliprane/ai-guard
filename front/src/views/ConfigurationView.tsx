@@ -223,7 +223,11 @@ export function ConfigurationView({
               <div className="flex items-center gap-2 text-xs opacity-80">
                 <span>{t("integrityVerifiedAt")}:</span>
                 <RelativeTime iso={integrity.read_receipt.received_at} />
-                <span className="font-mono text-[11px]">{integrity.read_receipt.received_at}</span>
+                <span className="tabular-nums">
+                  ({new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", { timeStyle: "medium" }).format(
+                    new Date(integrity.read_receipt.received_at),
+                  )})
+                </span>
               </div>
             </div>
 
@@ -290,6 +294,7 @@ export function ConfigurationView({
                 { label: t("integrityHeadHash"), value: integrity.head_hash },
                 { label: t("integrityReceiptId"), value: integrity.read_receipt.audit_event_id },
                 { label: t("integrityRequestId"), value: integrity.read_receipt.request_id },
+                { label: "Verified At (UTC)", value: integrity.read_receipt.received_at },
                 { label: t("integrityArchivedSeq"), value: String(integrity.retention.archived_through_seq) },
                 ...(integrity.error ? [{ label: t("integrityErrorLabel"), value: integrity.error }] : []),
               ]}
