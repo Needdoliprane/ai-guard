@@ -64,6 +64,8 @@ mod brokers;
 #[path = "build_identity/http_tests.rs"]
 mod build_identity_http_tests;
 mod control_transport;
+#[cfg(test)]
+mod dashboard_relay_key_tests;
 mod egress;
 mod egress_policy;
 mod guard_v1;
@@ -2521,6 +2523,43 @@ async fn export(
 /// per-tenant fairness. Stripped by `ingress` on both inbound and outbound edges.
 pub(crate) const STREAM_TENANT_HEADER: &str = "x-aiguard-stream-tenant";
 
+/// OPUS-028: opaque client key named by an ai-guard relay (ingress, then
+/// dashboard) for anonymous OIDC fairness. Never an identity or a permission.
+pub(crate) const RELAY_CLIENT_KEY_HEADER: &str = "x-aiguard-client-key";
+
+/// Set only by an explicit operator flag on a listener that only ai-guard
+/// relays can reach (NetworkPolicy). Never derived from request data.
+#[derive(Clone, Copy)]
+pub(crate) struct TrustedRelayClientKey;
+
+/// Trust the relay client key on every request of `router`.
+pub fn trust_relay_client_key(router: Router) -> Router {
+    router.layer(axum::Extension(TrustedRelayClientKey))
+}
+
+/// 32 lowercase hex digits. One IPv6 subscriber usually owns a whole /64.
+pub(crate) fn client_key_for_ip(ip: std::net::IpAddr) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"aiguard-relay-client-v1:");
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(ip) => hasher.update(ip.octets()),
+        std::net::IpAddr::V6(ip) => hasher.update(&ip.octets()[..8]),
+    }
+    hex::encode(&hasher.finalize()[..16])
+}
+
+/// The single well-formed relay key of `headers`, if any.
+pub(crate) fn relay_client_key(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(RELAY_CLIENT_KEY_HEADER).iter();
+    let value = values.next()?.to_str().ok()?;
+    (values.next().is_none()
+        && value.len() == 32
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    .then_some(value)
+}
+
 pub(super) fn stream_tenant_header_value(tenant_id: &str) -> HeaderValue {
     let mut hasher = Sha256::new();
     hasher.update(b"aiguard-stream-tenant-v1:");
@@ -2792,6 +2831,11 @@ fn dashboard_router_with_bounds(
         .route("/auth/oidc/tokens", post(dashboard_oidc_proxy))
         .route("/auth/oidc/refresh", post(dashboard_oidc_proxy))
         .route("/auth/oidc/logout", post(dashboard_oidc_proxy))
+        // Native CLI routes (OPUS-196): Kubernetes publishes only this origin.
+        .route("/auth/oidc/cli-profile", get(dashboard_oidc_proxy))
+        .route("/auth/oidc/native-intent", post(dashboard_oidc_proxy))
+        .route("/auth/oidc/admit", post(dashboard_oidc_proxy))
+        .route("/auth/oidc/rotate", post(dashboard_oidc_proxy))
         .route_service(
             "/auth/oidc/complete",
             tower_http::services::ServeFile::new(front.join("index.html")),
@@ -2973,8 +3017,9 @@ async fn dashboard_oidc_proxy(
     }
     let corr = crate::observability::correlation_from_request(&request);
     if state.owned_sources && state.oidc_web_origin.is_none() {
-        let allowed = request.method() == "GET"
-            && ["/auth/oidc/status", "/auth/oidc/cli-profile"].contains(&request.uri().path());
+        // Without the OIDC proxy only the public status is relayed; the native
+        // CLI then stops at its preflight (OPUS-196).
+        let allowed = request.method() == "GET" && request.uri().path() == "/auth/oidc/status";
         if !allowed {
             return Err(human_sources::unavailable());
         }
@@ -3012,7 +3057,19 @@ async fn dashboard_oidc_proxy(
     })?;
     let path = request.uri().path();
     let callback = request.method() == "GET" && path == "/auth/oidc/callback";
-    if oidc::browser_post(request.method(), path) && !oidc::same_origin(request.headers(), enabled)
+    let admit = request.method() == "POST" && path == "/auth/oidc/admit";
+    // A native CLI logout carries neither Origin nor browser Fetch Metadata;
+    // the gateway still applies native() or web() to the session kind.
+    let native_logout = request.method() == "POST"
+        && path == "/auth/oidc/logout"
+        && !request.headers().contains_key(header::ORIGIN)
+        && request
+            .headers()
+            .get("sec-fetch-site")
+            .is_none_or(|site| site == "none");
+    if oidc::browser_post(request.method(), path)
+        && !native_logout
+        && !oidc::same_origin(request.headers(), enabled)
     {
         return Err(human::failure(
             StatusCode::FORBIDDEN,
@@ -3055,6 +3112,22 @@ async fn dashboard_oidc_proxy(
             call = call.header(name, value);
         }
     }
+    // OPUS-028: name the browser to the gateway. Behind the ai-guard ingress the
+    // TCP peer is the ingress Pod: only a trusted listener relays its key.
+    let client_key = request
+        .extensions()
+        .get::<TrustedRelayClientKey>()
+        .and_then(|_| relay_client_key(request.headers()))
+        .map(str::to_owned)
+        .or_else(|| {
+            request
+                .extensions()
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .map(|peer| client_key_for_ip(peer.0.ip()))
+        });
+    if let Some(key) = client_key {
+        call = call.header(RELAY_CLIENT_KEY_HEADER, key);
+    }
     let secure_cookie = oidc::secure_cookie_origin(enabled);
     if let Some(cookie) = oidc::correlation_cookie(request.headers(), secure_cookie)? {
         call = call.header(
@@ -3082,7 +3155,8 @@ async fn dashboard_oidc_proxy(
     if !(status.is_client_error()
         || status.is_server_error()
         || status == StatusCode::OK
-        || status == StatusCode::SEE_OTHER)
+        || status == StatusCode::SEE_OTHER
+        || admit && status == StatusCode::CREATED)
     {
         return Err(oidc::invalid_request());
     }

@@ -41,6 +41,7 @@ spec:
             - "--shared-tenants"
             - "--oidc-web-origin"
             - "https://ai-guard.dev.k8s.home.arpa"
+            - "--trust-ingress-client-key"
             - "--front-dir"
             - "/app/front"
           env:

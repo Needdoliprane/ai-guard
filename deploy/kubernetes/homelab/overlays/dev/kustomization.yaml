@@ -8,6 +8,10 @@ components:
   - ../../components/aifm-worker-v2-egress
 patches:
   - path: gateway-pvc-patch.yaml
+  - path: ingress-trusted-forwarder-patch.yaml
+    target:
+      kind: Deployment
+      name: ingress
 images:
   - name: ghcr.io/needdoliprane/ai-guard-control
     newName: registry.k8s.home.arpa/dev/ai-guard-control

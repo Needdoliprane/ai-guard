@@ -290,7 +290,7 @@ V2 resume binds the retained creation inode/owner and planned namespace to the a
 | Component | Responsibility |
 |---|---|
 | Gateway Rust | Owns Web PKCE transactions, validates provider responses and API access tokens, admits sessions, applies claim mapping and control-side permissions, and records authentication audit. |
-| Dashboard Rust | Serves the compiled frontend and proxies only fixed authentication routes to its configured gateway. It does not authenticate users by a business-session cookie. |
+| Dashboard Rust | Serves the compiled frontend, proxies the fixed Web routes and, with its OIDC proxy in owned mode, the four native CLI routes; it never adds an `Origin` header and does not authenticate users by a business-session cookie. |
 | Browser | Uses the public Web client. Keeps access/refresh tokens in memory after the gateway's one-time delivery. `POST /auth/oidc/start` rotates a fresh short-lived opaque cookie (never pre-seeded by `/status`) and issues a one-time `correlation_token` kept across the redirect in origin-scoped `sessionStorage` and cleared immediately at `redeem()`/`close()`; neither contains any bearer token or PKCE verifier. |
 | Human CLI | Uses a separate public client, an external browser and an ephemeral loopback listener. Owns its PKCE exchange; the gateway independently validates and admits the access token. |
 | Broker and worker | Keep their separate execution identities. A human SSO login provides no `runner` credential and places no human token in a worker. |
@@ -467,6 +467,8 @@ anonymous login work and the native refresh gate.
 | Bound within one running gateway | Limit |
 |---|---|
 | Anonymous login work, including pending exchanges/deliveries | 224 retained operations |
+| Unverified starts retained per anonymous caller bucket | 28 retained starts; beyond 28, FIFO recycling of the bucket's own oldest unverified start (never another bucket) |
+| Anonymous starts per caller bucket in one one-second window | 4 starts (keyed on the trusted relay client key when enabled, otherwise the TCP peer) |
 | Verified native CLI refresh work | 32 retained operations |
 | Both classes combined | 256 retained operations |
 | Starts in one shared one-second window | 8 anonymous + 8 verified native; 16 total |
@@ -724,7 +726,7 @@ Enable the dashboard's fixed proxy in `--human-source-mode owned_sources` with t
  "--oidc-web-origin", "https://guard.example.invalid"]
 ```
 
-Adapt the upstream to the actual internal gateway route and verify the built asset path in your image. `--shared-tenants` is required for the V1 `owned_sources` dashboard (legacy fixed viewer-token mode was removed in V1); it does not grant users access to all tenants. For the local DEMO set `--oidc-web-origin` to `http://127.0.0.1:4000`. The dashboard needs only its fixed gateway route, not direct access to the IdP. Neither service requires an engine socket or a mount of the project being executed.
+Adapt the upstream to the actual internal gateway route and verify the built asset path in your image. `--shared-tenants` is required for the V1 `owned_sources` dashboard (legacy fixed viewer-token mode was removed in V1); it does not grant users access to all tenants. For the local DEMO set `--oidc-web-origin` to `http://127.0.0.1:4000`. The dashboard needs only its fixed gateway route, not direct access to the IdP. Behind a reverse proxy and the ai-guard `ingress` (e.g. Kubernetes), pass `--oidc-trust-relay-client-key` to `gateway`, `--trust-ingress-client-key` to `dashboard`, and `--trusted-forwarder <CIDR,…>` to `ingress` so anonymous OIDC fairness keys on the relayed client rather than a shared Pod IP; enable each flag only when a NetworkPolicy restricts peers to the trusted hop (all three remain off by default in Compose). Neither service requires an engine socket or a mount of the project being executed.
 
 The Rust listeners are HTTP listeners; configuring an HTTPS public origin does not create TLS termination. Prepare and qualify the approved transport before exposing the installation. The existing [Keycloak guide](../keycloak/README.md) covers the provider project, DNS and public DEMO accounts. The legacy base Compose files do not attach the gateway to the identity network. The standalone SSO files above do, using the explicitly inspected external network. For a manual deployment, prepare that narrowly scoped gateway connection while preserving the same issuer and leaving dashboard/workers outside it; a declared topology does not prove successful interoperability.
 
@@ -770,6 +772,8 @@ Run the trusted CLI on the user's workstation, pointing to the **gateway origin*
 ```sh
 AIGUARD_BIN="$(pwd)/target/debug/agentsandbox"
 "$AIGUARD_BIN" human sso --gateway https://guard-api.example.invalid
+# On Kubernetes homelab (published dashboard origin with public homelab CA, never a key):
+"$AIGUARD_BIN" human sso --gateway https://ai-guard.<env>.k8s.home.arpa --gateway-ca-file <homelab-ca.pem>
 ```
 
 Use the actual gateway address. An isolated local gateway can use `http://127.0.0.1:8787`. The CLI verifies HTTPS, disables ambient proxies, redirects and automatic retries, and accepts HTTP only on a literal loopback IP. If the supported system browser launcher is unavailable, restart explicitly with `--browser manual`. That option prints a transient authorization URL to open in an external browser; it is not a headless/device/password flow. Keep that URL private and out of logs. A browser must return to this same workstation's ephemeral listener.

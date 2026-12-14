@@ -2310,3 +2310,14 @@ déjà journalisé, avec son identifiant et son reçu exacts. Un Store14,
 une origine absente ou une portée divergente conservent l’obligation
 ouverte. Le port du serveur et la validation du producteur restent
 deux étapes distinctes.
+
+## 14 décembre 2026 — OPUS-028, clé client relayée et recyclage du seau anonyme
+
+Derrière `Traefik → ingress → dashboard → gateway` en Kubernetes homelab, tous les navigateurs partageaient le même pair TCP (le Pod `dashboard`) comme clé du seau anonyme OIDC (`ANONYMOUS_BUCKET_SLOTS = 28`, `pkce_ttl = 300 s`), permettant un verrouillage `429 capacity_exhausted` de 5 minutes pour tous les tenants après 28 `POST /auth/oidc/start` abandonnés (reprise de la recommandation « Rate-limiting par IP amont » de [AUDIT_RUN_3_20261130.md](AUDIT_RUN_3_20261130.md)).
+
+Arbitrages actés :
+- **D1 (recyclage FIFO intra-seau)** : un seau anonyme saturé recycle son propre plus ancien start non vérifié au lieu de renvoyer `429` ; aucun autre seau ni aucune session ou livraison en cours n'est déplacé.
+- **D2 (clé client relayée opaque)** : en-tête `x-aiguard-client-key` (32 hex SHA-256 tronqué, /64 pour IPv6, retiré à l'entrée par `ingress` et jamais cru sans drapeau opérateur explicite) propagé sur la chaîne `ingress --trusted-forwarder <CIDR>` (dernier saut `X-Forwarded-For` de Traefik uniquement) → `dashboard --trust-ingress-client-key` (protégé par la NetworkPolicy `ai-guard-dashboard-internal`) → `gateway --oidc-trust-relay-client-key`.
+- **D3 (risque résiduel)** : les clients derrière un même NAT d'entreprise partagent encore un seau ; le recyclage FIFO supprime le verrouillage de 300 s, la borne de débit (4/s) et la capacité globale restent applicables.
+- **D4 (ordre de déploiement)** : les drapeaux C5 ne sont déployés qu'après une image contenant C1–C4 ; au retour arrière, retirer les manifests C5 avant l'image.
+- **D5 (Compose)** : les trois drapeaux restent désactivés par défaut en Compose.

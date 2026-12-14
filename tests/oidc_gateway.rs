@@ -1,17 +1,21 @@
 //! OIDC gateway and dashboard HTTP boundaries. No IdP or runtime.
 mod support;
 use agentsandbox::{
-    api::{GatewayState, dashboard_router_with_oidc, gateway_router},
+    api::{
+        GatewayState, dashboard_router_with_human_mode, dashboard_router_with_oidc, gateway_router,
+    },
     audit::Store,
     policy::Policy,
     redaction::Redactor,
 };
 use axum::{
+    Json, Router,
     body::{Body, to_bytes},
-    http::{Request, StatusCode},
+    http::{HeaderMap, Request, StatusCode, Uri},
+    routing::{MethodFilter, MethodRouter, on},
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 
 fn fixture() -> (tempfile::TempDir, axum::Router) {
@@ -226,4 +230,224 @@ async fn cross_site_exception_is_limited_to_get_callback() {
         StatusCode::FORBIDDEN,
         "disabled OIDC preserves the existing cross-site guard"
     );
+}
+
+/// OPUS-196: the Kubernetes homelab publishes only the dashboard origin.
+const K8S_WEB_ORIGIN: &str = "https://ai-guard.dev.k8s.home.arpa";
+
+/// Upstream hits: path, forwarded Authorization, whether an Origin was sent.
+type Hits = Arc<Mutex<Vec<(String, Option<String>, bool)>>>;
+
+fn recorded(filter: MethodFilter, hits: &Hits, status: StatusCode, reply: Value) -> MethodRouter {
+    let hits = hits.clone();
+    on(filter, move |headers: HeaderMap, uri: Uri| async move {
+        hits.lock().unwrap().push((
+            uri.path().to_owned(),
+            headers
+                .get("authorization")
+                .map(|value| value.to_str().unwrap().to_owned()),
+            headers.contains_key("origin"),
+        ));
+        (status, Json(reply))
+    })
+}
+
+/// A loopback stand-in for the gateway native OIDC routes, on an ephemeral port.
+async fn native_gateway_stub() -> (String, Hits, tokio::task::JoinHandle<()>) {
+    let hits = Hits::default();
+    let profile = json!({"version":1,"enabled":true,"native_admission_available":true});
+    let intent = json!({"version":1,"intent_id":"7f1c1d1e-0000-4000-8000-000000000001","expires_at":"2026-12-14T00:05:00Z"});
+    let stub = Router::new()
+        .route(
+            "/auth/oidc/cli-profile",
+            recorded(MethodFilter::GET, &hits, StatusCode::OK, profile),
+        )
+        .route(
+            "/auth/oidc/native-intent",
+            recorded(MethodFilter::POST, &hits, StatusCode::OK, intent),
+        )
+        .route(
+            "/auth/oidc/admit",
+            recorded(
+                MethodFilter::POST,
+                &hits,
+                StatusCode::CREATED,
+                json!({"version":1,"generation":1}),
+            ),
+        )
+        .route(
+            "/auth/oidc/rotate",
+            recorded(
+                MethodFilter::POST,
+                &hits,
+                StatusCode::OK,
+                json!({"version":1,"generation":2}),
+            ),
+        )
+        .route(
+            "/auth/oidc/logout",
+            recorded(
+                MethodFilter::POST,
+                &hits,
+                StatusCode::OK,
+                json!({"version":1,"local_session":"closed"}),
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, stub).await.unwrap();
+    });
+    (upstream, hits, server)
+}
+
+fn owned_dashboard(
+    upstream: &str,
+    oidc_web_origin: Option<&str>,
+) -> (tempfile::TempDir, axum::Router) {
+    let files = support::private_tempdir();
+    std::fs::write(
+        files.path().join("index.html"),
+        "<!doctype html><title>dashboard</title>",
+    )
+    .unwrap();
+    let router = dashboard_router_with_human_mode(
+        upstream,
+        None,
+        files.path().to_path_buf(),
+        oidc_web_origin.map(str::to_owned),
+        true,
+    )
+    .unwrap();
+    (files, router)
+}
+
+/// A native CLI request: no Origin, no Sec-Fetch-*, an optional bearer.
+async fn native_call(
+    router: &axum::Router,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("accept", "application/json");
+    if let Some(token) = bearer {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    let body = if method == "POST" {
+        request = request.header("content-type", "application/json");
+        Body::from("{\"version\":1}")
+    } else {
+        Body::empty()
+    };
+    let response = router
+        .clone()
+        .oneshot(request.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 65_536).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// OPUS-196 C1: the owned dashboard with its OIDC proxy relays the native CLI
+/// routes, so the CLI needs no port-forward to the unpublished gateway port.
+#[tokio::test]
+async fn owned_dashboard_relays_the_native_cli_oidc_routes() {
+    let (upstream, hits, server) = native_gateway_stub().await;
+    let (_files, router) = owned_dashboard(&upstream, Some(K8S_WEB_ORIGIN));
+    for (method, path, bearer) in [
+        ("GET", "/auth/oidc/cli-profile", None),
+        ("POST", "/auth/oidc/native-intent", None),
+        ("POST", "/auth/oidc/rotate", Some("cli-access")),
+    ] {
+        let (status, body) = native_call(&router, method, path, bearer).await;
+        assert_eq!(status, StatusCode::OK, "{method} {path}: {body}");
+    }
+    let hits = hits.lock().unwrap().clone();
+    let paths: Vec<&str> = hits.iter().map(|hit| hit.0.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/auth/oidc/cli-profile",
+            "/auth/oidc/native-intent",
+            "/auth/oidc/rotate"
+        ]
+    );
+    assert!(
+        hits.iter().all(|hit| !hit.2),
+        "the relay must not invent an Origin"
+    );
+    assert_eq!(hits[2].1.as_deref(), Some("Bearer cli-access"));
+    server.abort();
+}
+
+/// OPUS-196 C1: without its OIDC proxy the owned dashboard relays only the
+/// public status; the CLI stops at its preflight, before any gateway call.
+#[tokio::test]
+async fn owned_dashboard_without_oidc_proxy_refuses_the_native_cli_before_the_gateway() {
+    let (upstream, hits, server) = native_gateway_stub().await;
+    let (_files, router) = owned_dashboard(&upstream, None);
+    for (method, path) in [
+        ("GET", "/auth/oidc/cli-profile"),
+        ("POST", "/auth/oidc/native-intent"),
+        ("POST", "/auth/oidc/admit"),
+        ("POST", "/auth/oidc/rotate"),
+    ] {
+        let (status, body) = native_call(&router, method, path, Some("cli-access")).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{method} {path}: {body}"
+        );
+    }
+    assert!(hits.lock().unwrap().is_empty());
+    server.abort();
+}
+
+/// OPUS-196 C2: the relay keeps the native semantics of the gateway. An
+/// admission answers 201 and a CLI logout carries no Origin. A browser logout
+/// keeps its exact same-origin check, and the gateway still applies `native()`
+/// or `web()` to the session kind.
+#[tokio::test]
+async fn owned_dashboard_keeps_native_admission_and_logout_semantics() {
+    let (upstream, hits, server) = native_gateway_stub().await;
+    let (_files, router) = owned_dashboard(&upstream, Some(K8S_WEB_ORIGIN));
+    let (status, body) = native_call(&router, "POST", "/auth/oidc/admit", Some("cli-access")).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["generation"], 1);
+    let (status, body) =
+        native_call(&router, "POST", "/auth/oidc/logout", Some("cli-access")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (name, value) in [
+        ("origin", "https://attacker.example"),
+        ("sec-fetch-site", "same-site"),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/auth/oidc/logout")
+                    .header(name, value)
+                    .header("authorization", "Bearer cli-access")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{\"version\":1}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{name}: {value}");
+    }
+    let paths: Vec<String> = hits
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|hit| hit.0.clone())
+        .collect();
+    assert_eq!(paths, ["/auth/oidc/admit", "/auth/oidc/logout"]);
+    server.abort();
 }

@@ -198,6 +198,34 @@ pub fn ingress_router(upstream: &str) -> anyhow::Result<Router> {
     router(upstream, Timeouts::default())
 }
 
+/// Reverse proxies (Traefik Pods) whose last `X-Forwarded-For` hop names the
+/// browser on the dashboard relay (OPUS-028). Set only from operator flags.
+#[derive(Clone)]
+struct TrustedForwarders(Arc<[crate::egress::IpCidrV1]>);
+
+pub fn trust_forwarders(router: Router, cidrs: Vec<crate::egress::IpCidrV1>) -> Router {
+    router.layer(axum::Extension(TrustedForwarders(cidrs.into())))
+}
+
+/// Only the hop appended by a trusted forwarder is believed; otherwise the
+/// TCP peer is the client. Hashed: no address travels further downstream.
+fn relay_client_key(request: &Request) -> Option<axum::http::HeaderValue> {
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()?
+        .0
+        .ip()
+        .to_canonical();
+    let forwarded = request
+        .extensions()
+        .get::<TrustedForwarders>()
+        .filter(|trusted| trusted.0.iter().any(|cidr| cidr.contains(peer)))
+        .and_then(|_| request.headers().get_all("x-forwarded-for").iter().last())
+        .and_then(|value| value.to_str().ok()?.rsplit(',').next()?.trim().parse().ok());
+    axum::http::HeaderValue::from_str(&crate::api::client_key_for_ip(forwarded.unwrap_or(peer)))
+        .ok()
+}
+
 fn upstream_origin(upstream: &str) -> anyhow::Result<reqwest::Url> {
     let origin =
         reqwest::Url::parse(upstream).map_err(|_| anyhow::anyhow!("invalid upstream origin"))?;
@@ -436,6 +464,7 @@ pub(crate) fn end_to_end_headers(headers: &HeaderMap, request: bool) -> Result<H
         "upgrade",
         "http2-settings",
         crate::api::STREAM_TENANT_HEADER,
+        crate::api::RELAY_CLIENT_KEY_HEADER,
     ] {
         filtered.remove(name);
     }
@@ -607,12 +636,19 @@ async fn forward(State(state): State<Ingress>, request: Request) -> Response {
     }
     let caller_bearer = caller_bearer_digest(request.headers());
     let upload_peer = upload_caller_key(&request);
+    let client_key = relay_client_key(&request);
     let corr = crate::observability::correlation_from_request(&request);
     let mut headers = match end_to_end_headers(request.headers(), true) {
         Ok(headers) => headers,
         Err(()) => return failure(StatusCode::BAD_REQUEST, "En-têtes de requête invalides."),
     };
     headers.remove(header::CONTENT_LENGTH);
+    if let Some(key) = client_key {
+        headers.insert(
+            HeaderName::from_static(crate::api::RELAY_CLIENT_KEY_HEADER),
+            key,
+        );
+    }
     corr.apply_to_header_map(&mut headers);
     // set_path/set_query preserve the configured authority; Host, forwarded
     // headers, absolute request targets and redirects cannot choose another one.
@@ -1787,5 +1823,72 @@ mod tests {
             StatusCode::PAYLOAD_TOO_LARGE
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+mod opus_028_client_key_tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    async fn echo_upstream() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().fallback(any(|request: Request| async move {
+            request
+                .headers()
+                .get_all(crate::api::RELAY_CLIENT_KEY_HEADER)
+                .iter()
+                .map(|value| value.to_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+                .join("|")
+        }));
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, task)
+    }
+
+    async fn relay(router: &Router, peer: [u8; 4], forwarded_for: &str) -> String {
+        let forged = crate::api::client_key_for_ip([6, 6, 6, 6].into());
+        let mut request = Request::builder()
+            .uri("/auth/oidc/start")
+            .header("x-forwarded-for", forwarded_for)
+            .header(crate::api::RELAY_CLIENT_KEY_HEADER, forged)
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                peer, 40_000,
+            ))));
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn opus_028_dashboard_relay_names_the_browser_only_from_a_trusted_forwarder() {
+        let (upstream, _server) = echo_upstream().await;
+        let key = |ip: [u8; 4]| crate::api::client_key_for_ip(ip.into());
+        let traefik = crate::egress::IpCidrV1::parse("10.110.1.0/24").unwrap();
+        let trusted = trust_forwarders(ingress_router(&upstream).unwrap(), vec![traefik]);
+        // Traefik Pod: only the hop it appended names the browser; a forged key never passes.
+        assert_eq!(
+            relay(&trusted, [10, 110, 1, 23], "203.0.113.9, 192.168.1.64").await,
+            key([192, 168, 1, 64])
+        );
+        // Any other peer: X-Forwarded-For is ignored, the TCP peer is the client.
+        assert_eq!(
+            relay(&trusted, [192, 168, 1, 66], "192.168.1.64").await,
+            key([192, 168, 1, 66])
+        );
+        // No trusted forwarder (compose, gateway relay): the TCP peer, never the forged key.
+        let plain = ingress_router(&upstream).unwrap();
+        assert_eq!(
+            relay(&plain, [10, 110, 1, 23], "192.168.1.64").await,
+            key([10, 110, 1, 23])
+        );
     }
 }

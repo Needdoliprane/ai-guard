@@ -666,3 +666,46 @@ fn opus_112_homelab_rbac_never_binds_the_default_service_account_nor_lists_secre
         "OPUS-112: no Secret rule in the homelab manifests"
     );
 }
+
+/// OPUS-028: behind Traefik -> ingress -> dashboard the gateway sees one TCP
+/// peer for every browser. Each hop must name the client to the next one.
+#[test]
+fn opus_028_browser_path_names_the_client_to_the_gateway() {
+    let manifest = |rel: &str| read_manifest(&format!("deploy/kubernetes/homelab/{rel}"));
+    for rel in [
+        "base/gateway.yaml",
+        "components/interconnect-aifm-guardport/gateway-mtls-patch.yaml",
+    ] {
+        assert!(
+            manifest(rel).contains("\"--oidc-trust-relay-client-key\""),
+            "{rel}: the gateway must key anonymous OIDC starts on the relayed client"
+        );
+    }
+    for rel in ["base/dashboard.yaml", "overlays/qa/dashboard-patch.yaml"] {
+        assert!(
+            manifest(rel).contains("\"--trust-ingress-client-key\""),
+            "{rel}: the dashboard must relay the ingress client key"
+        );
+    }
+    assert!(manifest("base/kustomization.yaml").contains("- dashboard-networkpolicy.yaml"));
+    let netpol = manifest("base/dashboard-networkpolicy.yaml");
+    assert!(
+        netpol.contains("app: dashboard")
+            && netpol.contains("app: ingress")
+            && netpol.contains("port: 4000"),
+        "only the ai-guard ingress may reach the dashboard"
+    );
+    for overlay in ["dev", "qa"] {
+        let patch = manifest(&format!(
+            "overlays/{overlay}/ingress-trusted-forwarder-patch.yaml"
+        ));
+        assert!(
+            patch.contains("--trusted-forwarder") && patch.contains(".0/24"),
+            "{overlay}: the ingress must trust Traefik's PodCIDRs only"
+        );
+        assert!(
+            manifest(&format!("overlays/{overlay}/kustomization.yaml"))
+                .contains("ingress-trusted-forwarder-patch.yaml")
+        );
+    }
+}
