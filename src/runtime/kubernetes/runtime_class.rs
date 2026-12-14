@@ -341,7 +341,8 @@ fn pod_selector_covers_j05(selector: Option<&Value>) -> bool {
 /// policy with explicit `to` peers and `ports` such as the pinned AIFM C12
 /// mTLS endpoint), and that NO active `NetworkPolicy` covering `worker-v2*`
 /// pods opens wildcard egress (`egress: [{}]`, missing `to`/`ports`,
-/// `0.0.0.0/0`, `::/0`, or unconstrained `namespaceSelector: {}`).
+/// `0.0.0.0/0`, `::/0`, an `ipBlock` wider than `/24` (IPv4) or `/64` (IPv6),
+/// or unconstrained `namespaceSelector: {}`).
 pub(crate) async fn verify_worker_v2_egress_network_policy(
     transport: &Transport,
     namespace: &str,
@@ -646,9 +647,11 @@ fn cidr_is_wildcard_or_forbidden(raw: &str) -> bool {
     let Some((addr, prefix_len)) = parse_cidr_strict(raw) else {
         return true;
     };
+    // A closed allowlist pins endpoints: at most a /24 (IPv4) or a /64 (IPv6),
+    // never a private /8, a cluster Service CIDR or a site-wide ULA prefix.
     match addr {
         IpAddr::V4(_) => {
-            if prefix_len < 8 {
+            if prefix_len < 24 {
                 return true;
             }
             const FORBIDDEN_V4: [(Ipv4Addr, u8); 6] = [
@@ -664,7 +667,7 @@ fn cidr_is_wildcard_or_forbidden(raw: &str) -> bool {
                 .any(|&(net, len)| cidrs_overlap((addr, prefix_len), (IpAddr::V4(net), len)))
         }
         IpAddr::V6(_) => {
-            if prefix_len < 32 {
+            if prefix_len < 64 {
                 return true;
             }
             const FORBIDDEN_V6: [(Ipv6Addr, u8); 7] = [
@@ -1199,7 +1202,7 @@ mod tests {
                         "podSelector": { "matchLabels": { "ai-guard.ovpt.io/profile": "worker-v2" } },
                         "policyTypes": ["Egress"],
                         "egress": [{
-                            "to": [{ "ipBlock": { "cidr": "fd12:3456:789a::/48" } }],
+                            "to": [{ "ipBlock": { "cidr": "fd12:3456:789a::/64" } }],
                             "ports": [{ "protocol": "TCP", "port": 8443, "endPort": 8444 }]
                         }]
                     }
@@ -1297,5 +1300,61 @@ mod tests {
         assert!(
             parse_deny_all_egress_network_policy("aifm-recette", &unrelated_egress_only).is_ok()
         );
+    }
+
+    #[test]
+    fn opus_108_worker_v2_refuses_wide_ip_block_as_closed_egress() {
+        let policies = |cidr: &str| {
+            json!({
+                "apiVersion": "networking.k8s.io/v1",
+                "kind": "NetworkPolicyList",
+                "items": [{
+                    "metadata": { "name": "allow-internal-services", "namespace": "aifm-recette" },
+                    "spec": {
+                        "podSelector": { "matchLabels": { "ai-guard.ovpt.io/profile": "worker-v2" } },
+                        "policyTypes": ["Egress"],
+                        "egress": [{
+                            "to": [{ "ipBlock": { "cidr": cidr } }],
+                            "ports": [{ "protocol": "TCP", "port": 443 }]
+                        }]
+                    }
+                }]
+            })
+        };
+        for wide in [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "100.64.0.0/16",
+            "10.96.0.0/12",
+            "11.0.0.0/8",
+            "fd00::/32",
+            "fd12:3456:789a::/48",
+        ] {
+            assert!(
+                matches!(
+                    parse_worker_v2_egress_network_policy(
+                        "aifm-recette",
+                        "worker-v2",
+                        "c12-only",
+                        &policies(wide)
+                    ),
+                    Err(RuntimeClassCheckFailure::NotQualified(_))
+                ),
+                "wide ipBlock {wide} must not qualify as closed worker-v2 egress"
+            );
+        }
+        for pinned in ["10.96.12.10/32", "10.96.12.0/24", "fd12:3456:789a::/64"] {
+            assert!(
+                parse_worker_v2_egress_network_policy(
+                    "aifm-recette",
+                    "worker-v2",
+                    "c12-only",
+                    &policies(pinned)
+                )
+                .is_ok(),
+                "pinned ipBlock {pinned} must stay qualified"
+            );
+        }
     }
 }
