@@ -1,6 +1,6 @@
 # Homelab Component — Persistent Unleash Workspaces (`aifm.persistent-workspace.v1`)
 
-This optional Kustomize component defines RBAC and network policies for persistent workspaces. DEV and QA leave it disabled. Before enabling it, bind the manager role to a dedicated controller identity, connect the gateway's workspace backend and qualify storage and the sandbox runtime.
+This optional Kustomize component defines RBAC and network policies for persistent workspaces. DEV and QA leave it disabled. The manager role is bound to the `ai-guard-gateway` ServiceAccount, the API identity that ovtp-ops provisions for the gateway; the component does not create it and never grants rights to the namespace `default` ServiceAccount. The role can read, create, patch and delete a named Secret but cannot list or watch Secrets. Before enabling the component, connect the gateway's workspace backend and qualify storage and the sandbox runtime.
 
 The DEV platform isolates Pods labelled `ai-guard.ovpt.io/component=persistent-unleash-workspace` by default. Keep the component disabled in QA until the equivalent baseline is approved and verified there.
 

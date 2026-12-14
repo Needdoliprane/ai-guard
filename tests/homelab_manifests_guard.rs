@@ -593,3 +593,76 @@ fn mandate_23_ha_manifests_enforce_qa_stateless_warmpool_lease_and_mysql_profile
         "stale components/ha-gateway-mysql/pdb.yaml must be removed"
     );
 }
+
+/// OPUS-112: every Pod without an explicit identity runs as the namespace `default`
+/// ServiceAccount, so no homelab binding may target it. The persistent-workspaces manager role
+/// belongs to the gateway's API identity, and no Role may list or watch every Secret.
+#[test]
+fn opus_112_homelab_rbac_never_binds_the_default_service_account_nor_lists_secrets() {
+    fn subjects(doc: &str) -> Vec<&str> {
+        doc.lines()
+            .skip_while(|line| *line != "subjects:")
+            .skip(1)
+            .take_while(|line| line.starts_with([' ', '-']))
+            .map(|line| line.trim().trim_start_matches("- "))
+            .collect()
+    }
+    fn yaml_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                yaml_files(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "yaml") {
+                out.push(path);
+            }
+        }
+    }
+
+    let rbac = read_manifest(
+        "deploy/kubernetes/homelab/components/persistent-unleash-workspaces/rbac.yaml",
+    );
+    let binding = rbac
+        .split("\n---")
+        .find(|doc| doc.contains("kind: RoleBinding"))
+        .expect("persistent-workspaces RoleBinding");
+    assert_eq!(
+        subjects(binding),
+        [
+            "kind: ServiceAccount",
+            "name: ai-guard-gateway",
+            "namespace: ai-guard"
+        ],
+        "OPUS-112: bind the workspace manager role to the gateway identity, never to default"
+    );
+
+    let mut files = Vec::new();
+    yaml_files(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/kubernetes/homelab"),
+        &mut files,
+    );
+    let mut secret_rules = 0;
+    for file in &files {
+        for doc in fs::read_to_string(file).unwrap().split("\n---") {
+            assert!(
+                !subjects(doc).contains(&"name: default"),
+                "OPUS-112: {} binds a role to ServiceAccount/default",
+                file.display()
+            );
+            for pair in doc.lines().collect::<Vec<_>>().windows(2) {
+                let (resources, verbs) = (pair[0].trim(), pair[1].trim());
+                if resources.starts_with("resources:") && resources.contains("\"secrets\"") {
+                    secret_rules += 1;
+                    assert!(
+                        !verbs.contains("\"list\"") && !verbs.contains("\"watch\""),
+                        "OPUS-112: {} lets a role list or watch every Secret: {verbs}",
+                        file.display()
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        secret_rules > 0,
+        "OPUS-112: no Secret rule in the homelab manifests"
+    );
+}
