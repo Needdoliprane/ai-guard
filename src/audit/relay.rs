@@ -852,7 +852,31 @@ impl Store {
             Err(error) => Err(error),
         }
     }
+}
 
+/// Memory bound on distinct worker identities tracked for relay read disclosure
+/// deduplication (OPUS-192 C3). Eviction only costs one more receipt, never fewer.
+const MAX_DISCLOSURE_IDENTITIES: usize = 4096;
+
+/// OPUS-193: if `worker_id` carries an owned session attribution, a durable human
+/// STOP on that session closes worker relay send, inbox delivery, and ack immediately.
+fn require_owned_worker_unstopped(
+    tx: &CheckedTransaction<'_>,
+    worker_id: &str,
+) -> anyhow::Result<()> {
+    if let Some(attribution) =
+        crate::audit::control::supervision::owned_admission::owned_worker_attribution(
+            tx, worker_id,
+        )?
+    {
+        let session =
+            uuid::Uuid::parse_str(&attribution.session_id).map_err(|_| RelayFailure::Forbidden)?;
+        forbidden(!super::owned_session_stop::session_stopped(tx, session)?)?;
+    }
+    Ok(())
+}
+
+impl Store {
     /// Current authority of a send at `now`: verified source identity, its
     /// active directed grant and a currently authorized destination endpoint.
     fn relay_send_authority(
@@ -863,10 +887,12 @@ impl Store {
         now: DateTime<Utc>,
     ) -> anyhow::Result<(RelayEndpointV1, Grant)> {
         let source = self.checked_worker_relay_identity(tx, identity, now)?;
+        require_owned_worker_unstopped(tx, &source.worker_id)?;
         let grant = grant(tx, grant_id)?.ok_or(RelayFailure::Forbidden)?;
         forbidden(grant.source == source)?;
         active_grant_at(tx, &grant, now)?;
         self.checked_worker_relay_endpoint(tx, &grant.destination, now)?;
+        require_owned_worker_unstopped(tx, &grant.destination.worker_id)?;
         Ok((source, grant))
     }
 
@@ -909,6 +935,7 @@ impl Store {
         let clock = super::workload::capture_control_time(&tx)?;
         let now = clock.at();
         let destination = self.checked_worker_relay_identity(&tx, identity, now)?;
+        require_owned_worker_unstopped(&tx, &destination.worker_id)?;
         let mut stmt = tx.prepare(INBOX_SQL)?;
         let mut rows = stmt.query(params![
             destination.worker_id,
@@ -940,8 +967,11 @@ impl Store {
                 }
                 Err(error) => return Err(error),
             }
-            // Revocation/termination at either endpoint stops delivery of queued messages too.
-            match self.checked_worker_relay_endpoint(&tx, &grant.source, now) {
+            // Revocation/termination/owned STOP at either endpoint stops delivery of queued messages too.
+            match self
+                .checked_worker_relay_endpoint(&tx, &grant.source, now)
+                .and_then(|()| require_owned_worker_unstopped(&tx, &grant.source.worker_id))
+            {
                 Ok(()) => (),
                 Err(error)
                     if error.downcast_ref::<RelayFailure>() == Some(&RelayFailure::Forbidden) =>
@@ -965,6 +995,43 @@ impl Store {
         }
         drop(rows);
         drop(stmt);
+        let next_after = if more {
+            result.last().map(|message| message.sequence)
+        } else {
+            None
+        };
+        let ids: Vec<String> = result
+            .iter()
+            .map(|v| v.metadata.message_id.clone())
+            .collect();
+        // OPUS-192 C1/C3: disclosure is keyed by the exact verified identity that receives it.
+        // An empty page or a re-read of already-disclosed messages discloses nothing new.
+        let disclosure = format!(
+            "{}:{}:{}:{}:{}",
+            identity.worker_id,
+            identity.attempt_id,
+            identity.generation,
+            identity.credential_id,
+            identity.binding_revision
+        );
+        // A poisoned memory only costs one more receipt, never one fewer.
+        let disclosed = self
+            .supervision_lease
+            .relay_disclosed
+            .lock()
+            .ok()
+            .is_some_and(|seen| {
+                seen.get(&disclosure)
+                    .is_some_and(|set| ids.iter().all(|id| set.contains(id)))
+            });
+        if ids.is_empty() || disclosed {
+            self.commit_authorized(tx, &clock)?;
+            return Ok(RelayInboxV1 {
+                version: 1,
+                items: result,
+                next_after,
+            });
+        }
         // A content read is audited before its body leaves trusted control.
         let mut event = Event::new("control.relay.read");
         event.timestamp = canonical_time(now);
@@ -973,10 +1040,7 @@ impl Store {
             actor: Actor::from_verified(identity),
             after,
             limit,
-            message_ids: result
-                .iter()
-                .map(|v| v.metadata.message_id.clone())
-                .collect(),
+            message_ids: ids.clone(),
         })?;
         let raw = serde_json::to_value(&event)?;
         valid(self.redactor.value(&raw) == raw)?;
@@ -991,11 +1055,17 @@ impl Store {
             &clock,
         )?;
         self.commit_authorized(tx, &clock)?;
-        let next_after = if more {
-            result.last().map(|message| message.sequence)
-        } else {
-            None
-        };
+        // Published only after the receipt committed.
+        if let Ok(mut map) = self.supervision_lease.relay_disclosed.lock() {
+            if map.len() >= MAX_DISCLOSURE_IDENTITIES {
+                map.clear();
+            }
+            let seen = map.entry(disclosure).or_default();
+            if seen.len() + ids.len() > MAX_RETAINED_MESSAGES as usize {
+                seen.clear();
+            }
+            seen.extend(ids);
+        }
         Ok(RelayInboxV1 {
             version: 1,
             items: result,
@@ -1041,12 +1111,14 @@ impl Store {
         let clock = super::workload::capture_control_time(&tx)?;
         let now = clock.at();
         let destination = self.checked_worker_relay_identity(&tx, identity, now)?;
+        require_owned_worker_unstopped(&tx, &destination.worker_id)?;
         let mut value = message(&tx, &input.message_id)?.ok_or(RelayFailure::NotFound)?;
         forbidden(value.destination == destination)?;
         let grant = grant(&tx, &value.grant_id)?.ok_or(RelayFailure::Forbidden)?;
         forbidden(grant.destination == destination)?;
         active_grant_at(&tx, &grant, now)?;
         self.checked_worker_relay_endpoint(&tx, &grant.source, now)?;
+        require_owned_worker_unstopped(&tx, &grant.source.worker_id)?;
         if let Some(receipt) = replay(&tx, &input.operation_id, &hash, "ack")? {
             self.commit_authorized(tx, &clock)?;
             return Ok(receipt);

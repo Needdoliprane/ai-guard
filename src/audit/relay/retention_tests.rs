@@ -430,6 +430,49 @@ fn status_orders_largest_first_then_by_identifier_and_keeps_truncation_visible()
     assert!(empty.senders.is_empty() && empty.grants.is_empty() && empty.prunable.is_empty());
 }
 
+#[test]
+fn status_filtered_opus_194_scopes_tenant_aggregates_to_admitted_rows() {
+    let now = timestamp(NOW).unwrap();
+    let mut sibling_acknowledged = body(A2, OTHER, 20, LATE);
+    sibling_acknowledged.metadata.acknowledged = true;
+    let retained = Retained {
+        bodies: vec![
+            body(A1, TASKS, 10, LATE),
+            sibling_acknowledged,
+            body(A2, OTHER, 30, EARLY),
+        ],
+    };
+    let policy = RelayRetentionPolicyV1::default();
+    let scoped = retained
+        .status_filtered(
+            &policy,
+            now,
+            8,
+            |message| Ok(message.source.worker_id == A1),
+        )
+        .unwrap();
+    // Rows refused by the filter are neither counted nor dated in `tenant`.
+    assert_eq!(scoped.tenant.limit, policy.tenant);
+    assert_eq!(scoped.tenant.retained, capacity(1, 10));
+    assert_eq!(scoped.tenant.expired, capacity(0, 0));
+    assert_eq!(scoped.tenant.acknowledged, capacity(0, 0));
+    assert_eq!(scoped.tenant.next_expiry_at.as_deref(), Some(LATE));
+    assert_eq!(
+        (
+            scoped.senders_total,
+            scoped.grants_total,
+            scoped.prunable_total
+        ),
+        (1, 1, 0)
+    );
+    // The unfiltered operator view still describes the whole tenant.
+    let whole = retained.status(&policy, now, 8).unwrap();
+    assert_eq!(whole.tenant.retained, capacity(3, 60));
+    assert_eq!(whole.tenant.expired, capacity(1, 30));
+    assert_eq!(whole.tenant.acknowledged, capacity(1, 20));
+    assert_eq!(whole.tenant.next_expiry_at.as_deref(), Some(EARLY));
+}
+
 #[cfg(unix)]
 #[test]
 fn retention_policy_file_is_private_bounded_and_closed() {

@@ -265,8 +265,8 @@ Le serveur continue d'appliquer limites durables de débit par grant, de contenu
 retenu par tenant, par émetteur et par grant dirigé
 ([budgets de rétention](RETENTION.fr.md)) et budgets d'audit obligatoires du
 [contrat relais](../workloads/README.fr.md#autoriser-des-messages-dirigés).
-Une reconnexion ne les réinitialise pas. Les lectures d'inbox, même vides, sont
-auditées avant livraison du contenu. Une panne d'audit bloque l'opération.
+Une reconnexion ne les réinitialise pas. Les pages d'inbox qui livrent du contenu
+sont auditées avant livraison ; une page vide n'écrit aucun fait d'audit. Une panne d'audit bloque l'opération.
 Une page ne constitue ni inventaire complet du tenant ni snapshot stable entre
 plusieurs pages.
 

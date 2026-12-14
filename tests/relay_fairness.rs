@@ -2540,3 +2540,129 @@ async fn worker_client_tells_a_retry_from_an_operator_call_and_learns_nothing_ab
     assert_eq!(retained(&w.path_a()), (60, 60));
     assert!(w.a.integrity().unwrap().valid);
 }
+
+async fn page(app: &Router, token: &str, limit: u32) -> Vec<Value> {
+    for _ in 0..80 {
+        let (status, answer) = call(
+            app,
+            "GET",
+            &format!("/api/v1/relay/messages?limit={limit}"),
+            token,
+            Value::Null,
+        )
+        .await;
+        if status == StatusCode::TOO_MANY_REQUESTS && code(&answer) == "capacity_exhausted" {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            continue;
+        }
+        assert_eq!(status, StatusCode::OK, "inbox read failed: {answer}");
+        return answer["items"].as_array().unwrap().clone();
+    }
+    panic!("the shared I/O admission gate never admitted the fixture inbox read");
+}
+
+/// OPUS-192 C1: an empty inbox page discloses nothing. It writes no receipt and
+/// leaves the worker's workload budget whole for real exchanges.
+#[tokio::test]
+async fn empty_inbox_pages_write_no_receipt_and_spend_no_workload_budget() {
+    let w = world_with(
+        RelayRetentionPolicyV1::default(),
+        1000,
+        Some(WorkloadAuditPolicyV1 {
+            version: 1,
+            tenant: AuditCapacityV1 {
+                events: 12,
+                bytes: 96 * 1024,
+            },
+            principal: AuditCapacityV1 {
+                events: 3,
+                bytes: 24 * 1024,
+            },
+        }),
+    )
+    .await;
+    let head = w.a.head().unwrap();
+    for _ in 0..6 {
+        assert!(inbox(&w.app, &w.token_a2).await.is_empty());
+    }
+    assert_eq!(
+        w.a.head().unwrap(),
+        head,
+        "an empty page wrote an audit fact"
+    );
+    let tasks = directed(&w.a2, &w.a1, "tasks");
+    authorize(&w.app, &tasks).await;
+    for index in 0..3 {
+        let (status, answer) = relay_send(
+            &w.app,
+            &w.token_a2,
+            &message(&tasks, 60, &format!("after polling {index}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+    }
+    let before = w.a.head().unwrap();
+    assert_eq!(inbox(&w.app, &w.token_a1).await.len(), 3);
+    let reads: Vec<_> = events_after(&w.a, before)
+        .into_iter()
+        .filter(|stored| stored.event.kind == "control.relay.read")
+        .collect();
+    assert_eq!(reads.len(), 1);
+    assert_eq!(
+        reads[0].event.data["actor"]["endpoint"]["worker_id"],
+        w.a1.worker_id
+    );
+    assert_eq!(
+        reads[0].event.data["message_ids"].as_array().unwrap().len(),
+        3
+    );
+    assert!(w.a.integrity().unwrap().valid);
+}
+
+/// OPUS-192 C3: re-reading messages already disclosed to the same identity,
+/// whatever the page window, writes no second receipt.
+#[tokio::test]
+async fn an_already_disclosed_page_is_audited_once_per_identity() {
+    let w = world_with(
+        RelayRetentionPolicyV1::default(),
+        1000,
+        Some(WorkloadAuditPolicyV1 {
+            version: 1,
+            tenant: AuditCapacityV1 {
+                events: 12,
+                bytes: 96 * 1024,
+            },
+            principal: AuditCapacityV1 {
+                events: 3,
+                bytes: 24 * 1024,
+            },
+        }),
+    )
+    .await;
+    let tasks = directed(&w.a1, &w.a2, "tasks");
+    authorize(&w.app, &tasks).await;
+    for body in ["first", "second"] {
+        let (status, answer) = relay_send(&w.app, &w.token_a1, &message(&tasks, 60, body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+    }
+    let head = w.a.head().unwrap();
+    assert_eq!(inbox(&w.app, &w.token_a2).await.len(), 2);
+    assert_eq!(
+        w.a.head().unwrap(),
+        head + 1,
+        "the first disclosure is audited"
+    );
+    for limit in [1, 2, 32, 1, 2, 32, 1, 2, 32] {
+        assert!(!page(&w.app, &w.token_a2, limit).await.is_empty());
+    }
+    assert_eq!(
+        w.a.head().unwrap(),
+        head + 1,
+        "a re-read wrote another receipt"
+    );
+    let (status, answer) = relay_send(&w.app, &w.token_a1, &message(&tasks, 60, "third")).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    let head = w.a.head().unwrap();
+    assert_eq!(inbox(&w.app, &w.token_a2).await.len(), 3);
+    assert_eq!(w.a.head().unwrap(), head + 1);
+}

@@ -357,6 +357,26 @@ impl Cache {
             .or_else(|| self.workload_principals.get(&key).copied())
             .unwrap_or_default();
         let limit = physical.subtract(control.control_reserve.add(control.identity_reserve)?)?;
+        // OPUS-192 C4: workers together leave one principal share to broker heartbeats and
+        // checkpoints so compromised workers cannot starve broker liveness.
+        if matches!(principal, WorkloadAuditPrincipalV1::Worker { .. }) {
+            let mut workers = AuditCapacityV1::default();
+            for (key, used) in prepared.workload_principals.iter().chain(
+                self.workload_principals
+                    .iter()
+                    .filter(|(key, _)| !prepared.workload_principals.contains_key(*key)),
+            ) {
+                if key.starts_with("worker:") {
+                    workers = workers.add(*used)?;
+                }
+            }
+            anyhow::ensure!(
+                workers
+                    .add(cost)?
+                    .within(policy.tenant.subtract(policy.principal)?),
+                AuditCapacityFailureV1::WorkloadAuditBudgetExhausted
+            );
+        }
         anyhow::ensure!(
             total.add(cost)?.within(limit)
                 && prepared.workload_tenant.add(cost)?.within(policy.tenant)

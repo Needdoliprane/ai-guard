@@ -735,11 +735,9 @@ pub(in crate::audit) fn closed_as_conflict(error: anyhow::Error) -> anyhow::Erro
     }
 }
 
-/// The owned attribution of a worker, for the execution-set entries that
-/// compare the presented broker with the engaged one in their transaction.
-/// `None` for a worker of another rail.
-// The execution-set entries (native-session lot) are the consumers.
-#[allow(dead_code)]
+/// The owned attribution of a worker, for the execution-set entries and
+/// worker relay checks that compare or enforce owned session state in their
+/// transaction. `None` for a worker of another rail.
 pub(in crate::audit) fn owned_worker_attribution(
     db: &Connection,
     worker_id: &str,
