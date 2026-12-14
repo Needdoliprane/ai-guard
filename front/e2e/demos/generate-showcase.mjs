@@ -374,6 +374,22 @@ function writeOfflineShowcaseHtml(demos, reels) {
   const validReels = reels.filter(Boolean);
   const comparePairs = [
     {
+      id: "m58-dual-proxy-ws-b-cut-vs-d-alive",
+      title: "M58 Live Proxy WS : Session 1 B Coupée (1008/403) ↔ Session 2 D 100 % Vivante",
+      beforeLabel: "Session 1 (Atelier B · RH) — WebSocket coupé instantanément (code 1008 / 403)",
+      afterLabel: "Session 2 (Atelier D · R&D) — 100 % actif (200 OK · battements WS continus)",
+      beforeSrc: "44-m58-surgical-killswitch-dual-live-proxy-sessions-b-cut-d-alive-checkpoints/steps/session1-atelier-b-ws-severed-after-kill.png",
+      afterSrc: "44-m58-surgical-killswitch-dual-live-proxy-sessions-b-cut-d-alive-checkpoints/steps/session2-atelier-d-ws-alive-after-kill.png",
+    },
+    {
+      id: "m58-ux-above-fold-sessions-before-after",
+      title: "M58 UX-01/03/06 Avant/Après : Flottes Éphémères + Persistants Above-the-Fold",
+      beforeLabel: "Avant (M57) — Ateliers Unleash relégués sous 700 px de cartes vides",
+      afterLabel: "Après (M58 UX-01/03/06) — Éphémères + Persistants RH/R&D visibles ensemble + compteurs (N)",
+      beforeSrc: "37-data-workspaces-scoping-badges-and-filters-across-4-views/steps/01-d37-01-ephemeral-badges-and-filter.png",
+      afterSrc: "43-m58-fluid-ephemeral-and-persistent-workspaces-ws-rh-vs-ws-rd-2-sessions/steps/01-m58-43-01-above-the-fold-rh-and-rd.png",
+    },
+    {
       id: "data-workspace-killswitch-b-vs-d",
       title: "Kill-Switch Chirurgical M54 : B & D Actifs → B Révoqué, D 100 % Actif",
       beforeLabel: "Avant — Direction Juridique (B) & Finance DAF (D) 100 % actifs",
@@ -446,7 +462,7 @@ function writeOfflineShowcaseHtml(demos, reels) {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ai-guard — Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v5</title>
+<title>ai-guard — Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v6 (Mandat 58)</title>
 <style>
   :root {
     --bg: #090b10; --surface: #111520; --surface-2: #171d2c; --border: #252f44;
@@ -527,8 +543,8 @@ function writeOfflineShowcaseHtml(demos, reels) {
   <div class="brand">
     <span class="pill">OVPT · ai-guard</span>
     <div>
-      <h1 style="font-size:17px">Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v5</h1>
-      <div class="muted" style="font-size:12px">100 % hors-ligne · 5 Reels xfade · Comparateur Avant/Après (7 paires) · Storyboard · WebVTT FR/EN · Zéro mock · Zéro secret · v0.0.1</div>
+      <h1 style="font-size:17px">Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v6 (Mandat 58)</h1>
+      <div class="muted" style="font-size:12px">100 % hors-ligne · 5 Reels xfade · Comparateur Avant/Après (${comparePairs.length} paires) · Storyboard · WebVTT FR/EN · B1..B6 · Zéro mock · Zéro secret · v0.0.1</div>
     </div>
   </div>
   <div class="kpis">
@@ -607,8 +623,8 @@ function writeOfflineShowcaseHtml(demos, reels) {
 
   <section class="card" id="matrix-section" style="overflow-x:auto">
     <div class="toolbar" style="margin-bottom:12px">
-      <h2 style="font-size:16px">Matrice Fonctionnelle 100 % Cas / Boutons / Branches (F01..F24 · B1..B5)</h2>
-      <input id="matrix-search" type="search" placeholder="Filtrer la matrice (data_workspace_id, Kill-Switch B vs D, SSRF, Ed25519, Trojan Source, G10...)" />
+      <h2 style="font-size:16px">Matrice Fonctionnelle 100 % Cas / Boutons / Branches (F01..F27 · B1..B6)</h2>
+      <input id="matrix-search" type="search" placeholder="Filtrer la matrice (data_workspace_id, B6, affectation, Kill-Switch B vs D, SSRF, Ed25519, G10...)" />
     </div>
     <div id="matrix-table"></div>
   </section>
@@ -870,14 +886,14 @@ function renderMatrix() {
   const q = (matrixSearchEl.value || "").trim().toLowerCase();
   const rows = DATA.matrix.features.filter((f) => !q || JSON.stringify(f).toLowerCase().includes(q));
   el.innerHTML =
-    "<table><thead><tr><th>ID</th><th>Fonctionnalité</th><th>B1 Nominal</th><th>B2 Édition</th><th>B3 Validation</th><th>B4 Isolation</th><th>B5 Résilience</th><th>Statut</th></tr></thead><tbody>" +
+    "<table><thead><tr><th>ID</th><th>Fonctionnalité</th><th>B1 Nominal</th><th>B2 Cycle de vie</th><th>B3 Validation</th><th>B4 Sécurité</th><th>B5 Résilience</th><th>B6 Workspaces Hybrides</th><th>Statut</th></tr></thead><tbody>" +
     rows
       .map(
         (f) =>
           "<tr><td><code>" + f.id + "</code></td><td><strong>" + (f.feature || f.name || "") + "</strong></td><td>" +
           (f.branches.B1_nominal || "") + "</td><td>" + (f.branches.B2_edit_delete || "") + "</td><td>" +
           (f.branches.B3_validation_unicode || "") + "</td><td>" + (f.branches.B4_rbac_isolation || "") + "</td><td>" +
-          (f.branches.B5_resilience || "") + '</td><td><span class="badge ok">' + f.status + "</span></td></tr>",
+          (f.branches.B5_resilience || "") + "</td><td>" + (f.branches.B6_workspaces_hybrides || "") + '</td><td><span class="badge ok">' + f.status + "</span></td></tr>",
       )
       .join("") +
     "</tbody></table>";
@@ -966,16 +982,19 @@ function main() {
   const master = buildCinemaReel(demos, {
     key: "__master__",
     prefix: "00-ai-guard-master-showcase",
-    badge: "MASTER REEL 21ch",
-    title: "ai-guard — Master Product Showcase 2026 (21 Chapitres · Crossfade 1080p)",
+    badge: "MASTER REEL 24ch",
+    title: "ai-guard — Master Product Showcase 2026 (24 Chapitres · Crossfade 1080p)",
     description:
-      "Bande-annonce complète des 21 capacités phares d’ai-guard : Workspaces Métier (data_workspace_id), Kill-Switch Chirurgical B vs D, Proxy Zero-Trust 403, Quotas par Workspace, Prise en main 5 min, Egress 16 règles, Assistant IA Opt-In, GuardPort v1.1, Sandboxes Éphémères & Warm-Pool G10, Playbook SOC, Chaos Offline, Dark/EN WCAG & Red-Team Live.",
-    thumb: "38-surgical-data-workspace-killswitch-b-cut-d-alive/thumbnail.png",
+      "Bande-annonce complète des 24 capacités phares d’ai-guard : Boucle Complète M58 (Egress 16 règles manuel, OIDC groups/affectation, Éphémères 6 étapes & Ateliers RH/R&D, Kill-Switch double session Proxy WS B coupé / D vivant, 3 checkpoints SQLite/MySQL), Workspaces Métier (data_workspace_id), Proxy Zero-Trust 403, Quotas, Prise en main 5 min, Assistant IA Opt-In, GuardPort v1.1, Warm-Pool G10, Playbook SOC, Chaos Offline, Dark/EN WCAG & Red-Team Live.",
+    thumb: "44-m58-surgical-killswitch-dual-live-proxy-sessions-b-cut-d-alive-checkpoints/thumbnail.png",
     writeYoutubeDesc: true,
     segments: [
-      { slug: "37-data-workspaces-scoping-badges-and-filters-across-4-views", start: 1, dur: 9, label: "NOUVEAU M54 — Workspaces Métier (data_workspace_id) : Badges Lisibles & 4 Vues", labelEn: "NEW M54 — Business Workspaces (data_workspace_id): Readable Badges & 4 Views" },
-      { slug: "38-surgical-data-workspace-killswitch-b-cut-d-alive", start: 2, dur: 10, label: "NOUVEAU M54 — Kill-Switch Chirurgical : Coupure B Instantanée, Workspace D 100 % Actif", labelEn: "NEW M54 — Surgical Workspace Kill-Switch: B Cut Instantly, Sibling D 100% Alive" },
-      { slug: "39-cross-workspace-zero-trust-proxy-403-and-guardport-v11-approvals", start: 1, dur: 9, label: "NOUVEAU M54 — Proxy Zero-Trust 403 Inter-Workspace & Approbations GuardPort v1.1", labelEn: "NEW M54 — Cross-Workspace Zero-Trust Proxy 403 & Scoped GuardPort v1.1 Approvals" },
+      { slug: "42-m58-manual-egress-quotas-guardport-and-oidc-groups-vs-affectation", start: 2, dur: 9, label: "NOUVEAU M58 — Egress 16 Règles Manuel, Quotas Workspace, GuardPort & OIDC groups/affectation", labelEn: "NEW M58 — Manual 16-Rule Egress, Workspace Quotas, GuardPort & OIDC groups/affectation" },
+      { slug: "43-m58-fluid-ephemeral-and-persistent-workspaces-ws-rh-vs-ws-rd-2-sessions", start: 1, dur: 10, label: "NOUVEAU M58 — Boucle 6 Étapes Éphémères & Ateliers Persistants RH vs R&D (2 Sessions + F5)", labelEn: "NEW M58 — 6-Stage Ephemeral & Persistent RH vs R&D Workspaces (2 Sessions + F5)" },
+      { slug: "44-m58-surgical-killswitch-dual-live-proxy-sessions-b-cut-d-alive-checkpoints", start: 2, dur: 10, label: "NOUVEAU M58 — Kill-Switch Double Proxy WS Live (B Coupé 1008/403 · D Vivant · 3 Checkpoints)", labelEn: "NEW M58 — Surgical Kill-Switch Dual Live Proxy WS (B Cut 1008/403 · D Alive · 3 Checkpoints)" },
+      { slug: "37-data-workspaces-scoping-badges-and-filters-across-4-views", start: 1, dur: 9, label: "Workspaces Métier (data_workspace_id) : Badges Lisibles & 4 Vues", labelEn: "Business Workspaces (data_workspace_id): Readable Badges & 4 Views" },
+      { slug: "38-surgical-data-workspace-killswitch-b-cut-d-alive", start: 2, dur: 10, label: "Kill-Switch Chirurgical : Coupure B Instantanée, Workspace D 100 % Actif", labelEn: "Surgical Workspace Kill-Switch: B Cut Instantly, Sibling D 100% Alive" },
+      { slug: "39-cross-workspace-zero-trust-proxy-403-and-guardport-v11-approvals", start: 1, dur: 9, label: "Proxy Zero-Trust 403 Inter-Workspace & Approbations GuardPort v1.1", labelEn: "Cross-Workspace Zero-Trust Proxy 403 & Scoped GuardPort v1.1 Approvals" },
       { slug: "32-onboarding-guided-wizard-et-first-5-minutes-zero-friction", start: 0, dur: 8, label: "Prise en main 5 minutes : Checklist 3 étapes & concordance build 0.0.1", labelEn: "5-Minute Onboarding: 3-Step Guide & 0.0.1 Build Concordance" },
       { slug: "01-local-opensource-overview", start: 0, dur: 8, label: "Mode local Open-Source autonome (Apache-2.0)", labelEn: "Standalone Open-Source Local Mode (Apache-2.0)" },
       { slug: "04-egress-control-and-simulator", start: 22, dur: 10, label: "Contrôle Egress manuel (16 règles), anti-SSRF & simulateur", labelEn: "Manual Egress Control (16 rules), anti-SSRF & simulator" },
@@ -1060,26 +1079,26 @@ function main() {
   const dataWorkspacesReel = buildCinemaReel(demos, {
     key: "__data_workspaces__",
     prefix: "00-ai-guard-data-workspaces-confinement-60s",
-    badge: "CONFINEMENT M54 60s",
-    title: "Confinement Workspaces Métier M54 (data_workspace_id · 60s · 1080p)",
+    badge: "CONFINEMENT M54/M58 60s",
+    title: "Confinement Workspaces Métier M54/M58 (data_workspace_id · 60s · 1080p)",
     description:
-      "Focus 60 secondes sur le confinement Workspaces métier (ovpt.workspaces.v1) : badges lisibles 0 UUID brut sur 4 vues, Kill-Switch chirurgical B coupé / D actif, refus 403 inter-workspace même utilisateur, plafonds 400/429 vs pureté OSS et durcissement Trojan Source Bidi en Obsidian Dark EN.",
-    thumb: "38-surgical-data-workspace-killswitch-b-cut-d-alive/thumbnail.png",
+      "Focus 60 secondes sur le confinement Workspaces métier (ovpt.workspaces.v1) : config Egress 16 règles manuelle & OIDC groups/affectation, boucle 6 étapes RH vs R&D above-the-fold (UX-01/02/03/06), Kill-Switch chirurgical double session Proxy WS live (B coupé 1008/403, D actif), refus 403 inter-workspace et 3 checkpoints SQLite/MySQL.",
+    thumb: "44-m58-surgical-killswitch-dual-live-proxy-sessions-b-cut-d-alive-checkpoints/thumbnail.png",
     xfadeDur: 0.35,
     segments: [
-      { slug: "37-data-workspaces-scoping-badges-and-filters-across-4-views", start: 1, dur: 10.3, label: "1. Badges Lisibles & Filtres Workspace sur 4 Vues (0 UUID brut)", labelEn: "1. Readable Workspace Badges & Filters Across 4 Views (0 Raw UUID)" },
-      { slug: "38-surgical-data-workspace-killswitch-b-cut-d-alive", start: 1, dur: 10.3, label: "2. Kill-Switch Chirurgical M54 : Confirmation Auditée sur Workspace B", labelEn: "2. Surgical M54 Kill-Switch: Audited Confirmation on Workspace B" },
-      { slug: "38-surgical-data-workspace-killswitch-b-cut-d-alive", start: 12, dur: 10.3, label: "3. Résultat Immédiat : B Révoqué (0 Pod/Conteneur), D 100 % Actif", labelEn: "3. Instant Result: B Revoked (0 Pod/Container), Sibling D 100% Alive" },
-      { slug: "39-cross-workspace-zero-trust-proxy-403-and-guardport-v11-approvals", start: 2, dur: 10.3, label: "4. Proxy Zero-Trust 403 Inter-Workspace & Approbation GuardPort v1.1", labelEn: "4. Cross-Workspace Zero-Trust Proxy 403 & GuardPort v1.1 Approval" },
-      { slug: "40-data-workspace-quotas-require-scoping-and-local-oss-purity", start: 1, dur: 10.3, label: "5. Quotas par Workspace (400/429 vs D Libre) & Pureté Mode Local OSS", labelEn: "5. Per-Workspace Quotas (400/429 vs D Free) & Local OSS Purity" },
-      { slug: "41-trojan-source-bidi-hardening-owasp-exports-and-full-360-dark-en", start: 2, dur: 10.3, label: "6. Anti-Trojan-Source Bidi (M56), Exports OWASP Scopés & Store15 Dark EN", labelEn: "6. Anti-Trojan-Source Bidi (M56), Scoped OWASP Exports & Store15 Dark EN" },
+      { slug: "42-m58-manual-egress-quotas-guardport-and-oidc-groups-vs-affectation", start: 2, dur: 10.3, label: "1. Config 16 Règles Egress Manuelle, Quotas Workspace & OIDC groups/affectation", labelEn: "1. Manual 16-Rule Egress, Workspace Quotas & OIDC groups/affectation" },
+      { slug: "43-m58-fluid-ephemeral-and-persistent-workspaces-ws-rh-vs-ws-rd-2-sessions", start: 1, dur: 10.3, label: "2. Sandboxes Éphémères & Ateliers RH vs R&D Above-the-Fold (0 UUID brut)", labelEn: "2. Ephemeral & Persistent RH vs R&D Workspaces Above-the-Fold (0 Raw UUID)" },
+      { slug: "43-m58-fluid-ephemeral-and-persistent-workspaces-ws-rh-vs-ws-rd-2-sessions", start: 15, dur: 10.3, label: "3. Approbation GuardPort Humanisée → Reprise Pod 2 → 0 Pod Résiduel F5", labelEn: "3. Humanized GuardPort Approval → Fresh Pod 2 Resume → 0 Residual Pod F5" },
+      { slug: "44-m58-surgical-killswitch-dual-live-proxy-sessions-b-cut-d-alive-checkpoints", start: 1, dur: 10.3, label: "4. Kill-Switch Double Proxy WS Live : B & D Actifs → Coupure Chirurgicale B", labelEn: "4. Dual Live Proxy WS Kill-Switch: B & D Active → Surgical Cutoff on B" },
+      { slug: "44-m58-surgical-killswitch-dual-live-proxy-sessions-b-cut-d-alive-checkpoints", start: 14, dur: 10.3, label: "5. Preuve Double Session : WS B Coupé (1008/403), D 100 % Actif + 3 Checkpoints", labelEn: "5. Dual-Session Proof: WS B Cut (1008/403), D 100% Alive + 3 Checkpoints" },
+      { slug: "41-trojan-source-bidi-hardening-owasp-exports-and-full-360-dark-en", start: 2, dur: 10.3, label: "6. Anti-Trojan-Source Bidi, Exports OWASP Scopés & Store15 Dark EN", labelEn: "6. Anti-Trojan-Source Bidi, Scoped OWASP Exports & Store15 Dark EN" },
     ],
   });
 
   const reels = [master, dataWorkspacesReel, teaser, security, incidentArch].filter(Boolean);
   writeOfflineShowcaseHtml(demos, reels);
   console.log(
-    `[generate-showcase] PASS — showcase.html v5 (${demos.length} demos) + ` +
+    `[generate-showcase] PASS — showcase.html v6 (${demos.length} demos) + ` +
       reels.map((r) => `${r.filename} (${r.durationSec}s, ${r.sizeKb} Kio, ${r.chapters.length} ch)`).join(" + "),
   );
 }

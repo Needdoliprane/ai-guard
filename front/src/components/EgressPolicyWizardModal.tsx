@@ -57,7 +57,7 @@ const FALLBACK_PRESETS: readonly SecurityPresetV1[] = [
     id: "balanced",
     label_fr: "Équilibré",
     label_en: "Balanced",
-    description_fr: "Dépôts code & paquets standards (GitHub, crates.io, npm) pour 24 h.",
+    description_fr: "Dépôts code & paquets standards (GitHub, crates.io, npm) pour 24\u00a0h.",
     description_en: "Standard code & package registries (GitHub, crates.io, npm) for 24h.",
     ttl_hours: 24,
     destinations: [
@@ -82,7 +82,7 @@ const EXTRA_CURATED_PRESETS: readonly SecurityPresetV1[] = [
     id: "ai_dev",
     label_fr: "Développement IA",
     label_en: "AI Development",
-    description_fr: "Code, paquets & fournisseurs IA standards (8 hôtes HTTPS) pour 24 h.",
+    description_fr: "Code, paquets & fournisseurs IA standards (8 hôtes HTTPS) pour 24\u00a0h.",
     description_en: "Code, packages & standard AI providers (8 HTTPS hosts) for 24h.",
     ttl_hours: 24,
     destinations: [

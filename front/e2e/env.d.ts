@@ -11,9 +11,12 @@ declare const process: {
 };
 
 declare class Buffer extends Uint8Array {
+  static alloc(size: number): Buffer;
   static concat(list: readonly Uint8Array[]): Buffer;
-  static from(data: Uint8Array | string, encoding?: "utf8"): Buffer;
+  static from(data: Uint8Array | readonly number[] | string, encoding?: "utf8" | "hex" | "base64"): Buffer;
   static byteLength(data: string | Uint8Array, encoding?: "utf8"): number;
+  readUInt16BE(offset?: number): number;
+  writeUInt16BE(value: number, offset?: number): number;
   toString(encoding?: "utf8" | "hex" | "base64"): string;
 }
 
@@ -29,11 +32,15 @@ declare module "node:crypto" {
     };
   }
   export function createHash(algorithm: string): Hash;
+  export function createHmac(algorithm: string, key: string | Uint8Array): Hash;
+  export function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean;
   export function randomBytes(size: number): Buffer;
   export function randomUUID(): string;
   const cryptoDefault: {
     X509Certificate: typeof X509Certificate;
     createHash: typeof createHash;
+    createHmac: typeof createHmac;
+    timingSafeEqual: typeof timingSafeEqual;
     randomBytes: typeof randomBytes;
     randomUUID: typeof randomUUID;
   };
@@ -85,12 +92,25 @@ declare module "node:child_process" {
   export function execFileSync(
     file: string,
     args: readonly string[],
-    options?: { encoding: "utf8"; input?: string; timeout?: number; stdio?: string | readonly string[] },
+    options?: {
+      encoding: "utf8";
+      input?: string;
+      timeout?: number;
+      stdio?: string | readonly string[];
+      cwd?: string;
+      env?: NodeJS.ProcessEnv;
+    },
   ): string;
   export function execFileSync(
     file: string,
     args: readonly string[],
-    options?: { input?: string; stdio?: string | readonly string[]; timeout?: number },
+    options?: {
+      input?: string;
+      stdio?: string | readonly string[];
+      timeout?: number;
+      cwd?: string;
+      env?: NodeJS.ProcessEnv;
+    },
   ): Buffer;
   export function spawn(
     command: string,
@@ -129,11 +149,27 @@ declare module "node:http" {
     method?: string;
     headers?: Record<string, string>;
   }
+  export interface DuplexSocket {
+    write(data: string | Uint8Array): boolean;
+    end(): void;
+    destroy(): void;
+    on(event: "data", listener: (chunk: Buffer) => void): this;
+    on(event: "close" | "error", listener: () => void): this;
+  }
+  export interface HttpServer {
+    on(event: "upgrade", listener: (req: IncomingMessage, socket: DuplexSocket) => void): this;
+    listen(port: number, host: string, callback?: () => void): this;
+    address(): string | { address: string; port: number } | null;
+    close(callback?: () => void): this;
+  }
   export function request(
     options: RequestOptions,
     callback: (res: IncomingMessage) => void,
   ): ClientRequest;
-  const httpDefault: { request: typeof request };
+  export function createServer(
+    requestListener: (req: IncomingMessage, res: ServerResponse) => void,
+  ): HttpServer;
+  const httpDefault: { request: typeof request; createServer: typeof createServer };
   export default httpDefault;
 }
 

@@ -292,31 +292,33 @@ export function EphemeralSandboxesPanel({
               </span>
               <button
                 type="button"
+                aria-pressed={workspaceFilter === "all"}
                 data-testid="ephemeral-ws-filter-all"
                 onClick={() => setWorkspaceFilter("all")}
                 className={cn(
-                  "rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors cursor-pointer",
+                  "min-h-7 rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer tabular-nums",
                   workspaceFilter === "all"
                     ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-ink)]"
                     : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:text-[var(--ink)]",
                 )}
               >
-                {locale === "fr" ? "Tous" : "All"}
+                {locale === "fr" ? `Tous (${items.length})` : `All (${items.length})`}
               </button>
               {workspaceOptions.map((opt) => (
                 <button
                   key={opt.id}
                   type="button"
+                  aria-pressed={workspaceFilter === opt.id}
                   data-testid={`ephemeral-ws-filter-${opt.slug ?? opt.id}`}
                   onClick={() => setWorkspaceFilter(opt.id)}
                   className={cn(
-                    "rounded-full border px-2.5 py-0.5 text-xs font-medium transition-colors cursor-pointer",
+                    "min-h-7 rounded-full border px-3 py-1 text-xs font-medium transition-colors cursor-pointer tabular-nums",
                     workspaceFilter === opt.id
                       ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-ink)]"
                       : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:text-[var(--ink)]",
                   )}
                 >
-                  {opt.label}
+                  {opt.label} ({opt.count})
                 </button>
               ))}
             </div>
