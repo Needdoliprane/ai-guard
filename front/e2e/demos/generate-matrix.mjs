@@ -324,6 +324,62 @@ function main() {
       oracles: ["Rust M56 G10 (100+1)", "Demos 35..36 1080p", "44/44 MP4 ffprobe + 88 SRT + 88 VTT", "Studio Cinéma v4 Avant/Après & Storyboard"],
       status: "PASS",
     },
+    {
+      id: "F21",
+      feature: "Workspaces Métier Immuables (`data_workspace_id`, `ovpt.workspaces.v1`) : Mode 2, Labels K8s/Podman & 4 Vues UI",
+      zero_cheat: true,
+      branches: {
+        B1_nominal: "37-data-workspaces-scoping-badges-and-filters-across-4-views + e2e/16 + mandate_54_data_workspaces_scoping",
+        B2_edit_delete: "Filtres Workspace sur Sandboxes Éphémères, Ateliers Persistants, Approbations GuardPort et Journal d’audit + tiroir technique replié",
+        B3_validation_unicode: "Validation slug non-PII (`valid_data_workspace_slug`), 0 UUID brut sur les façades utilisateur (`formatDataWorkspaceLabel`)",
+        B4_rbac_isolation: "Immuabilité `(tenant_id, data_workspace_id)` en SQLite & MySQL ; labels `ovpt.io/data-workspace-id` & variables `AIGUARD_DATA_WORKSPACE_ID/SLUG`",
+        B5_resilience: "Zéro fuite d’UUID ou de secret dans les variables conteneur/Pod et logs NDJSON `ovtp-logging`",
+      },
+      oracles: ["Playwright E2E Live (e2e/16)", "Demo 37 1080p", "K8s Manifest + Podman Inspect + SQLite + NDJSON", "Photos Oracle 4 + ffprobe"],
+      status: "PASS",
+    },
+    {
+      id: "F22",
+      feature: "Kill-Switch Chirurgical par Workspace (`(tenant_id, data_workspace_id)`) : Coupure B Instantanée, D 100 % Actif",
+      zero_cheat: true,
+      branches: {
+        B1_nominal: "38-surgical-data-workspace-killswitch-b-cut-d-alive + e2e/16 + kill_switch_scoped_to_workspace_b_kills_ws_and_runs_of_b_while_d_stays_active",
+        B2_edit_delete: "Confirmation modale `dws-kill-dialog` avec motif d’audit & option suppression volumes ; coupure simultanée ateliers, WebSockets/SSE et runs B",
+        B3_validation_unicode: "Refus fail-closed HTTP 409 sur toute nouvelle soumission dans le workspace B révoqué",
+        B4_rbac_isolation: "Même utilisatrice, même tenant : B détruit (Podman + K8s + WS fermés), D reste 100 % RUNNING & réactif",
+        B5_resilience: "Audit-avant-effet durable en SQLite (`data_workspace_revocations`), survie F5 et 0 conteneur résiduel sur B",
+      },
+      oracles: ["Playwright E2E Live (e2e/16)", "Demo 38 1080p", "Rust WS+SSE+K8s+Podman+SQLite", "Avant/Après 1080p + ffprobe"],
+      status: "PASS",
+    },
+    {
+      id: "F23",
+      feature: "Proxy UI Zero-Trust HMAC (`X-AIGuard-Data-Workspace-Id`, Refus 403 Inter-Workspace) & GuardPort v1.1 Scopé",
+      zero_cheat: true,
+      branches: {
+        B1_nominal: "39-cross-workspace-zero-trust-proxy-403-and-guardport-v11-approvals + e2e/16 + cross_workspace_403_same_user_same_tenant",
+        B2_edit_delete: "Phase 1 `require_approval` (badge Workspace visible) → Approbation Dashboard (badge préservé en historique) → Phase 2 `APPROVAL_GRANTED`",
+        B3_validation_unicode: "Rejet Bidi Trojan-Source (CVE-2021-42574, RLO/LRI) HTTP 400 fail-closed sur GuardPort v1.1 + exports CSV/Markdown OWASP scopés (Demo 41)",
+        B4_rbac_isolation: "Refus 403 strict sur `ui-ticket`, `_auth/exchange`, `checkpoint`, `pause` et `cancel` quand D cible B (même utilisateur, même tenant)",
+        B5_resilience: "Révocation GuardPort `data_workspace:<wsB>` bloque B (`SUBJECT_REVOKED`) sans affecter D ; intégrité cryptographique Store15 vérifiée",
+      },
+      oracles: ["Playwright E2E Live (e2e/16 & e2e/17)", "Demos 39 & 41 1080p", "Proxy HMAC + GuardPort v1.1 + Store15", "Photos Oracle 4 + ffprobe"],
+      status: "PASS",
+    },
+    {
+      id: "F24",
+      feature: "Quotas par Workspace (`require_data_workspace=true` 400 / 429), OIDC `groups`/`affectation`, Pureté OSS & Studio Cinéma v5 (45 Démos + 5 Reels)",
+      zero_cheat: true,
+      branches: {
+        B1_nominal: "40-data-workspace-quotas-require-scoping-and-local-oss-purity + e2e/17 + oidc_enterprise_workspace_claim_paths_resolves_affectation_when_groups_absent",
+        B2_edit_delete: "Plafond par Workspace sur RH SIRH (max 1 → 429) sans impacter Finance DAF (202/201) ; refus 400 si `data_workspace_id` absent",
+        B3_validation_unicode: "Résolveur OIDC Entreprise `workspace_claim_paths = [\"groups\", \"affectation\"]` opérationnel quand `groups` est absent (chaîne délimitée ou tableau)",
+        B4_rbac_isolation: "Mode Local Open-Source (`local_compose`) 100 % épuré : 0 filtre ni panneau workspace parasite sur les 4 vues ; aucun affaiblissement de `tenant_id`",
+        B5_resilience: "45/45 démos 1080p + 5 Reels Cinéma xfade (Master 21ch, Teaser 30s, Security 60s, SOC/Archi 90s, Confinement M54 60s) = 50 MP4 + 100 SRT + 100 VTT + showcase.html v5 (7 Avant/Après)",
+      },
+      oracles: ["Playwright E2E Live (17/17)", "Demos 40 & 41 1080p", "50/50 MP4 ffprobe + 100 SRT + 100 VTT", "Studio Cinéma v5 (7 Avant/Après)"],
+      status: "PASS",
+    },
   ];
 
   const matrixJson = {

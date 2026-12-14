@@ -224,8 +224,13 @@ function main() {
           "- **Reel Architecture Zero-Trust & Réponse à Incident SOC 90s 1080p** : [00-ai-guard-incident-and-architecture-90s-1080p.mp4](./00-ai-guard-incident-and-architecture-90s-1080p.mp4) · [chapitres](./00-ai-guard-incident-and-architecture-90s-chapters.txt) · [SRT FR](./00-ai-guard-incident-and-architecture-90s.srt) · [SRT EN](./00-ai-guard-incident-and-architecture-90s.en.srt)",
         ]
       : []),
+    ...(existsSync(join(DEMO_ROOT, "00-ai-guard-data-workspaces-confinement-60s-1080p.mp4"))
+      ? [
+          "- **Reel Confinement Workspaces Métier M54 (data_workspace_id) 60s 1080p** : [00-ai-guard-data-workspaces-confinement-60s-1080p.mp4](./00-ai-guard-data-workspaces-confinement-60s-1080p.mp4) · [chapitres](./00-ai-guard-data-workspaces-confinement-60s-chapters.txt) · [SRT FR](./00-ai-guard-data-workspaces-confinement-60s.srt) · [SRT EN](./00-ai-guard-data-workspaces-confinement-60s.en.srt)",
+        ]
+      : []),
     ...(existsSync(join(DEMO_ROOT, "showcase.html"))
-      ? ["- **Portail Studio Cinéma & Preuves Hors-Ligne v4** : [showcase.html](./showcase.html) (lecteur 1080p + sous-titres WebVTT FR/EN, 4 Reels `xfade`, comparateur Avant/Après interactif, Storyboard Filmstrip cliquable, téléchargement preuves, lightbox clavier, vitesse `0.75×..2×`, matrice `F01..F20` & sondes Quadruple-Oracle)"]
+      ? ["- **Portail Studio Cinéma & Preuves Hors-Ligne v5** : [showcase.html](./showcase.html) (lecteur 1080p + sous-titres WebVTT FR/EN, 5 Reels `xfade`, comparateur Avant/Après interactif 7 paires, Storyboard Filmstrip cliquable, téléchargement preuves, lightbox clavier, vitesse `0.75×..2×`, matrice `F01..F24` & sondes Quadruple-Oracle)"]
       : []),
     "- **Matrices & Audits** : [functional-matrix.md](./functional-matrix.md) ([JSON](./functional-matrix.json)) · [buttons-coverage.md](./buttons-coverage.md) · [deployments-matrix.md](./deployments-matrix.md) · [visual-ux-audit.md](./visual-ux-audit.md) · [resilience-report.md](./resilience-report.md)",
     "",
@@ -302,6 +307,11 @@ function main() {
     "00-ai-guard-incident-and-architecture-90s.en.srt",
     "00-ai-guard-incident-and-architecture-90s.vtt",
     "00-ai-guard-incident-and-architecture-90s.en.vtt",
+    "00-ai-guard-data-workspaces-confinement-60s-chapters.txt",
+    "00-ai-guard-data-workspaces-confinement-60s.srt",
+    "00-ai-guard-data-workspaces-confinement-60s.en.srt",
+    "00-ai-guard-data-workspaces-confinement-60s.vtt",
+    "00-ai-guard-data-workspaces-confinement-60s.en.vtt",
   ]) {
     const extraPath = join(DEMO_ROOT, extraName);
     if (existsSync(extraPath)) {

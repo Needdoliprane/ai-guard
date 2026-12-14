@@ -863,6 +863,94 @@
       "api_route": "POST /api/v1/human/ephemeral-sandboxes/{operation_id}/kill",
       "f5_persistence": "Destroys live Job/Pod, reconciles cleanup_confirmed=true, residual_pods=0",
       "spec": "e2e/demos/12-interconnexion-aifm-mode2-ephemere-et-persistant.spec.ts"
+    },
+    {
+      "id": "data_workspaces.ephemeral_filter_bar",
+      "view": "SessionsView",
+      "label": "Barre de filtre Workspace métier sur les Sandboxes Éphémères (badges humains, 0 UUID brut)",
+      "selector": "[data-testid=\"ephemeral-workspace-filter-bar\"]",
+      "modes": ["enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard", "user-1"],
+      "api_route": "GET /api/v1/human/ephemeral-sandboxes",
+      "f5_persistence": "Hidden in local_compose OSS mode; scopes ephemeral cards by data_workspace_id in Enterprise/Mode 2",
+      "spec": "e2e/16-data-workspaces-scoping-filters-badges-and-surgical-killswitch.spec.ts"
+    },
+    {
+      "id": "data_workspaces.ephemeral_kill_switch_trigger",
+      "view": "SessionsView",
+      "label": "Bouton Kill-Switch scopé Workspace depuis Sandboxes Éphémères",
+      "selector": "[data-testid=\"ephemeral-ws-kill-switch-btn\"]",
+      "modes": ["enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard"],
+      "api_route": "POST /api/v1/human/data-workspaces/{data_workspace_id}/kill-switch",
+      "f5_persistence": "Revealed only when a business workspace is selected; opens dws-kill-dialog confirmation",
+      "spec": "e2e/16-data-workspaces-scoping-filters-badges-and-surgical-killswitch.spec.ts"
+    },
+    {
+      "id": "data_workspaces.persistent_filter_bar",
+      "view": "SessionsView",
+      "label": "Barre de filtre Workspace métier sur les Workspaces Unleash Persistants",
+      "selector": "[data-testid=\"pw-data-workspace-filter-bar\"]",
+      "modes": ["enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard", "user-1"],
+      "api_route": "GET /api/v1/human/persistent-workspaces",
+      "f5_persistence": "Hidden in local_compose OSS mode; displays readable slugs without exposing raw UUIDs",
+      "spec": "e2e/16-data-workspaces-scoping-filters-badges-and-surgical-killswitch.spec.ts"
+    },
+    {
+      "id": "data_workspaces.persistent_kill_switch_trigger",
+      "view": "SessionsView",
+      "label": "Bouton Kill-Switch chirurgical par Workspace (coupe B sans toucher D)",
+      "selector": "[data-testid=\"pw-data-workspace-kill-switch-btn\"]",
+      "modes": ["enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard"],
+      "api_route": "POST /api/v1/human/data-workspaces/{data_workspace_id}/kill-switch",
+      "f5_persistence": "Kills B persistent workspaces, WebSockets/SSE & ephemeral runs while D remains 100% RUNNING across F5",
+      "spec": "e2e/16-data-workspaces-scoping-filters-badges-and-surgical-killswitch.spec.ts"
+    },
+    {
+      "id": "data_workspaces.kill_switch_confirm_dialog",
+      "view": "SessionsView",
+      "label": "Modale de confirmation du Kill-Switch par Workspace (motif d'audit & option suppression volumes)",
+      "selector": "[data-testid=\"dws-kill-dialog\"]",
+      "modes": ["enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard"],
+      "api_route": "POST /api/v1/human/data-workspaces/{data_workspace_id}/kill-switch",
+      "f5_persistence": "Audit-before-effect durable revocation persisted in SQLite & enforced fail-closed (409 on relaunch)",
+      "spec": "e2e/16-data-workspaces-scoping-filters-badges-and-surgical-killswitch.spec.ts"
+    },
+    {
+      "id": "data_workspaces.approvals_filter_bar",
+      "view": "ApprovalsView",
+      "label": "Barre de filtre Workspace métier & badges sur les Approbations GuardPort v1.1",
+      "selector": "[data-testid=\"approvals-workspace-filter-bar\"]",
+      "modes": ["enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard"],
+      "api_route": "GET /api/v1/human/approvals",
+      "f5_persistence": "Approver clearly sees requesting business workspace in pending queue and decision history",
+      "spec": "e2e/16-data-workspaces-scoping-filters-badges-and-surgical-killswitch.spec.ts"
+    },
+    {
+      "id": "data_workspaces.approvals_history_badge",
+      "view": "ApprovalsView",
+      "label": "Badge Workspace lisible dans l'historique des décisions d'approbation",
+      "selector": "[data-testid=\"approval-history-workspace-badge\"]",
+      "modes": ["enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard"],
+      "api_route": "GET /api/v1/human/approvals",
+      "f5_persistence": "Preserves readable workspace provenance after approval decision and page reload",
+      "spec": "e2e/16-data-workspaces-scoping-filters-badges-and-surgical-killswitch.spec.ts"
+    },
+    {
+      "id": "data_workspaces.journal_filter_bar",
+      "view": "JournalView",
+      "label": "Barre de filtre Workspace métier & badges sur le Journal d'activité chaîné",
+      "selector": "[data-testid=\"journal-workspace-filter-bar\"]",
+      "modes": ["enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard", "user-1"],
+      "api_route": "GET /api/v1/human/events/recent",
+      "f5_persistence": "Hidden in local_compose OSS mode; filters signed audit trail & scopes Markdown exports",
+      "spec": "e2e/16-data-workspaces-scoping-filters-badges-and-surgical-killswitch.spec.ts"
     }
   ]
 }

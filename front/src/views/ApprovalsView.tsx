@@ -256,6 +256,7 @@ export function ApprovalsView({
           </span>
           <button
             type="button"
+            data-testid="approvals-ws-filter-all"
             onClick={() => setWorkspaceFilter("all")}
             className={`rounded-full border px-2.5 py-0.5 text-xs font-medium cursor-pointer transition-colors ${
               workspaceFilter === "all"
@@ -269,6 +270,7 @@ export function ApprovalsView({
             <button
               key={opt.id}
               type="button"
+              data-testid={`approvals-ws-filter-${opt.slug ?? opt.id}`}
               onClick={() => setWorkspaceFilter(opt.id)}
               className={`rounded-full border px-2.5 py-0.5 text-xs font-medium cursor-pointer transition-colors ${
                 workspaceFilter === opt.id
@@ -401,10 +403,22 @@ export function ApprovalsView({
                   {historyItems.map((item) => {
                     const actionLabel = humanApprovalActionLabel(item.action_label, locale);
                     const requesterLabel = humanGuardScopeLabel(item.requester_display_name, locale);
+                    const historyWorkspaceLabel = formatDataWorkspaceLabel(
+                      item.data_workspace_slug,
+                      item.data_workspace_id,
+                      locale,
+                    );
                     return (
                       <tr key={item.approval_id}>
                         <td data-label={t("actions")}>
-                          <p className="font-medium text-[var(--ink)]">{actionLabel}</p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <p className="font-medium text-[var(--ink)]">{actionLabel}</p>
+                            {historyWorkspaceLabel ? (
+                              <Badge tone="indigo" data-testid="approval-history-workspace-badge">
+                                {historyWorkspaceLabel}
+                              </Badge>
+                            ) : null}
+                          </div>
                           <p data-audit-user-text="true" className="text-xs text-[var(--ink-muted)] line-clamp-2 max-w-[220px] lg:max-w-md">
                             {stripBidiControls(item.action_summary)}
                           </p>
@@ -488,6 +502,16 @@ export function ApprovalsView({
             ? [
                 { label: "Approval ID", value: inspectItem.approval_id },
                 { label: "Evaluation ID", value: inspectItem.evaluation_id },
+                ...(inspectItem.data_workspace_id
+                  ? [
+                      {
+                        label: "Data Workspace ID",
+                        value: inspectItem.data_workspace_slug
+                          ? `${inspectItem.data_workspace_slug} (${inspectItem.data_workspace_id})`
+                          : inspectItem.data_workspace_id,
+                      },
+                    ]
+                  : []),
                 { label: "Policy Version", value: inspectItem.policy_version },
                 { label: "Reason Code", value: inspectItem.reason_code },
                 { label: "Intent Digest", value: inspectItem.intent_digest },

@@ -234,6 +234,15 @@ const EVENT_KIND_MAP: Record<Locale, Record<string, string>> = {
 export function humanEventKind(kind: string, locale: Locale): string {
   const exact = EVENT_KIND_MAP[locale][kind];
   if (exact) return exact;
+  if (kind === "control.guard_v1.evaluate") {
+    return locale === "fr" ? "Évaluation d’action sensible" : "Sensitive action evaluation";
+  }
+  if (kind === "control.guard_v1.approval_decision") {
+    return locale === "fr" ? "Décision de validation humaine" : "Human approval decision";
+  }
+  if (kind === "control.guard_v1.revocation") {
+    return locale === "fr" ? "Révocation immédiate d’accès" : "Immediate access revocation";
+  }
   if (kind.startsWith("control.egress.")) {
     return locale === "fr" ? "Contrôle de sortie réseau" : "Egress control event";
   }

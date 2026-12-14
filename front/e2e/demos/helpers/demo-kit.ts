@@ -868,6 +868,7 @@ export interface GuardV1Client {
   evaluate: (
     payload: Record<string, unknown>,
     profile?: string,
+    extraHeaders?: Record<string, string>,
   ) => Promise<{
     status: number;
     body: {
@@ -881,6 +882,16 @@ export interface GuardV1Client {
   revoke: (payload: Record<string, unknown>) => Promise<{ status: number; body: Record<string, unknown> }>;
 }
 
+export interface AifmDataWorkspacePolicy {
+  require_data_workspace?: boolean;
+  max_active_missions_per_data_workspace?: number;
+  max_persistent_workspaces_per_data_workspace?: number;
+  data_workspace_quotas?: Record<
+    string,
+    { max_active_missions?: number; max_persistent_workspaces?: number }
+  >;
+}
+
 export interface AifmMode2Client {
   installationId: string;
   tenantId: string;
@@ -890,9 +901,10 @@ export interface AifmMode2Client {
   imageRef: string;
   internalNetwork: string;
   k8sStats: () => { jobsCreated: number; jobsDeleted: number; activeJobs: number; activePods: number };
+  k8sJobManifests: () => Array<{ name: string; manifest: Record<string, unknown> }>;
   apiJson: <T = Record<string, unknown>>(
     path: string,
-    opts?: { method?: string; token?: string; body?: unknown },
+    opts?: { method?: string; token?: string; body?: unknown; headers?: Record<string, string> },
   ) => Promise<{ status: number; body: T }>;
 }
 
@@ -907,6 +919,8 @@ export interface NativePersistentStack {
   logs: () => string;
   /** Real Podman runtime probe: containers matching a `podman ps -a --filter` expression. */
   podmanContainers: (filter: string) => Array<{ id: string; name: string; state: string }>;
+  /** Real Podman runtime probe: inspect JSON metadata (Labels, Config.Env) of a live container. */
+  podmanInspect: (nameOrId: string) => Record<string, unknown> | null;
   /** Real Podman runtime probe: whether a named volume still exists. */
   podmanVolumeExists: (name: string) => boolean;
   /** Read-only SQLite probe of a private store under the stack root (`aifm` or `persistent-sessions`). */
@@ -939,6 +953,7 @@ async function startLoopbackMockK8sServer(
   caFile: string;
   trustSha256: string;
   stats: () => { jobsCreated: number; jobsDeleted: number; activeJobs: number; activePods: number };
+  jobManifests: () => Array<{ name: string; manifest: Record<string, unknown> }>;
   close: () => Promise<void>;
 }> {
   const caKeyPath = join(certDir, "k8s-ca.key");
@@ -1235,6 +1250,8 @@ async function startLoopbackMockK8sServer(
     caFile: certPath,
     trustSha256,
     stats: () => ({ jobsCreated, jobsDeleted, activeJobs: jobs.size, activePods: pods.size }),
+    jobManifests: () =>
+      [...jobs.values()].map((j) => ({ name: j.name, manifest: j.manifest })),
     close: () =>
       new Promise<void>((resolveClose) => {
         server.close(() => resolveClose());
@@ -1266,9 +1283,11 @@ export async function startNativePersistentDemoStack(opts: {
   gatewayPort: number;
   dashboardPort: number;
   tenantId?: string;
+  deploymentMode?: "local_compose" | "enterprise" | "kubernetes";
   enableOpenAiAssistant?: boolean;
   enableGuardV1?: boolean;
   enableAifmMode2?: boolean;
+  aifmDataWorkspacePolicy?: AifmDataWorkspacePolicy;
 }): Promise<NativePersistentStack> {
   const repoRoot = resolve(process.cwd(), "..");
   const binPath = resolveNativeBinaryPath(repoRoot);
@@ -1447,7 +1466,7 @@ export async function startNativePersistentDemoStack(opts: {
     guardV1Client = {
       runnerToken,
       viewerToken,
-      evaluate: async (payload, profile = "unleash.guard_mapping.approval_v1") => {
+      evaluate: async (payload, profile = "unleash.guard_mapping.approval_v1", extraHeaders?: Record<string, string>) => {
         const res = await fetch(`${gwBase}/v1/evaluate`, {
           method: "POST",
           headers: {
@@ -1455,6 +1474,7 @@ export async function startNativePersistentDemoStack(opts: {
             "Content-Type": "application/json",
             "x-unleash-guard-contract": "unleash.guard.v1.1",
             "x-unleash-guard-mapping-profile": profile,
+            ...(extraHeaders ?? {}),
           },
           body: JSON.stringify(payload),
         });
@@ -1635,6 +1655,24 @@ export async function startNativePersistentDemoStack(opts: {
             internal_network: podmanWsNet,
             key_dir: wsKeyDir,
           },
+          ...(opts.aifmDataWorkspacePolicy?.require_data_workspace !== undefined
+            ? { require_data_workspace: opts.aifmDataWorkspacePolicy.require_data_workspace }
+            : {}),
+          ...(opts.aifmDataWorkspacePolicy?.max_active_missions_per_data_workspace !== undefined
+            ? {
+                max_active_missions_per_data_workspace:
+                  opts.aifmDataWorkspacePolicy.max_active_missions_per_data_workspace,
+              }
+            : {}),
+          ...(opts.aifmDataWorkspacePolicy?.max_persistent_workspaces_per_data_workspace !== undefined
+            ? {
+                max_persistent_workspaces_per_data_workspace:
+                  opts.aifmDataWorkspacePolicy.max_persistent_workspaces_per_data_workspace,
+              }
+            : {}),
+          ...(opts.aifmDataWorkspacePolicy?.data_workspace_quotas
+            ? { data_workspace_quotas: opts.aifmDataWorkspacePolicy.data_workspace_quotas }
+            : {}),
         },
         null,
         2,
@@ -1653,15 +1691,17 @@ export async function startNativePersistentDemoStack(opts: {
       imageRef: podmanWsImage,
       internalNetwork: podmanWsNet,
       k8sStats: () => mockK8s!.stats(),
+      k8sJobManifests: () => mockK8s!.jobManifests(),
       apiJson: async <T = Record<string, unknown>>(
         path: string,
-        reqOpts?: { method?: string; token?: string; body?: unknown },
+        reqOpts?: { method?: string; token?: string; body?: unknown; headers?: Record<string, string> },
       ) => {
         const res = await fetch(`${gwBase}${path}`, {
           method: reqOpts?.method ?? "GET",
           headers: {
             Authorization: `Bearer ${reqOpts?.token ?? opToken}`,
             ...(reqOpts?.body !== undefined ? { "Content-Type": "application/json" } : {}),
+            ...(reqOpts?.headers ?? {}),
           },
           body: reqOpts?.body !== undefined ? JSON.stringify(reqOpts.body) : undefined,
         });
@@ -1731,7 +1771,7 @@ export async function startNativePersistentDemoStack(opts: {
       "--worker-images",
       "docker.io/library/alpine:3.21",
       "--deployment-mode",
-      "enterprise",
+      opts.deploymentMode ?? "enterprise",
     ];
     if (guardV1ConfigFile) {
       gwArgs.push("--guard-v1-config", guardV1ConfigFile);
@@ -1782,7 +1822,7 @@ export async function startNativePersistentDemoStack(opts: {
       "--shared-tenants",
       "--persistent-sessions-enabled",
       "--deployment-mode",
-      "enterprise",
+      opts.deploymentMode ?? "enterprise",
     ],
     { env: childEnv, stdio: ["ignore", "pipe", "pipe"] },
   );
@@ -1809,6 +1849,18 @@ export async function startNativePersistentDemoStack(opts: {
         const [id, name, state] = l.split("|");
         return { id: id ?? "", name: name ?? "", state: (state ?? "").toLowerCase() };
       });
+
+  const podmanInspect = (nameOrId: string): Record<string, unknown> | null => {
+    const res = spawnSync(podmanBin, ["inspect", nameOrId], { encoding: "utf8" });
+    const stdout = typeof res.stdout === "string" ? res.stdout.trim() : "";
+    if (res.status !== 0 || !stdout) return null;
+    try {
+      const parsed = JSON.parse(stdout) as Array<Record<string, unknown>>;
+      return parsed[0] ?? null;
+    } catch {
+      return null;
+    }
+  };
 
   const findSqlite = (dir: string): string | null => {
     if (!existsSync(dir)) return null;
@@ -1848,6 +1900,7 @@ export async function startNativePersistentDemoStack(opts: {
     aifm: aifmClient,
     logs: readLogs,
     podmanContainers,
+    podmanInspect,
     podmanVolumeExists: (name: string) =>
       spawnSync(podmanBin, ["volume", "exists", name], { encoding: "utf8" }).status === 0,
     sqliteQuery,

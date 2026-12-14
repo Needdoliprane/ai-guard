@@ -29,6 +29,9 @@ test.describe("M54 Extended Live Suite — Command Palette Shortcuts, History Na
       await palette.getByRole("button", { name: /Accès réseau|Network Access/i }).first().click();
       await expect(palette).toBeHidden();
       await expect(page.getByTestId("egress-view")).toBeVisible({ timeout: 15_000 });
+      await expect(page.getByTestId("egress-open-wizard")).toBeVisible({ timeout: 15_000 });
+      // Wait one macrotask so the native <dialog> queued close event settles before re-opening via Cmd/Ctrl+K.
+      await page.evaluate(() => new Promise((r) => setTimeout(r, 50)));
 
       // 2. Open Command Palette via keyboard shortcut (ControlOrMeta+k) -> jump to Journal
       await page.keyboard.press("ControlOrMeta+k");

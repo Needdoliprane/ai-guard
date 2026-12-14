@@ -14,20 +14,26 @@ function spkiSha256FromPem(pem: string): string | null {
   }
 }
 
-function readDockerLocalTlsCertPem(): string | null {
-  for (const container of ["ai-guard-live-tls-proxy-1", "ai-guard-oss-tls-proxy-1"]) {
+function readDockerLocalTlsCertPems(targetUrl: string): string[] {
+  const containers = targetUrl.includes(":18446")
+    ? ["ai-guard-oss-tls-proxy-1", "ai-guard-live-tls-proxy-1"]
+    : ["ai-guard-live-tls-proxy-1", "ai-guard-oss-tls-proxy-1"];
+  const pems: string[] = [];
+  for (const container of containers) {
     try {
       const pem = execFileSync("docker", ["exec", container, "cat", "/etc/nginx/tls-certs/server.crt"], {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
         timeout: 4_000,
       });
-      if (pem.includes("BEGIN CERTIFICATE")) return pem;
+      if (pem.includes("BEGIN CERTIFICATE") && !pems.includes(pem)) {
+        pems.push(pem);
+      }
     } catch {
       // try next container
     }
   }
-  return null;
+  return pems;
 }
 
 function readVerifiedSsoLeafPem(caPath: string): string | null {
@@ -101,8 +107,7 @@ export function resolvePinnedLocalSpkiArgs(targetUrl: string): string[] {
   // 4. When targeting the local loopback TLS proxy (127.0.0.1:18444 / 18446),
   // pin its exact certificate public key SPKI read directly from the proxy volume.
   if (/^https:\/\/127\.0\.0\.1:(18444|18446)\b/.test(targetUrl)) {
-    const localPem = readDockerLocalTlsCertPem();
-    if (localPem) {
+    for (const localPem of readDockerLocalTlsCertPems(targetUrl)) {
       const pin = spkiSha256FromPem(localPem);
       if (pin) pins.add(pin);
     }

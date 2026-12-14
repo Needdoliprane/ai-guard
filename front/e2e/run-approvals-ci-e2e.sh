@@ -22,10 +22,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-BIN=""
-for b in "${TARGET_DIR}/debug/agentsandbox" "${TARGET_DIR}/release/agentsandbox" "${ROOT_DIR}/target/debug/agentsandbox" "${ROOT_DIR}/target/release/agentsandbox"; do
-  if [ -x "$b" ]; then BIN="$b"; break; fi
-done
+BIN="${AI_GUARD_BIN:-}"
+if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
+  BIN=""
+  for b in "${TARGET_DIR}/release/agentsandbox" "${TARGET_DIR}/debug/agentsandbox" "${ROOT_DIR}/target/release/agentsandbox" "${ROOT_DIR}/target/debug/agentsandbox"; do
+    if [ -x "$b" ]; then BIN="$b"; break; fi
+  done
+fi
 if [ -z "$BIN" ]; then
   CARGO_TARGET_DIR="$TARGET_DIR" cargo build --locked --offline --bin agentsandbox
   BIN="${TARGET_DIR}/debug/agentsandbox"
