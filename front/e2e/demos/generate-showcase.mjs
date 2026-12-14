@@ -374,6 +374,22 @@ function writeOfflineShowcaseHtml(demos, reels) {
   const validReels = reels.filter(Boolean);
   const comparePairs = [
     {
+      id: "data-workspace-killswitch-b-vs-d",
+      title: "Kill-Switch Chirurgical M54 : B & D Actifs → B Révoqué, D 100 % Actif",
+      beforeLabel: "Avant — Direction Juridique (B) & Finance DAF (D) 100 % actifs",
+      afterLabel: "Après — B RÉVOQUÉ (0 conteneur), D reste 100 % ACTIF",
+      beforeSrc: "38-surgical-data-workspace-killswitch-b-cut-d-alive/steps/01-ws38-01-both-active.png",
+      afterSrc: "38-surgical-data-workspace-killswitch-b-cut-d-alive/steps/03-ws38-03-b-killed-d-running.png",
+    },
+    {
+      id: "oss-pure-vs-enterprise-workspaces",
+      title: "Interface Adaptative : Mode Local OSS Épuré ↔ Entreprise Multi-Workspaces",
+      beforeLabel: "Mode Local Open-Source — 0 panneau workspace parasite",
+      afterLabel: "Mode Entreprise M54 — 3 Workspaces métier isolés (0 UUID brut)",
+      beforeSrc: "01-local-opensource-overview/thumbnail.png",
+      afterSrc: "37-data-workspaces-scoping-badges-and-filters-across-4-views/steps/02-d37-02-persistent-workspaces-3-scopes.png",
+    },
+    {
       id: "simulator-allow-vs-ssrf",
       title: "Simulateur Live : Autorisé ↔ Blocage SSRF",
       beforeLabel: "Cible légitime (api.github.com:443) — Action autorisée",
@@ -430,7 +446,7 @@ function writeOfflineShowcaseHtml(demos, reels) {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ai-guard — Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v4</title>
+<title>ai-guard — Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v5</title>
 <style>
   :root {
     --bg: #090b10; --surface: #111520; --surface-2: #171d2c; --border: #252f44;
@@ -511,8 +527,8 @@ function writeOfflineShowcaseHtml(demos, reels) {
   <div class="brand">
     <span class="pill">OVPT · ai-guard</span>
     <div>
-      <h1 style="font-size:17px">Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v4</h1>
-      <div class="muted" style="font-size:12px">100 % hors-ligne · 4 Reels xfade · Comparateur Avant/Après · Storyboard · WebVTT FR/EN · Zéro mock · Zéro secret · v0.0.1</div>
+      <h1 style="font-size:17px">Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v5</h1>
+      <div class="muted" style="font-size:12px">100 % hors-ligne · 5 Reels xfade · Comparateur Avant/Après (7 paires) · Storyboard · WebVTT FR/EN · Zéro mock · Zéro secret · v0.0.1</div>
     </div>
   </div>
   <div class="kpis">
@@ -591,8 +607,8 @@ function writeOfflineShowcaseHtml(demos, reels) {
 
   <section class="card" id="matrix-section" style="overflow-x:auto">
     <div class="toolbar" style="margin-bottom:12px">
-      <h2 style="font-size:16px">Matrice Fonctionnelle 100 % Cas / Boutons / Branches (F01..F20 · B1..B5)</h2>
-      <input id="matrix-search" type="search" placeholder="Filtrer la matrice (SSRF, Ed25519, Trojan Source, G10, K8s...)" />
+      <h2 style="font-size:16px">Matrice Fonctionnelle 100 % Cas / Boutons / Branches (F01..F24 · B1..B5)</h2>
+      <input id="matrix-search" type="search" placeholder="Filtrer la matrice (data_workspace_id, Kill-Switch B vs D, SSRF, Ed25519, Trojan Source, G10...)" />
     </div>
     <div id="matrix-table"></div>
   </section>
@@ -950,13 +966,16 @@ function main() {
   const master = buildCinemaReel(demos, {
     key: "__master__",
     prefix: "00-ai-guard-master-showcase",
-    badge: "MASTER REEL 18ch",
-    title: "ai-guard — Master Product Showcase 2026 (18 Chapitres · Crossfade 1080p)",
+    badge: "MASTER REEL 21ch",
+    title: "ai-guard — Master Product Showcase 2026 (21 Chapitres · Crossfade 1080p)",
     description:
-      "Bande-annonce complète des 18 capacités phares d’ai-guard : Prise en main 5 min, Egress 16 règles, Assistant IA Opt-In, Simulateur d’Action, GuardPort v1.1, Kill-Switch SSE, Sandboxes Éphémères & Warm-Pool G10, Réponse à Incident SOC, Chaos Offline, Dark/EN WCAG & Red-Team Live.",
-    thumb: "12-interconnexion-aifm-mode2-ephemere-et-persistant/thumbnail.png",
+      "Bande-annonce complète des 21 capacités phares d’ai-guard : Workspaces Métier (data_workspace_id), Kill-Switch Chirurgical B vs D, Proxy Zero-Trust 403, Quotas par Workspace, Prise en main 5 min, Egress 16 règles, Assistant IA Opt-In, GuardPort v1.1, Sandboxes Éphémères & Warm-Pool G10, Playbook SOC, Chaos Offline, Dark/EN WCAG & Red-Team Live.",
+    thumb: "38-surgical-data-workspace-killswitch-b-cut-d-alive/thumbnail.png",
     writeYoutubeDesc: true,
     segments: [
+      { slug: "37-data-workspaces-scoping-badges-and-filters-across-4-views", start: 1, dur: 9, label: "NOUVEAU M54 — Workspaces Métier (data_workspace_id) : Badges Lisibles & 4 Vues", labelEn: "NEW M54 — Business Workspaces (data_workspace_id): Readable Badges & 4 Views" },
+      { slug: "38-surgical-data-workspace-killswitch-b-cut-d-alive", start: 2, dur: 10, label: "NOUVEAU M54 — Kill-Switch Chirurgical : Coupure B Instantanée, Workspace D 100 % Actif", labelEn: "NEW M54 — Surgical Workspace Kill-Switch: B Cut Instantly, Sibling D 100% Alive" },
+      { slug: "39-cross-workspace-zero-trust-proxy-403-and-guardport-v11-approvals", start: 1, dur: 9, label: "NOUVEAU M54 — Proxy Zero-Trust 403 Inter-Workspace & Approbations GuardPort v1.1", labelEn: "NEW M54 — Cross-Workspace Zero-Trust Proxy 403 & Scoped GuardPort v1.1 Approvals" },
       { slug: "32-onboarding-guided-wizard-et-first-5-minutes-zero-friction", start: 0, dur: 8, label: "Prise en main 5 minutes : Checklist 3 étapes & concordance build 0.0.1", labelEn: "5-Minute Onboarding: 3-Step Guide & 0.0.1 Build Concordance" },
       { slug: "01-local-opensource-overview", start: 0, dur: 8, label: "Mode local Open-Source autonome (Apache-2.0)", labelEn: "Standalone Open-Source Local Mode (Apache-2.0)" },
       { slug: "04-egress-control-and-simulator", start: 22, dur: 10, label: "Contrôle Egress manuel (16 règles), anti-SSRF & simulateur", labelEn: "Manual Egress Control (16 rules), anti-SSRF & simulator" },
@@ -1038,10 +1057,29 @@ function main() {
     ],
   });
 
-  const reels = [master, teaser, security, incidentArch].filter(Boolean);
+  const dataWorkspacesReel = buildCinemaReel(demos, {
+    key: "__data_workspaces__",
+    prefix: "00-ai-guard-data-workspaces-confinement-60s",
+    badge: "CONFINEMENT M54 60s",
+    title: "Confinement Workspaces Métier M54 (data_workspace_id · 60s · 1080p)",
+    description:
+      "Focus 60 secondes sur le confinement Workspaces métier (ovpt.workspaces.v1) : badges lisibles 0 UUID brut sur 4 vues, Kill-Switch chirurgical B coupé / D actif, refus 403 inter-workspace même utilisateur, plafonds 400/429 vs pureté OSS et durcissement Trojan Source Bidi en Obsidian Dark EN.",
+    thumb: "38-surgical-data-workspace-killswitch-b-cut-d-alive/thumbnail.png",
+    xfadeDur: 0.35,
+    segments: [
+      { slug: "37-data-workspaces-scoping-badges-and-filters-across-4-views", start: 1, dur: 10.3, label: "1. Badges Lisibles & Filtres Workspace sur 4 Vues (0 UUID brut)", labelEn: "1. Readable Workspace Badges & Filters Across 4 Views (0 Raw UUID)" },
+      { slug: "38-surgical-data-workspace-killswitch-b-cut-d-alive", start: 1, dur: 10.3, label: "2. Kill-Switch Chirurgical M54 : Confirmation Auditée sur Workspace B", labelEn: "2. Surgical M54 Kill-Switch: Audited Confirmation on Workspace B" },
+      { slug: "38-surgical-data-workspace-killswitch-b-cut-d-alive", start: 12, dur: 10.3, label: "3. Résultat Immédiat : B Révoqué (0 Pod/Conteneur), D 100 % Actif", labelEn: "3. Instant Result: B Revoked (0 Pod/Container), Sibling D 100% Alive" },
+      { slug: "39-cross-workspace-zero-trust-proxy-403-and-guardport-v11-approvals", start: 2, dur: 10.3, label: "4. Proxy Zero-Trust 403 Inter-Workspace & Approbation GuardPort v1.1", labelEn: "4. Cross-Workspace Zero-Trust Proxy 403 & GuardPort v1.1 Approval" },
+      { slug: "40-data-workspace-quotas-require-scoping-and-local-oss-purity", start: 1, dur: 10.3, label: "5. Quotas par Workspace (400/429 vs D Libre) & Pureté Mode Local OSS", labelEn: "5. Per-Workspace Quotas (400/429 vs D Free) & Local OSS Purity" },
+      { slug: "41-trojan-source-bidi-hardening-owasp-exports-and-full-360-dark-en", start: 2, dur: 10.3, label: "6. Anti-Trojan-Source Bidi (M56), Exports OWASP Scopés & Store15 Dark EN", labelEn: "6. Anti-Trojan-Source Bidi (M56), Scoped OWASP Exports & Store15 Dark EN" },
+    ],
+  });
+
+  const reels = [master, dataWorkspacesReel, teaser, security, incidentArch].filter(Boolean);
   writeOfflineShowcaseHtml(demos, reels);
   console.log(
-    `[generate-showcase] PASS — showcase.html v4 (${demos.length} demos) + ` +
+    `[generate-showcase] PASS — showcase.html v5 (${demos.length} demos) + ` +
       reels.map((r) => `${r.filename} (${r.durationSec}s, ${r.sizeKb} Kio, ${r.chapters.length} ch)`).join(" + "),
   );
 }

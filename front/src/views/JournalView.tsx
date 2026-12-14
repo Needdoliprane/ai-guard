@@ -238,7 +238,12 @@ export function JournalView({
 
   const handleExportMarkdown = () => {
     const dateStamp = new Date().toISOString().slice(0, 10);
+    const activeWorkspaceLabel =
+      workspaceFilter !== "all"
+        ? workspaceOptions.find((opt) => opt.id === workspaceFilter)?.label ?? ""
+        : "";
     const filterParts = [
+      activeWorkspaceLabel ? `workspace: ${activeWorkspaceLabel}` : "",
       decisionFilter !== "all" ? `${t("decisionLabel")}: ${decisionFilter}` : "",
       search.trim() ? `recherche: ${search.trim()}` : "",
     ].filter(Boolean);
@@ -442,6 +447,7 @@ export function JournalView({
           </span>
           <button
             type="button"
+            data-testid="journal-ws-filter-all"
             onClick={() => setWorkspaceFilter("all")}
             className={cn(
               "rounded-full border px-2.5 py-0.5 text-xs font-medium cursor-pointer transition-colors",
@@ -456,6 +462,7 @@ export function JournalView({
             <button
               key={opt.id}
               type="button"
+              data-testid={`journal-ws-filter-${opt.slug ?? opt.id}`}
               onClick={() => setWorkspaceFilter(opt.id)}
               className={cn(
                 "rounded-full border px-2.5 py-0.5 text-xs font-medium cursor-pointer transition-colors",
@@ -613,6 +620,16 @@ export function JournalView({
           selectedEvent
             ? [
                 { label: "Event ID", value: selectedEvent.event.metadata.id },
+                ...(selectedEvent.event.metadata.data_workspace_id
+                  ? [
+                      {
+                        label: "Data Workspace ID",
+                        value: selectedEvent.event.metadata.data_workspace_slug
+                          ? `${selectedEvent.event.metadata.data_workspace_slug} (${selectedEvent.event.metadata.data_workspace_id})`
+                          : selectedEvent.event.metadata.data_workspace_id,
+                      },
+                    ]
+                  : []),
                 { label: "Technical Kind", value: selectedEvent.event.metadata.kind },
                 { label: "Technical Source", value: selectedEvent.event.metadata.source },
                 { label: "Resource Kind", value: selectedEvent.event.metadata.resource.kind },

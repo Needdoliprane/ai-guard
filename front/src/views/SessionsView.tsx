@@ -496,8 +496,8 @@ export function SessionsView({
       );
       toast.success(
         locale === "fr"
-          ? `Kill-Switch activé sur « ${target.label} » (${resp.killed_persistent_workspace_ids.length} atelier(s), ${resp.revoked_mission_ids.length} run(s), ${resp.ui_sessions_revoked} session(s) UI révoquée(s)).`
-          : `Kill-Switch activated on "${target.label}" (${resp.killed_persistent_workspace_ids.length} workspace(s), ${resp.revoked_mission_ids.length} run(s), ${resp.ui_sessions_revoked} UI session(s) revoked).`,
+          ? `Arrêt d’urgence activé sur « ${target.label} » (${resp.killed_persistent_workspace_ids.length} atelier(s), ${resp.revoked_mission_ids.length} run(s), ${resp.ui_sessions_revoked} session(s) UI révoquée(s)).`
+          : `Emergency stop activated on "${target.label}" (${resp.killed_persistent_workspace_ids.length} workspace(s), ${resp.revoked_mission_ids.length} run(s), ${resp.ui_sessions_revoked} UI session(s) revoked).`,
       );
       setDwsKillTarget(null);
       setDwsKillReason("");
@@ -1762,6 +1762,7 @@ export function SessionsView({
                 </span>
                 <button
                   type="button"
+                  data-testid="pw-ws-filter-all"
                   onClick={() => setWsDataWorkspaceFilter("all")}
                   className={cn(
                     "rounded-full border px-2.5 py-0.5 text-xs font-medium cursor-pointer transition-colors",
@@ -1776,6 +1777,7 @@ export function SessionsView({
                   <button
                     key={opt.id}
                     type="button"
+                    data-testid={`pw-ws-filter-${opt.slug ?? opt.id}`}
                     onClick={() => setWsDataWorkspaceFilter(opt.id)}
                     className={cn(
                       "rounded-full border px-2.5 py-0.5 text-xs font-medium cursor-pointer transition-colors",
@@ -1800,7 +1802,11 @@ export function SessionsView({
                   }}
                 >
                   <OctagonX className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{`Kill-Switch · ${selectedWsOption.label}`}</span>
+                  <span>
+                    {locale === "fr"
+                      ? `Arrêt d’urgence · ${selectedWsOption.label}`
+                      : `Emergency stop · ${selectedWsOption.label}`}
+                  </span>
                 </Button>
               ) : null}
             </div>
@@ -2071,8 +2077,8 @@ export function SessionsView({
         dataTestId="dws-kill-dialog"
         title={
           locale === "fr"
-            ? `Kill-Switch Workspace — ${dwsKillTarget?.label ?? ""}`
-            : `Workspace Kill-Switch — ${dwsKillTarget?.label ?? ""}`
+            ? `Arrêt d’urgence Workspace — ${dwsKillTarget?.label ?? ""}`
+            : `Workspace emergency stop — ${dwsKillTarget?.label ?? ""}`
         }
         body={
           locale === "fr"
@@ -2095,7 +2101,7 @@ export function SessionsView({
               onChange={(e) => setDwsKillReason(e.target.value)}
               data-testid="dws-kill-reason-input"
               placeholder={
-                locale === "fr" ? "Motif du Kill-Switch workspace…" : "Reason for workspace Kill-Switch…"
+                locale === "fr" ? "Motif de l’arrêt d’urgence workspace…" : "Reason for workspace emergency stop…"
               }
               className="h-9 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg)] px-3 text-sm text-[var(--ink)]"
             />
@@ -2141,6 +2147,16 @@ export function SessionsView({
           wsInspectTarget
             ? [
                 { label: "Workspace ID", value: wsInspectTarget.workspace_id },
+                ...(wsInspectTarget.data_workspace_id
+                  ? [
+                      {
+                        label: "Data Workspace ID",
+                        value: wsInspectTarget.data_workspace_slug
+                          ? `${wsInspectTarget.data_workspace_slug} (${wsInspectTarget.data_workspace_id})`
+                          : wsInspectTarget.data_workspace_id,
+                      },
+                    ]
+                  : []),
                 { label: "UI Proxy Path", value: wsInspectTarget.ui_base_path },
                 { label: "Volume Name", value: wsInspectTarget.volume_name },
                 { label: "Workload Name", value: wsInspectTarget.workload_name },

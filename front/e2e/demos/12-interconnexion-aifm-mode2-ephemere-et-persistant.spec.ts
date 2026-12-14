@@ -270,6 +270,14 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Sandboxes Éphémères & 
         (v) => v.decision !== "allow",
       );
 
+      const policyObsResume = await aifm.apiJson<{
+        policy_generation: number;
+        content_sha256: string;
+        fresh: boolean;
+      }>(`/api/v1/installations/${inst}/policy-observation`, { token: aifm.readToken });
+      expect(policyObsResume.status).toBe(200);
+      expect(policyObsResume.body.fresh).toBe(true);
+
       const op2Id = crypto.randomUUID();
       const resumeRes = await aifm.apiJson<{ state: string; generation: number; job_uid: string }>(
         `/api/v1/installations/${inst}/mission-operations/${op1Id}/resume`,
@@ -280,8 +288,8 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Sandboxes Éphémères & 
             resume_operation_id: op2Id,
             resume_attempt_id: crypto.randomUUID(),
             expected_generation: suspendRes.body.generation,
-            expected_policy_generation: policyObs.body.policy_generation,
-            policy_digest: policyObs.body.content_sha256,
+            expected_policy_generation: policyObsResume.body.policy_generation,
+            policy_digest: policyObsResume.body.content_sha256,
             approval_request_id: approvalRequestId,
             approval_digest: approvalDigest,
             approval_id: `appr-${op1Id.slice(0, 8)}`,
@@ -345,6 +353,14 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Sandboxes Éphémères & 
       );
 
       // 6. Mission éphémère #2 : Workflow automatisé 15 étapes -> InspectionDrawer + Arrêt d'urgence depuis le Dashboard !
+      const policyObsM2 = await aifm.apiJson<{
+        policy_generation: number;
+        content_sha256: string;
+        fresh: boolean;
+      }>(`/api/v1/installations/${inst}/policy-observation`, { token: aifm.readToken });
+      expect(policyObsM2.status).toBe(200);
+      expect(policyObsM2.body.fresh).toBe(true);
+
       const op3Id = crypto.randomUUID();
       const mission2Id = crypto.randomUUID();
       const createMission2 = await aifm.apiJson<{ state: string; generation: number; job_uid: string }>(
@@ -364,12 +380,12 @@ test.describe("Demo 12 — Interconnexion AIFM Mode 2 (Sandboxes Éphémères & 
               workflow: "aifm-workflow-15-steps",
               revision: 1,
               installation_id: inst,
-              policy_digest: policyObs.body.content_sha256,
+              policy_digest: policyObsM2.body.content_sha256,
               image_digest: aifm.imageDigest,
               expires_at: Math.floor(Date.now() / 1000) + 1800,
             },
             workflow_digest: `sha256:${"d".repeat(64)}`,
-            expected_policy_generation: policyObs.body.policy_generation,
+            expected_policy_generation: policyObsM2.body.policy_generation,
             profile: "bootstrap-abc-v1",
             source_commit: "307c3350a534b8fe42641b2a8519748ac5aa90e2",
           },

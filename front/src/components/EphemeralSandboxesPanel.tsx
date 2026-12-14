@@ -330,8 +330,8 @@ export function EphemeralSandboxesPanel({
                 <OctagonX className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>
                   {locale === "fr"
-                    ? `Kill-Switch · ${selectedWorkspaceOption.label}`
-                    : `Kill-Switch · ${selectedWorkspaceOption.label}`}
+                    ? `Arrêt d’urgence · ${selectedWorkspaceOption.label}`
+                    : `Emergency stop · ${selectedWorkspaceOption.label}`}
                 </span>
               </Button>
             ) : null}
@@ -681,6 +681,16 @@ export function EphemeralSandboxesPanel({
             ? [
                 { label: "Operation ID", value: inspectTarget.operation_id },
                 { label: "Mission ID", value: inspectTarget.mission_id },
+                ...(inspectTarget.data_workspace_id
+                  ? [
+                      {
+                        label: "Data Workspace ID",
+                        value: inspectTarget.data_workspace_slug
+                          ? `${inspectTarget.data_workspace_slug} (${inspectTarget.data_workspace_id})`
+                          : inspectTarget.data_workspace_id,
+                      },
+                    ]
+                  : []),
                 { label: "Raw State", value: inspectTarget.raw_state },
                 { label: "Cluster / Namespace", value: `${inspectTarget.isolation.cluster_id} / ${inspectTarget.isolation.namespace}` },
                 { label: "RuntimeClass", value: inspectTarget.isolation.runtime_class ?? (locale === "fr" ? "Non renseignée" : "Unspecified") },

@@ -27,9 +27,8 @@ function collectPublicCerts() {
         stdio: ["ignore", "pipe", "ignore"],
         timeout: 4_000,
       }).trim();
-      if (pem.includes("BEGIN CERTIFICATE")) {
+      if (pem.includes("BEGIN CERTIFICATE") && !certs.includes(pem)) {
         certs.push(pem);
-        break;
       }
     } catch {
       // ignore if container is not running
