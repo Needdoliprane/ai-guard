@@ -864,6 +864,7 @@ fn m55_persistent_workspace_docker_run_args_and_zero_secret_hardening_invariants
     let args = build_docker_run_args(
         &rec,
         "aiguard_internal_isolated",
+        "runsc",
         Some(Path::new("/run/aiguard/proxy.key")),
         Some("aig-guardport-creds"),
     )
@@ -912,7 +913,7 @@ fn m55_persistent_workspace_docker_run_args_and_zero_secret_hardening_invariants
         "net\x00evil",
     ] {
         assert!(
-            build_docker_run_args(&rec, bad_net, None, None).is_err(),
+            build_docker_run_args(&rec, bad_net, "runsc", None, None).is_err(),
             "Bad internal network '{bad_net:?}' MUST be rejected"
         );
     }

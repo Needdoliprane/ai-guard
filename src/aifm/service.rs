@@ -217,6 +217,7 @@ pub enum PersistentWorkspaceBackendConfigV1 {
         #[serde(default = "default_docker_program")]
         program: PathBuf,
         internal_network: String,
+        runtime: String,
         #[serde(default)]
         key_dir: Option<PathBuf>,
         #[serde(default)]
@@ -250,6 +251,7 @@ impl PersistentWorkspaceBackendConfigV1 {
             Self::Docker {
                 program,
                 internal_network,
+                runtime,
                 ..
             } => {
                 ensure!(
@@ -259,6 +261,10 @@ impl PersistentWorkspaceBackendConfigV1 {
                 ensure!(
                     !internal_network.trim().is_empty() && internal_network.len() <= 128,
                     "persistent_workspaces internal_network must be 1..=128 chars"
+                );
+                ensure!(
+                    crate::aifm::persistent_workspaces::is_sandboxed_docker_runtime(runtime),
+                    "persistent_workspaces docker runtime must be runsc or kata*"
                 );
             }
             Self::Kubernetes {
@@ -848,6 +854,7 @@ impl AifmService {
                 PersistentWorkspaceBackendConfigV1::Docker {
                     program,
                     internal_network,
+                    runtime,
                     key_dir,
                     guard_creds_volume,
                 } => {
@@ -864,6 +871,7 @@ impl AifmService {
                         crate::aifm::persistent_workspaces::DockerPersistentWorkspaceBackend::new(
                             program,
                             internal_network,
+                            runtime,
                             keys,
                             guard_creds_volume,
                         ),

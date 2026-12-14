@@ -2376,6 +2376,7 @@ export async function startNativePersistentDemoStack(opts: {
             kind: "docker",
             program: wsProgram,
             internal_network: podmanWsNet,
+            runtime: "runsc",
             key_dir: wsKeyDir,
           },
           ...(opts.aifmDataWorkspacePolicy?.require_data_workspace !== undefined

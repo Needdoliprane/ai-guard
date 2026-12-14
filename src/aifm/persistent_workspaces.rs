@@ -10,8 +10,9 @@
 //! - Zero host port publication (`-p` / `hostPort` forbidden); all UI traffic traverses
 //!   AI-Guard's authenticated `/ui-proxy/workspaces/{workspace_id}/*` reverse proxy.
 //! - Zero LLM/OAuth secrets in container/Pod env or mounts (`verify_worker_zero_llm_secrets`).
-//! - Hardened Docker (`--pull=never`, `--read-only`, `--cap-drop=ALL`, `no-new-privileges`,
-//!   `1000:1000`, verified `Internal == true` network, dedicated volume `aig-pw-*`).
+//! - Hardened Docker (`--runtime=runsc|kata*`, `--pull=never`, `--read-only`, `--cap-drop=ALL`,
+//!   `no-new-privileges`, `1000:1000`, verified `Internal == true` network, dedicated volume
+//!   `aig-pw-*`).
 //! - Hardened Kubernetes (PSS `restricted`, `ReadWriteOncePod` PVC, strict `NetworkPolicy`
 //!   allowing ONLY `gateway -> unleash-web` and `pod -> GuardPort mTLS + AIFM C14 mTLS`).
 //! - Single-use `ui-ticket` (stored as SHA-256 hash only) exchanged into a cookie bound
@@ -775,12 +776,23 @@ pub fn build_zero_secret_worker_env(
     Ok(env)
 }
 
+/// gVisor `runsc` or a Kata `kata*` runtime registered in the Docker/Podman daemon, never the
+/// daemon default (`runc`, `crun`).
+pub(crate) fn is_sandboxed_docker_runtime(runtime: &str) -> bool {
+    (runtime == "runsc" || runtime.starts_with("kata"))
+        && runtime
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 /// Build the structured `docker run` argv for a hardened persistent Unleash UI container.
-/// Zero host shell, zero `-p` port publishing, `--read-only`, `--cap-drop=ALL`,
-/// `no-new-privileges:true`, `--user 1000:1000`, verified `--internal` network, dedicated volume.
+/// Zero host shell, zero `-p` port publishing, sandboxed `--runtime`, `--read-only`,
+/// `--cap-drop=ALL`, `no-new-privileges:true`, `--user 1000:1000`, verified `--internal`
+/// network, dedicated volume.
 pub fn build_docker_run_args(
     record: &PersistentWorkspaceRecordV1,
     internal_network: &str,
+    runtime: &str,
     proxy_key_host_file: Option<&Path>,
     guard_creds_volume: Option<&str>,
 ) -> Result<Vec<String>, String> {
@@ -793,6 +805,9 @@ pub fn build_docker_run_args(
             "internal_network must be a non-empty verified --internal Docker network".into(),
         );
     }
+    if !is_sandboxed_docker_runtime(runtime) {
+        return Err("runtime must be runsc or kata* (daemon default runc refused)".into());
+    }
     let env = build_zero_secret_worker_env(record)?;
     let cpus = format!("{:.3}", f64::from(record.resources.cpu_millicores) / 1000.0);
     let mut args = vec![
@@ -804,6 +819,7 @@ pub fn build_docker_run_args(
         "--read-only".to_owned(),
         "--cap-drop=ALL".to_owned(),
         "--security-opt=no-new-privileges:true".to_owned(),
+        format!("--runtime={runtime}"),
         "--user".to_owned(),
         "1000:1000".to_owned(),
         "--pids-limit".to_owned(),
@@ -1305,6 +1321,7 @@ pub trait PersistentWorkspaceBackend: Send + Sync {
 pub struct DockerPersistentWorkspaceBackend {
     program: PathBuf,
     internal_network: String,
+    runtime: String,
     key_dir: PathBuf,
     guard_creds_volume: Option<String>,
 }
@@ -1313,12 +1330,14 @@ impl DockerPersistentWorkspaceBackend {
     pub fn new(
         program: PathBuf,
         internal_network: String,
+        runtime: String,
         key_dir: PathBuf,
         guard_creds_volume: Option<String>,
     ) -> Self {
         Self {
             program,
             internal_network,
+            runtime,
             key_dir,
             guard_creds_volume,
         }
@@ -1447,6 +1466,7 @@ impl PersistentWorkspaceBackend for DockerPersistentWorkspaceBackend {
         let run_args = build_docker_run_args(
             record,
             &self.internal_network,
+            &self.runtime,
             Some(&key_path),
             self.guard_creds_volume.as_deref(),
         )
@@ -1984,6 +2004,7 @@ mod proxy_key_rotation_tests {
         let backend = DockerPersistentWorkspaceBackend::new(
             PathBuf::from("podman"),
             "internal-net".into(),
+            "runsc".into(),
             dir.path().to_path_buf(),
             None,
         );
@@ -2041,6 +2062,7 @@ mod proxy_key_rotation_tests {
         let backend = DockerPersistentWorkspaceBackend::new(
             fake_cli,
             "internal-net".into(),
+            "runsc".into(),
             dir.path().to_path_buf(),
             None,
         );

@@ -1420,8 +1420,8 @@ async fn labels_env_guardport_v1_1_audit_chain_and_logging_carry_exact_data_work
         Some(dws_slug)
     );
 
-    let docker_args =
-        build_docker_run_args(&pw_rec, "aig-internal", None, None).expect("docker run args");
+    let docker_args = build_docker_run_args(&pw_rec, "aig-internal", "runsc", None, None)
+        .expect("docker run args");
     let label_pair = format!("ovpt.io/data-workspace-id={ws_b}");
     assert!(
         docker_args

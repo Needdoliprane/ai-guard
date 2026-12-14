@@ -1740,6 +1740,7 @@ async fn m41_red_team_security_matrix_zero_idor_zero_replay_zero_secret() {
     let docker_args = build_docker_run_args(
         &record,
         "aiguard-ws-internal",
+        "runsc",
         Some(Path::new("/run/aiguard/ws.key")),
         Some("aiguard-mtls-vol"),
     )
@@ -1890,6 +1891,7 @@ fn m41_docker_backend_refuses_non_internal_network_fail_closed() {
     let backend = DockerPersistentWorkspaceBackend::new(
         PathBuf::from("docker"),
         "bridge".to_owned(),
+        "runsc".to_owned(),
         tmp.path().join("keys"),
         None,
     );
@@ -2012,7 +2014,8 @@ async fn cdx_guard_002_003_004_005_config_failure_origin_and_inflight_revocation
     let valid_docker: agentsandbox::aifm::PersistentWorkspaceBackendConfigV1 =
         serde_json::from_value(json!({
             "kind": "docker",
-            "internal_network": "aig-ws-internal"
+            "internal_network": "aig-ws-internal",
+            "runtime": "runsc"
         }))
         .unwrap();
     assert!(valid_docker.validate().is_ok());
@@ -3314,4 +3317,38 @@ async fn opus_115_resume_racing_a_volume_removing_kill_leaves_no_volume() {
         !gw.backend.volume_dir(&volume_name).exists(),
         "OPUS-115: the resume recreated the volume removed by the confirmed kill"
     );
+}
+
+#[test]
+fn opus_110_docker_workspaces_never_fall_back_to_default_runc() {
+    let accepted = |runtime: Option<&str>| {
+        let mut config = json!({"kind": "docker", "internal_network": "aig-ws-internal"});
+        if let Some(runtime) = runtime {
+            config["runtime"] = json!(runtime);
+        }
+        serde_json::from_value::<agentsandbox::aifm::PersistentWorkspaceBackendConfigV1>(config)
+            .is_ok_and(|config| config.validate().is_ok())
+    };
+    assert!(
+        !accepted(None),
+        "a docker backend without an explicit sandboxed runtime runs workspaces under the daemon default runc"
+    );
+    for refused in ["runc", "crun", "", "kata --privileged"] {
+        assert!(
+            !accepted(Some(refused)),
+            "runtime {refused:?} must be refused"
+        );
+    }
+    for sandboxed in ["runsc", "kata", "kata-qemu"] {
+        assert!(
+            accepted(Some(sandboxed)),
+            "runtime {sandboxed:?} must be accepted"
+        );
+    }
+
+    let record = workspace_record(agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1::Docker);
+    let args = build_docker_run_args(&record, "aig-ws-internal", "runsc", None, None)
+        .expect("docker args");
+    assert!(args.contains(&"--runtime=runsc".to_owned()));
+    assert!(build_docker_run_args(&record, "aig-ws-internal", "runc", None, None).is_err());
 }
