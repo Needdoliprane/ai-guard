@@ -1104,7 +1104,7 @@ async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
         .unwrap()
         .to_str()
         .unwrap();
-    assert!(csp.contains("connect-src 'self' ws: wss:"));
+    assert!(csp.contains("connect-src 'self';"));
     assert!(csp.contains("frame-ancestors 'none'"));
     assert_eq!(
         http_resp

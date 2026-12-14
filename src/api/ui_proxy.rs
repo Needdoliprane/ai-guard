@@ -181,10 +181,11 @@ pub(super) const UI_PROXY_ROOT_TEMPLATE: &str = "/ui-proxy/workspaces/{workspace
 const UI_PROXY_INDEX_TEMPLATE: &str = "/ui-proxy/workspaces/{workspace_id}/";
 pub(super) const UI_PROXY_WILDCARD_TEMPLATE: &str = "/ui-proxy/workspaces/{workspace_id}/{*rest}";
 
-/// Strict CSP scoped specifically to `/ui-proxy/workspaces/{workspace_id}/*` so `unleash-web`
-/// works (WebSockets, SSE, styles) without relaxing the global gateway/dashboard CSP
-/// (PISTE-GUARD-04: `frame-ancestors 'none'`, `base-uri 'none'`, `form-action 'self'`).
-pub(super) const UI_PROXY_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+/// CSP for `/ui-proxy/workspaces/{workspace_id}/*`. It replaces the `unleash-web` CSP, so it must
+/// stay at least as strict; CSP3 `'self'` already covers same-origin WebSockets and SSE. The
+/// `style-src` hash is React Aria's static `usePress` style (A04-102), as in `unleash-web`
+/// `STRICT_CSP`. PISTE-GUARD-04: `frame-ancestors 'none'`, `base-uri 'none'`, `form-action 'self'`.
+pub(super) const UI_PROXY_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'sha256-38RhXrc7EdReTKsOm23ZPOCUgniTUUcjky8QOOrQx6o='; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 const MAX_EXCHANGE_BODY_BYTES: usize = 4 * 1024;
 const MAX_PROXY_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -1070,5 +1071,40 @@ mod opus_034_tests {
             tenant_id: tenant.to_string(),
             data_workspace_id: Uuid::new_v4(),
         }));
+    }
+}
+
+#[cfg(test)]
+mod opus_111_tests {
+    use super::*;
+
+    fn directive<'a>(csp: &'a str, name: &str) -> &'a str {
+        csp.split(';')
+            .map(str::trim)
+            .find_map(|item| item.strip_prefix(name)?.strip_prefix(' '))
+            .unwrap_or_else(|| panic!("directive {name} absente de {csp}"))
+    }
+
+    /// The proxy replaces the `unleash-web` CSP (`STRICT_CSP`), so it must not be weaker.
+    #[test]
+    fn opus_111_ui_proxy_csp_is_not_weaker_than_unleash_web() {
+        let mut response = StatusCode::OK.into_response();
+        apply_ui_proxy_security_headers(&mut response);
+        let csp = response
+            .headers()
+            .get("content-security-policy")
+            .and_then(|value| value.to_str().ok())
+            .expect("CSP du proxy UI");
+
+        assert_eq!(directive(csp, "connect-src"), "'self'");
+        assert_eq!(
+            directive(csp, "style-src"),
+            "'self' 'sha256-38RhXrc7EdReTKsOm23ZPOCUgniTUUcjky8QOOrQx6o='"
+        );
+        assert!(!csp.contains("unsafe-inline"));
+        assert_eq!(directive(csp, "img-src"), "'self' data:");
+        assert_eq!(directive(csp, "font-src"), "'self'");
+        assert_eq!(directive(csp, "script-src"), "'self'");
+        assert_eq!(directive(csp, "frame-ancestors"), "'none'");
     }
 }

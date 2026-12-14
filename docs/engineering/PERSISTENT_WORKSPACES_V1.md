@@ -127,6 +127,10 @@ Each accepted UI request (ticket exchange, HTTP request, SSE opening or WebSocke
 
 Chaque requête UI acceptée (échange de ticket, requête HTTP, ouverture SSE ou upgrade WebSocket) avance `last_active_at` de l’espace, au plus une fois par minute, ou toutes les `idle_sleep_secs / 2` secondes si c’est plus court. Une requête refusée ne l’avance pas. AIFM compare cette valeur à `idle_sleep_secs` avant une mise en veille automatique. Un flux ouvert sans nouvelle requête ne l’avance pas.
 
+The ticket exchange, the trailing-slash redirect and every relayed HTTP or SSE response carry `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and a CSP set by the gateway, which replaces the `unleash-web` one. This CSP is no weaker than the `unleash-web` one: `connect-src 'self'` (same-origin WebSocket and SSE only), `style-src 'self'` plus the hash of React Aria's static `usePress` style, without `'unsafe-inline'`, `img-src 'self' data:`, `font-src 'self'`, `frame-ancestors 'none'`.
+
+L’échange de ticket, la redirection vers la racine avec `/` et chaque réponse HTTP ou SSE relayée portent `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` et une CSP posée par la passerelle, qui remplace celle d’`unleash-web`. Cette CSP n’est pas plus permissive que celle d’`unleash-web` : `connect-src 'self'` (WebSocket et SSE de même origine seulement), `style-src 'self'` plus le hash du style statique `usePress` de React Aria, sans `'unsafe-inline'`, `img-src 'self' data:`, `font-src 'self'`, `frame-ancestors 'none'`.
+
 ### 3.2 Signed Identity Headers for `unleash-web` (Mandat 42 Verification Spec)
 
 AI-Guard strips ALL incoming `Cookie`, `Authorization`, `Host`, and client-supplied `x-aiguard-*` headers before injecting these 7 headers on every forwarded HTTP request, SSE connection, and WebSocket upgrade:
