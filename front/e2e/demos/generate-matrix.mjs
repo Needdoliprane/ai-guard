@@ -268,6 +268,62 @@ function main() {
       oracles: ["Rust M55 (16/16)", "Front M55 (437/437 + 4/4 TAP wire)", "Ed25519 + SQLite + Docker/K8s Manifests", "Quadruple-Oracle + showcase.html v3"],
       status: "PASS",
     },
+    {
+      id: "F17",
+      feature: "Workspace Anti-Trojan-Source Bidi (CVE-2021-42574), Copie Filtrée & Export Non-Destructif",
+      zero_cheat: true,
+      branches: {
+        B1_nominal: "mandate_56_workspace_relay_provider_broker_and_protocol_fuzz (m56_workspace_*) + durcissement RED->GREEN src/workspace.rs:validate_relative_path",
+        B2_edit_delete: "Export vers destination neuve vérifié (diff_manifests), refus d’écrasement destination existante et refus absolu d’écrasement du projet original",
+        B3_validation_unicode: "Rejet fail-closed de 12 contrôles Unicode Bidi Trojan Source (RLO/LRO/LRI/RLI/FSI/PDI/LRM/RLM/ALM), traversal ../, backslash, NUL, >4096 octets",
+        B4_rbac_isolation: "Exclusion stricte .env & .git, refus fail-closed des symlinks hôtes (/etc/hosts) et blocage d’export contenant tout secret du contrôle sans jamais l’afficher",
+        B5_resilience: "Destination rejetée jamais publiée ; noms Unicode légitimes (français, CJK) préservés sans faux-positif",
+      },
+      oracles: ["Rust M56 (workspace RED->GREEN)", "workspace::tests", "Archive tar + Secret Guard", "Zero-Secret Audit"],
+      status: "PASS",
+    },
+    {
+      id: "F18",
+      feature: "Fuzzing Protocoles Bas Niveau : HTTP CONNECT Smuggling, Authority 40-Vecteurs, ActivityChannel, Adapters & Providers 4 Modes",
+      zero_cheat: true,
+      branches: {
+        B1_nominal: "mandate_56_workspace_relay_provider_broker_and_protocol_fuzz (HTTP CONNECT, Authority, EgressPolicyV1, ActivityWire, Adapters, Provider, Jev, Policy, Relay)",
+        B2_edit_delete: "Intersection tenant∩session EgressPolicyV1, expiration exacte, ValidatedResolution anti-IP privée mixte, 24 threads CAS LivePolicyHandle + divergence réplica",
+        B3_validation_unicode: "18 vecteurs smuggling CONNECT (LF/CR nu, Host spoof/dupliqué, Content-Length/TE/Auth, données prématurées, horloge arrière), 40 contournements hex/octal/IDN/port",
+        B4_rbac_isolation: "Zéro bascule silencieuse abonnement → API facturée (Codex & Claude), séparation stricte clé Jev vs contrôle, RelaySendV1 anti-spoof tenant/source",
+        B5_resilience: "FrameReader async tronqué/poisoned, bounded_payload UTF-8 multi-octets sûr, 30 commandes destructives bloquées par rust-rules, domain-separated HMAC v1 vs v1.1",
+      },
+      oracles: ["Rust M56 (18/18)", "Front M56 (457/457 + 4/4 TAP wire)", "Egress Frontend + Activity Wire + Relay", "clippy -D warnings + cargo deny"],
+      status: "PASS",
+    },
+    {
+      id: "F19",
+      feature: "Prise en Main 5 Min, Simulateur d’Action Live, Supervision Flotte 360° & Tiroirs Techniques Clavier",
+      zero_cheat: true,
+      branches: {
+        B1_nominal: "32-onboarding-guided-wizard + 33-action-simulator-live-decision-matrix + 34-broker-fleet-supervision + e2e/14 & e2e/15 (16/16 specs live)",
+        B2_edit_delete: "Simulateur d’action multi-cibles (cible légitime vs SSRF 169.254.169.254:80), explication IA opt-in auto_applied=false, 3 onglets supervision",
+        B3_validation_unicode: "Concordance build 0.0.1, raccourcis clavier Escape/Cmd+K, filtres supervision, annuaire nominatif et quotas billable=false",
+        B4_rbac_isolation: "20 nouveaux tests unitaires Front (access-model, delegation ChangeFlow, admin-model, build-identity, human-continuity, oidc-session, session-stop-model)",
+        B5_resilience: "0 erreur console/CSP/HTTP sur 16/16 suites E2E live et 457/457 tests unitaires Front",
+      },
+      oracles: ["Playwright E2E Live (16/16)", "Front Unit (457/457)", "Demos 32..34 1080p", "Photos Oracle 4 + ffprobe"],
+      status: "PASS",
+    },
+    {
+      id: "F20",
+      feature: "Preuve Capacité G10 (100 Pods Vierges Durables + Refus 101e), Playbook Incident SOC & Studio Cinéma v4 (40 Démos + 4 Reels)",
+      zero_cheat: true,
+      branches: {
+        B1_nominal: "35-g10-100-durable-reservations + 36-full-incident-response-detect-isolate-revoke-export-verify + m56_g10_100_durable_warm_pool_pods",
+        B2_edit_delete: "Playbook SOC complet : détection workspace actif → snapshot forensique SHA-256 → arrêt d’urgence (remove_volume=false) → intégrité Store15 intacte",
+        B3_validation_unicode: "Refus fail-closed 101e pod G10, refus pod runc/env pollué, pierre tombale persistante cold-restart SQLite, 250 événements Store15 + plafond capacité",
+        B4_rbac_isolation: "Refus ouverture cross-tenant Store15, refus append brut control.*, refus re-admission pod_uid terminé",
+        B5_resilience: "40/40 démos 1080p + 4 Reels Cinéma xfade (Master 18ch, Teaser 30s, Security 60s, Incident & Architecture 90s) = 44 MP4 + 88 SRT + 88 VTT + showcase.html v4 Avant/Après & Storyboard",
+      },
+      oracles: ["Rust M56 G10 (100+1)", "Demos 35..36 1080p", "44/44 MP4 ffprobe + 88 SRT + 88 VTT", "Studio Cinéma v4 Avant/Après & Storyboard"],
+      status: "PASS",
+    },
   ];
 
   const matrixJson = {

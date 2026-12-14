@@ -905,8 +905,12 @@ pub fn validate_relative_path(path: &Path) -> Result<PathBuf> {
     let text = path.to_str().context("archive path must be UTF-8")?;
     if text.contains('\\')
         || text.contains(':')
-        || text.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
-        || text.len() > 4096
+        || text.bytes().any(|byte| byte < 0x20 || byte == 0x7f) || text.chars().any(|ch| {
+        matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+    }) || text.len() > 4096
     {
         bail!("unsafe archive path");
     }
