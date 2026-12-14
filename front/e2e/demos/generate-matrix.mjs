@@ -240,6 +240,34 @@ function main() {
       oracles: ["UI Mode 2 + GuardPort v1.1", "Rust M54 (12/12) + Front M54 (12/12)", "Ed25519 + SQLite + K8s TLS Emulator", "Photos 390/768/1920 + ffprobe"],
       status: "PASS",
     },
+    {
+      id: "F15",
+      feature: "Résilience Chaos (Offline/Online), GuardPort v1.1 Anti-Forge/Anti-Rejeu, IA Opt-In & Tour Exécutif 360° Obsidian EN",
+      zero_cheat: true,
+      branches: {
+        B1_nominal: "27-chaos-resilience-offline-recovery + 28-guardport-v11-crypto-replay-tamper + 29-ai-assistant-optin-explain + 30-full-enterprise-admin-tour-360",
+        B2_edit_delete: "Coupure Chromium setOffline(true) -> reprise sans crash -> remédiation SSRF IA opt-in (auto_applied=false) -> publication propre",
+        B3_validation_unicode: "Approbation forgée prématurée bloquée, rejeu post-consommation bloqué fail-closed, 3 checkpoints SHA-256 consécutifs (31)",
+        B4_rbac_isolation: "Sondes API négatives 401/403 anti-CSRF Origin tierce (e2e/13), comptage quotas billable=false, Store15 vérifié après coupure",
+        B5_resilience: "e2e/12 & e2e/13 PASS (14/14 specs live), 35/35 démos + 3 Reels Cinéma xfade (38 MP4s 1080p) + WebVTT FR/EN",
+      },
+      oracles: ["UI (FR/EN + Light/Dark)", "Chromium CDP Offline + GuardPort v1.1 + AI Opt-In", "Live Stack + Native Binary", "Photos 390/768/1920 + ffprobe"],
+      status: "PASS",
+    },
+    {
+      id: "F16",
+      feature: "Couverture Extrême Property/Fuzz/Chaos/Crypto/K8s/Docker (533 SSRF, 204 JCS, 5 Tamper SQLite, 32 Threads & 437 Tests Front)",
+      zero_cheat: true,
+      branches: {
+        B1_nominal: "mandate_55_chaos_fuzz_crypto_and_adversarial_matrix (16/16 Rust) + m55-magic-fuzz-contracts-and-state-machine (16/16 Front -> 437/437)",
+        B2_edit_delete: "Durcissement RED->GREEN Redactor Rust (Slack xox[baprs]-, Docker OAT dckr_oat_, HuggingFace hf_) + 5 attaques tamper SQLite Store15",
+        B3_validation_unicode: "533 vecteurs IPv4/IPv6/CIDR/mapped/CGNAT/multicast, 204 objets JCS RFC 8785 UTF-16, 100 payloads NDJSON CRLF/ANSI/Bidi, 500 événements SSE",
+        B4_rbac_isolation: "HMAC 7 en-têtes proxy UI (mutation de chaque champ rejetée), durcissement Docker & K8s PVC/NetPol/Pod PSS restricted, 35 shells & 60 hôtes Local Pro bloqués",
+        B5_resilience: "32 threads Warm-Pool quota ceiling + tombstones cold-restart SQLite, 32 threads KillSwitch chaos, 0 secret & 0 mock",
+      },
+      oracles: ["Rust M55 (16/16)", "Front M55 (437/437 + 4/4 TAP wire)", "Ed25519 + SQLite + Docker/K8s Manifests", "Quadruple-Oracle + showcase.html v3"],
+      status: "PASS",
+    },
   ];
 
   const matrixJson = {

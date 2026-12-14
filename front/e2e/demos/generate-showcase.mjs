@@ -1,8 +1,17 @@
 #!/usr/bin/env node
 /**
- * Builds the YouTube-ready Master Product Showcase Reel (`00-ai-guard-master-showcase-1080p.mp4`)
- * + chapters + SRT subtitles + YouTube description, and generates the 100% offline interactive
- * browser Showcase Hub (`showcase.html`) in `/Volumes/Home/MacStudioData/demo/ai-guard/`.
+ * Builds 3 Cinema-Grade Full HD 1080p Reels with smooth `xfade` crossfade transitions,
+ * chapters, bilingual FR/EN `.srt` AND `.vtt` WebVTT tracks:
+ *   1. `00-ai-guard-master-showcase-1080p.mp4`   (15 flagship chapters)
+ *   2. `00-ai-guard-30s-teaser-1080p.mp4`        (30s Executive Keynote Teaser)
+ *   3. `00-ai-guard-security-deep-dive-1080p.mp4`(60s CISO / Red-Team Security Deep-Dive)
+ * And generates the 100% offline Cinema & Audit Hub v3 (`showcase.html`) featuring:
+ *   - 3-Reel Spotlight Bar + Catalog filtering
+ *   - Toggleable HTML5 WebVTT FR/EN subtitles directly inside the <video> player
+ *   - Live chapter auto-sync as the video plays
+ *   - Playback speed controls (0.75x..2x) & Theater Mode toggle
+ *   - Interactive Fullscreen Screenshot Lightbox (ArrowLeft/ArrowRight/Escape)
+ *   - Live searchable Functional Matrix (F01..F16) & Quadruple-Oracle KPI Scoreboard
  *
  * Strictly zero external CDNs, zero mocks, zero secrets.
  */
@@ -71,6 +80,10 @@ function fmtSrt(sec) {
   const s = Math.floor(c % 60);
   const ms = Math.round((c - Math.floor(c)) * 1000);
   return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")},${String(Math.min(999, ms)).padStart(3, "0")}`;
+}
+
+function srtToVtt(srt) {
+  return "WEBVTT\n\n" + srt.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, "$1.$2");
 }
 
 function escapeHtml(str) {
@@ -144,46 +157,28 @@ function collectDemos() {
   return demos;
 }
 
-function buildMasterShowcase(demos) {
+function buildCinemaReel(demos, opts) {
   const bySlug = new Map(demos.map((d) => [d.slug, d]));
-  const reelPlan = [
-    { slug: "01-local-opensource-overview", start: 0, dur: 9, label: "Mode local Open-Source autonome (Apache-2.0)", labelEn: "Standalone Open-Source Local Mode (Apache-2.0)" },
-    { slug: "04-egress-control-and-simulator", start: 22, dur: 12, label: "Contrôle Egress manuel (16 règles), anti-SSRF & simulateur 1 clic", labelEn: "Manual Egress Control (16 rules), anti-SSRF & 1-click simulator" },
-    { slug: "05-human-approval-and-jev", start: 2, dur: 11, label: "Approbation humaine GuardPort v1.1 & moteur Jev Réel", labelEn: "Human Approval GuardPort v1.1 & Real Jev Engine" },
-    { slug: "06-live-kill-switch-and-revocation", start: 4, dur: 11, label: "Kill-Switch temps réel SSE & survie Cold-Restart", labelEn: "Real-Time SSE Kill-Switch & Cold-Restart Survival" },
-    { slug: "12-interconnexion-aifm-mode2-ephemere-et-persistant", start: 18, dur: 14, label: "Sandboxes Éphémères 6 étapes (0 pod résiduel) & Workspace Unleash", labelEn: "6-Stage Ephemeral Sandboxes (0 residual pod) & Unleash Workspace" },
-    { slug: "13-resilience-concurrence-double-clic-et-reprise", start: 10, dur: 11, label: "Résilience double-clic 0ms, concurrence & coupure réseau", labelEn: "0ms Double-Click Resilience, Concurrency & Network Recovery" },
-    { slug: "14-mode-dark-en-accessibility-et-keyboard-ux", start: 2, dur: 10, label: "Expérience EN, Mode Sombre Obsidian & navigation clavier WCAG", labelEn: "English UX, Obsidian Dark Mode & WCAG Keyboard Navigation" },
-    { slug: "17-adversarial-red-team-cross-tenant-ssrf-csrf-replay", start: 4, dur: 12, label: "Red-Team Live : isolation cross-tenant, SSRF IPv6, anti-CSWSH & rejeu", labelEn: "Live Red-Team: Cross-Tenant Isolation, IPv6 SSRF, anti-CSWSH & Replay" },
-    { slug: "18-responsive-mobile-tablet-et-navigation-adaptive", start: 2, dur: 10, label: "Responsive Mobile 390px, Tablette 768px & Desktop 1080p", labelEn: "Responsive Mobile 390px, Tablet 768px & Desktop 1080p" },
-    { slug: "21-full-lifecycle-zero-to-hero-enterprise-journey", start: 2, dur: 12, label: "Parcours Complet Zero-to-Hero Entreprise (Egress, Flotte, Export, Audit)", labelEn: "Full Zero-to-Hero Enterprise Journey (Egress, Fleet, Export, Audit)" },
-    { slug: "22-command-palette-keyboard-workflows-et-navigation-rapide", start: 1, dur: 9, label: "Palette de Commandes Cmd+K, Mode Sombre & Simulateur 1 Clic", labelEn: "Cmd+K Command Palette, Obsidian Dark Mode & 1-Click Simulator" },
-    { slug: "23-session-lifecycle-suspend-resume-pod2-et-quarantine", start: 2, dur: 11, label: "Mode 2 AIFM : Destruction Pod 1, Approbation & Reprise Pod 2 Vierge", labelEn: "AIFM Mode 2: Pod 1 Destruction, Approval & Fresh Pod 2 Resume" },
-  ].filter((seg) => bySlug.has(seg.slug));
-
-  if (reelPlan.length === 0) {
-    return null;
-  }
+  const plan = opts.segments.filter((seg) => bySlug.has(seg.slug));
+  if (plan.length === 0) return null;
 
   const ffmpeg = findBin("ffmpeg");
-  const tmpDir = join(DEMO_ROOT, ".tmp-showcase");
+  const tmpDir = join(DEMO_ROOT, `.tmp-${opts.prefix}`);
   rmSync(tmpDir, { recursive: true, force: true });
   mkdirSync(tmpDir, { recursive: true });
 
   const clipPaths = [];
-  const chapters = [];
-  const srtBlocks = [];
-  const srtEnBlocks = [];
-  let cursor = 0;
+  const clipDurs = [];
+  const xfadeDur = opts.xfadeDur ?? 0.35;
 
   try {
-    for (let i = 0; i < reelPlan.length; i += 1) {
-      const seg = reelPlan[i];
+    for (let i = 0; i < plan.length; i += 1) {
+      const seg = plan[i];
       const demo = bySlug.get(seg.slug);
       const src = join(DEMO_ROOT, seg.slug, "demo.mp4");
-      const maxStart = Math.max(0, demo.durationSec - seg.dur - 1);
+      const maxStart = Math.max(0, demo.durationSec - seg.dur - 0.5);
       const start = Math.min(seg.start, maxStart);
-      const dur = Math.min(seg.dur, Math.max(4, demo.durationSec - start));
+      const dur = Math.min(seg.dur, Math.max(3, demo.durationSec - start));
       const clipOut = join(tmpDir, `seg-${String(i).padStart(2, "0")}.mp4`);
 
       execFileSync(
@@ -197,7 +192,7 @@ function buildMasterShowcase(demos) {
           "-i",
           src,
           "-vf",
-          "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,fade=t=in:st=0:d=0.35",
+          "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p",
           "-c:v",
           "libx264",
           "-profile:v",
@@ -205,7 +200,7 @@ function buildMasterShowcase(demos) {
           "-level",
           "4.1",
           "-preset",
-          "medium",
+          "fast",
           "-crf",
           "18",
           "-pix_fmt",
@@ -219,135 +214,64 @@ function buildMasterShowcase(demos) {
       );
 
       const probed = ffprobe(clipOut);
-      chapters.push({ sec: cursor, ts: fmtChapter(cursor), label: seg.label, slug: seg.slug });
-      srtBlocks.push(
-        `${i + 1}\n${fmtSrt(cursor)} --> ${fmtSrt(cursor + Math.max(1.5, probed.duration - 0.15))}\n${seg.label}\n`,
-      );
-      srtEnBlocks.push(
-        `${i + 1}\n${fmtSrt(cursor)} --> ${fmtSrt(cursor + Math.max(1.5, probed.duration - 0.15))}\n${seg.labelEn ?? seg.label}\n`,
-      );
-      cursor += probed.duration;
       clipPaths.push(clipOut);
+      clipDurs.push(probed.duration);
     }
 
-    const concatList = join(tmpDir, "concat.txt");
-    writeFileSync(
-      concatList,
-      clipPaths.map((p) => `file '${p.replaceAll("'", "'\\''")}'`).join("\n") + "\n",
-      "utf8",
-    );
+    const outMp4 = join(DEMO_ROOT, `${opts.prefix}-1080p.mp4`);
+    const chapters = [];
+    const srtBlocks = [];
+    const srtEnBlocks = [];
 
-    const outMp4 = join(DEMO_ROOT, "00-ai-guard-master-showcase-1080p.mp4");
-    execFileSync(
-      ffmpeg,
-      [
-        "-y",
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-i",
-        concatList,
-        "-c",
-        "copy",
-        "-movflags",
-        "+faststart",
-        outMp4,
-      ],
-      { stdio: "pipe", timeout: 120_000 },
-    );
+    if (clipPaths.length >= 2) {
+      // Smooth cinema crossfades via ffmpeg xfade filtergraph!
+      const inputs = [];
+      for (const p of clipPaths) {
+        inputs.push("-i", p);
+      }
+      const filters = [];
+      let prevLabel = "[0:v]";
+      let offset = clipDurs[0] - xfadeDur;
+      let cursor = 0;
 
-    const finalInfo = ffprobe(outMp4);
-    if (
-      finalInfo.width !== 1920 ||
-      finalInfo.height !== 1080 ||
-      finalInfo.codec !== "h264" ||
-      finalInfo.pixFmt !== "yuv420p"
-    ) {
-      throw new Error(`Master showcase ffprobe gate failed: ${JSON.stringify(finalInfo)}`);
-    }
+      for (let i = 0; i < plan.length; i += 1) {
+        const effectiveDur =
+          i === plan.length - 1 ? clipDurs[i] : Math.max(1.5, clipDurs[i] - xfadeDur);
+        chapters.push({
+          sec: Number(cursor.toFixed(2)),
+          ts: fmtChapter(cursor),
+          label: plan[i].label,
+          slug: plan[i].slug,
+        });
+        srtBlocks.push(
+          `${i + 1}\n${fmtSrt(cursor)} --> ${fmtSrt(cursor + Math.max(1.2, effectiveDur - 0.1))}\n${plan[i].label}\n`,
+        );
+        srtEnBlocks.push(
+          `${i + 1}\n${fmtSrt(cursor)} --> ${fmtSrt(cursor + Math.max(1.2, effectiveDur - 0.1))}\n${plan[i].labelEn ?? plan[i].label}\n`,
+        );
+        cursor += effectiveDur;
 
-    const chaptersTxt = chapters.map((c) => `${c.ts} ${c.label}`).join("\n") + "\n";
-    writeFileSync(join(DEMO_ROOT, "00-ai-guard-master-showcase-chapters.txt"), chaptersTxt, "utf8");
-    writeFileSync(join(DEMO_ROOT, "00-ai-guard-master-showcase.srt"), srtBlocks.join("\n"), "utf8");
-    writeFileSync(join(DEMO_ROOT, "00-ai-guard-master-showcase.en.srt"), srtEnBlocks.join("\n"), "utf8");
-    writeFileSync(
-      join(DEMO_ROOT, "00-ai-guard-master-showcase-youtube.md"),
-      [
-        "# ai-guard — Master Product Showcase 2026 (Full HD 1080p · Zéro Mock)",
-        "",
-        `Compilation complète des capacités phares d'ai-guard (${reelPlan.length} séquences réelles, ${finalInfo.duration.toFixed(1)} s, 1920×1080 H.264 High CRF 18, 30 fps, yuv420p, +faststart).`,
-        "",
-        "## Chapitres YouTube",
-        ...chapters.map((c) => `${c.ts} ${c.label}`),
-        "",
-        "## Preuves & Reproductibilité",
-        "- 100 % enregistré contre les vrais composants (agentsandbox Rust, Dashboard React 19, Keycloak OIDC PKCE S256, Podman/Docker, GuardPort v1.1, Mode 2 AIFM, OpenAI/Anthropic).",
-        "- Zéro mock réseau, zéro triche de configuration, 0 erreur console/CSP, 0 secret.",
-        "- Rejouable en 1 commande : `cd front && npm run demos:full`",
-        "",
-      ].join("\n"),
-      "utf8",
-    );
-
-    return {
-      filename: "00-ai-guard-master-showcase-1080p.mp4",
-      durationSec: Number(finalInfo.duration.toFixed(1)),
-      sizeKb: Math.round(statSync(outMp4).size / 1024),
-      resolution: `${finalInfo.width}×${finalInfo.height}`,
-      chapters,
-    };
-  } finally {
-    rmSync(tmpDir, { recursive: true, force: true });
-  }
-}
-
-function buildExecutiveTeaser(demos) {
-  const bySlug = new Map(demos.map((d) => [d.slug, d]));
-  const teaserPlan = [
-    { slug: "04-egress-control-and-simulator", start: 22, dur: 5, label: "Contrôle Egress Zéro-Trust & Anti-SSRF", labelEn: "Zero-Trust Egress Control & Anti-SSRF" },
-    { slug: "05-human-approval-and-jev", start: 3, dur: 5, label: "Approbation Humaine & Arbitrage Jev", labelEn: "Human Approval & Jev Arbitration" },
-    { slug: "06-live-kill-switch-and-revocation", start: 4, dur: 5, label: "Kill-Switch Instantané SSE", labelEn: "Instant SSE Kill-Switch" },
-    { slug: "12-interconnexion-aifm-mode2-ephemere-et-persistant", start: 18, dur: 5, label: "Sandboxes Éphémères 0 Pod Résiduel", labelEn: "Ephemeral Sandboxes — 0 Residual Pod" },
-    { slug: "22-command-palette-keyboard-workflows-et-navigation-rapide", start: 1, dur: 5, label: "UX Clavier Cmd+K & Mode Sombre Obsidian", labelEn: "Cmd+K Keyboard UX & Obsidian Dark Mode" },
-    { slug: "17-adversarial-red-team-cross-tenant-ssrf-csrf-replay", start: 4, dur: 5, label: "Défense Red-Team & Audit Ed25519", labelEn: "Red-Team Defense & Ed25519 Audit" },
-  ].filter((seg) => bySlug.has(seg.slug));
-
-  if (teaserPlan.length === 0) return null;
-
-  const ffmpeg = findBin("ffmpeg");
-  const tmpDir = join(DEMO_ROOT, ".tmp-teaser");
-  rmSync(tmpDir, { recursive: true, force: true });
-  mkdirSync(tmpDir, { recursive: true });
-
-  const clipPaths = [];
-  const chapters = [];
-  const srtBlocks = [];
-  const srtEnBlocks = [];
-  let cursor = 0;
-
-  try {
-    for (let i = 0; i < teaserPlan.length; i += 1) {
-      const seg = teaserPlan[i];
-      const demo = bySlug.get(seg.slug);
-      const src = join(DEMO_ROOT, seg.slug, "demo.mp4");
-      const maxStart = Math.max(0, demo.durationSec - seg.dur - 0.5);
-      const start = Math.min(seg.start, maxStart);
-      const dur = Math.min(seg.dur, Math.max(3, demo.durationSec - start));
-      const clipOut = join(tmpDir, `tseg-${String(i).padStart(2, "0")}.mp4`);
+        if (i >= 1) {
+          const outLabel = i === plan.length - 1 ? "[vout]" : `[vx${i}]`;
+          filters.push(
+            `${prevLabel}[${i}:v]xfade=transition=fade:duration=${xfadeDur.toFixed(2)}:offset=${Math.max(0.1, offset).toFixed(2)}${outLabel}`,
+          );
+          prevLabel = outLabel;
+          if (i < plan.length - 1) {
+            offset += clipDurs[i] - xfadeDur;
+          }
+        }
+      }
 
       execFileSync(
         ffmpeg,
         [
           "-y",
-          "-ss",
-          start.toFixed(2),
-          "-t",
-          dur.toFixed(2),
-          "-i",
-          src,
-          "-vf",
-          "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,fade=t=in:st=0:d=0.25",
+          ...inputs,
+          "-filter_complex",
+          filters.join(";"),
+          "-map",
+          "[vout]",
           "-c:v",
           "libx264",
           "-profile:v",
@@ -362,37 +286,23 @@ function buildExecutiveTeaser(demos) {
           "yuv420p",
           "-r",
           "30",
+          "-movflags",
+          "+faststart",
           "-an",
-          clipOut,
+          outMp4,
         ],
-        { stdio: "pipe", timeout: 120_000 },
+        { stdio: "pipe", timeout: 240_000 },
       );
-
-      const probed = ffprobe(clipOut);
-      chapters.push({ sec: cursor, ts: fmtChapter(cursor), label: seg.label, slug: seg.slug });
-      srtBlocks.push(
-        `${i + 1}\n${fmtSrt(cursor)} --> ${fmtSrt(cursor + Math.max(1.2, probed.duration - 0.1))}\n${seg.label}\n`,
+    } else {
+      chapters.push({ sec: 0, ts: "00:00", label: plan[0].label, slug: plan[0].slug });
+      srtBlocks.push(`1\n${fmtSrt(0)} --> ${fmtSrt(clipDurs[0])}\n${plan[0].label}\n`);
+      srtEnBlocks.push(`1\n${fmtSrt(0)} --> ${fmtSrt(clipDurs[0])}\n${plan[0].labelEn ?? plan[0].label}\n`);
+      execFileSync(
+        ffmpeg,
+        ["-y", "-i", clipPaths[0], "-c", "copy", "-movflags", "+faststart", outMp4],
+        { stdio: "pipe", timeout: 60_000 },
       );
-      srtEnBlocks.push(
-        `${i + 1}\n${fmtSrt(cursor)} --> ${fmtSrt(cursor + Math.max(1.2, probed.duration - 0.1))}\n${seg.labelEn}\n`,
-      );
-      cursor += probed.duration;
-      clipPaths.push(clipOut);
     }
-
-    const concatList = join(tmpDir, "concat.txt");
-    writeFileSync(
-      concatList,
-      clipPaths.map((p) => `file '${p.replaceAll("'", "'\\''")}'`).join("\n") + "\n",
-      "utf8",
-    );
-
-    const outMp4 = join(DEMO_ROOT, "00-ai-guard-30s-teaser-1080p.mp4");
-    execFileSync(
-      ffmpeg,
-      ["-y", "-f", "concat", "-safe", "0", "-i", concatList, "-c", "copy", "-movflags", "+faststart", outMp4],
-      { stdio: "pipe", timeout: 120_000 },
-    );
 
     const finalInfo = ffprobe(outMp4);
     if (
@@ -401,34 +311,72 @@ function buildExecutiveTeaser(demos) {
       finalInfo.codec !== "h264" ||
       finalInfo.pixFmt !== "yuv420p"
     ) {
-      throw new Error(`30s Teaser ffprobe gate failed: ${JSON.stringify(finalInfo)}`);
+      throw new Error(`Reel ${opts.prefix} ffprobe gate failed: ${JSON.stringify(finalInfo)}`);
     }
 
+    const srtFr = srtBlocks.join("\n");
+    const srtEn = srtEnBlocks.join("\n");
     writeFileSync(
-      join(DEMO_ROOT, "00-ai-guard-30s-teaser-chapters.txt"),
+      join(DEMO_ROOT, `${opts.prefix}-chapters.txt`),
       chapters.map((c) => `${c.ts} ${c.label}`).join("\n") + "\n",
       "utf8",
     );
-    writeFileSync(join(DEMO_ROOT, "00-ai-guard-30s-teaser.srt"), srtBlocks.join("\n"), "utf8");
-    writeFileSync(join(DEMO_ROOT, "00-ai-guard-30s-teaser.en.srt"), srtEnBlocks.join("\n"), "utf8");
+    writeFileSync(join(DEMO_ROOT, `${opts.prefix}.srt`), srtFr, "utf8");
+    writeFileSync(join(DEMO_ROOT, `${opts.prefix}.en.srt`), srtEn, "utf8");
+    writeFileSync(join(DEMO_ROOT, `${opts.prefix}.vtt`), srtToVtt(srtFr), "utf8");
+    writeFileSync(join(DEMO_ROOT, `${opts.prefix}.en.vtt`), srtToVtt(srtEn), "utf8");
+
+    if (opts.writeYoutubeDesc) {
+      writeFileSync(
+        join(DEMO_ROOT, `${opts.prefix}-youtube.md`),
+        [
+          `# ${opts.title}`,
+          "",
+          `${opts.description} (${plan.length} séquences réelles en fondu enchaîné cinéma \`xfade\`, ${finalInfo.duration.toFixed(1)} s, 1920×1080 H.264 High CRF 18, 30 fps, yuv420p, +faststart).`,
+          "",
+          "## Chapitres YouTube",
+          ...chapters.map((c) => `${c.ts} ${c.label}`),
+          "",
+          "## Preuves & Reproductibilité",
+          "- 100 % enregistré contre les vrais composants (agentsandbox Rust, Dashboard React 19, Keycloak OIDC PKCE S256, Docker/Podman, GuardPort v1.1, Mode 2 AIFM, OpenAI/Anthropic).",
+          "- Zéro mock réseau, zéro triche de configuration, 0 erreur console/CSP, 0 secret.",
+          "- Rejouable en 1 commande : `cd front && npm run demos:full`",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+    }
 
     return {
-      filename: "00-ai-guard-30s-teaser-1080p.mp4",
+      key: opts.key,
+      prefix: opts.prefix,
+      filename: `${opts.prefix}-1080p.mp4`,
+      title: opts.title,
+      badge: opts.badge,
+      promise: opts.description,
+      thumb: opts.thumb,
       durationSec: Number(finalInfo.duration.toFixed(1)),
       sizeKb: Math.round(statSync(outMp4).size / 1024),
       resolution: `${finalInfo.width}×${finalInfo.height}`,
       chapters,
+      hasYoutubeDesc: Boolean(opts.writeYoutubeDesc),
     };
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
-function writeOfflineShowcaseHtml(demos, master, teaser) {
+function writeOfflineShowcaseHtml(demos, reels) {
   const matrixPath = join(DEMO_ROOT, "functional-matrix.json");
   const matrix = existsSync(matrixPath) ? JSON.parse(readFileSync(matrixPath, "utf8")) : null;
 
-  const payload = JSON.stringify({ generatedAt: new Date().toISOString(), master, teaser, demos, matrix });
+  const validReels = reels.filter(Boolean);
+  const payload = JSON.stringify({
+    generatedAt: new Date().toISOString(),
+    reels: validReels,
+    demos,
+    matrix,
+  });
   const totalSec = Math.round(demos.reduce((s, d) => s + d.durationSec, 0));
   const totalMb = (demos.reduce((s, d) => s + d.sizeKb, 0) / 1024).toFixed(1);
 
@@ -437,51 +385,68 @@ function writeOfflineShowcaseHtml(demos, master, teaser) {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ai-guard — Showcase Vidéo Full HD 1080p & Matrice Quadruple-Oracle</title>
+<title>ai-guard — Portail Cinéma Full HD 1080p & Matrice Quadruple-Oracle v3</title>
 <style>
   :root {
-    --bg: #0b0d12; --surface: #121620; --surface-2: #181e2c; --border: #262f42;
-    --ink: #f3f5f8; --muted: #9aa6bc; --accent: #c8f53b; --accent-ink: #0b0d12;
-    --ok: #22c55e; --info: #60a5fa;
+    --bg: #090b10; --surface: #111520; --surface-2: #171d2c; --border: #252f44;
+    --ink: #f4f6fa; --muted: #98a5be; --accent: #c8f53b; --accent-ink: #090b10;
+    --ok: #22c55e; --info: #60a5fa; --violet: #a78bfa;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); line-height: 1.5; }
-  header { padding: 24px 32px; border-bottom: 1px solid var(--border); background: linear-gradient(180deg, #131826 0%, #0b0d12 100%); display: flex; flex-wrap: wrap; gap: 16px; align-items: center; justify-content: space-between; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; background: radial-gradient(circle at top right, #141c2e 0%, var(--bg) 55%); color: var(--ink); line-height: 1.5; }
+  header { padding: 22px 32px; border-bottom: 1px solid var(--border); background: rgba(15, 19, 30, 0.88); backdrop-filter: blur(12px); position: sticky; top: 0; z-index: 20; display: flex; flex-wrap: wrap; gap: 16px; align-items: center; justify-content: space-between; }
   .brand { display: flex; align-items: center; gap: 12px; }
-  .pill { background: var(--accent); color: var(--accent-ink); font-weight: 800; padding: 4px 10px; border-radius: 8px; letter-spacing: .04em; font-size: 13px; }
+  .pill { background: var(--accent); color: var(--accent-ink); font-weight: 800; padding: 5px 11px; border-radius: 9px; letter-spacing: .04em; font-size: 13px; box-shadow: 0 0 22px rgba(200,245,59,.22); }
   .kpis { display: flex; flex-wrap: wrap; gap: 10px; }
-  .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 8px 14px; font-size: 12px; color: var(--muted); }
-  .kpi strong { color: var(--ink); font-size: 15px; display: block; }
-  main { max-width: 1440px; margin: 0 auto; padding: 24px 32px 64px; display: grid; gap: 28px; }
-  .player-grid { display: grid; grid-template-columns: 1.7fr 1fr; gap: 20px; align-items: start; }
-  @media (max-width: 1024px) { .player-grid { grid-template-columns: 1fr; } }
+  .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 11px; padding: 7px 13px; font-size: 11px; color: var(--muted); }
+  .kpi strong { color: var(--ink); font-size: 14px; display: block; }
+  main { max-width: 1480px; margin: 0 auto; padding: 24px 32px 72px; display: grid; gap: 24px; }
+  .spotlight { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; }
+  .reel-pill { background: linear-gradient(135deg, #161d2e 0%, #10141f 100%); border: 1px solid var(--border); border-radius: 14px; padding: 14px 16px; cursor: pointer; display: flex; align-items: center; gap: 14px; transition: border-color .15s, transform .15s, box-shadow .15s; text-align: left; color: var(--ink); }
+  .reel-pill:hover, .reel-pill.active { border-color: var(--accent); transform: translateY(-2px); box-shadow: 0 8px 28px rgba(200,245,59,.12); }
+  .reel-pill img { width: 88px; height: 50px; object-fit: cover; border-radius: 8px; border: 1px solid var(--border); flex-shrink: 0; }
+  .player-grid { display: grid; grid-template-columns: 1.75fr 1fr; gap: 20px; align-items: start; }
+  .player-grid.theater { grid-template-columns: 1fr; }
+  @media (max-width: 1080px) { .player-grid { grid-template-columns: 1fr; } }
   .card { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 20px; }
   video { width: 100%; border-radius: 12px; background: #000; aspect-ratio: 16/9; display: block; border: 1px solid var(--border); }
-  .chapters { display: flex; flex-direction: column; gap: 6px; max-height: 440px; overflow-y: auto; margin-top: 12px; }
-  .chap-btn { text-align: left; background: var(--surface-2); border: 1px solid var(--border); color: var(--ink); padding: 9px 12px; border-radius: 10px; cursor: pointer; display: flex; gap: 10px; align-items: baseline; font-size: 13px; }
+  .controls-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+  .speed-group { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
+  .chapters { display: flex; flex-direction: column; gap: 6px; max-height: 460px; overflow-y: auto; margin-top: 12px; }
+  .chap-btn { text-align: left; background: var(--surface-2); border: 1px solid var(--border); color: var(--ink); padding: 9px 12px; border-radius: 10px; cursor: pointer; display: flex; gap: 10px; align-items: baseline; font-size: 13px; transition: border-color .15s, background .15s; }
   .chap-btn:hover { border-color: var(--accent); }
+  .chap-btn.playing { border-color: var(--accent); background: rgba(200,245,59,.12); }
   .chap-ts { font-family: ui-monospace, SFMono-Regular, monospace; color: var(--accent); font-weight: 700; flex-shrink: 0; }
   .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; }
   .filters { display: flex; gap: 8px; flex-wrap: wrap; }
-  .btn { background: var(--surface-2); border: 1px solid var(--border); color: var(--ink); padding: 8px 14px; border-radius: 999px; cursor: pointer; font-size: 13px; font-weight: 600; }
+  .btn { background: var(--surface-2); border: 1px solid var(--border); color: var(--ink); padding: 7px 13px; border-radius: 999px; cursor: pointer; font-size: 12px; font-weight: 600; transition: all .15s; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; }
+  .btn:hover { border-color: var(--accent); }
   .btn.active { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
-  input[type="search"] { background: var(--surface); border: 1px solid var(--border); color: var(--ink); padding: 9px 14px; border-radius: 10px; min-width: 260px; font-size: 13px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; }
-  .demo-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; overflow: hidden; display: flex; flex-direction: column; cursor: pointer; transition: border-color .15s, transform .15s; }
+  input[type="search"] { background: var(--surface-2); border: 1px solid var(--border); color: var(--ink); padding: 9px 14px; border-radius: 10px; min-width: 260px; font-size: 13px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 16px; }
+  .demo-card { background: var(--surface-2); border: 1px solid var(--border); border-radius: 14px; overflow: hidden; display: flex; flex-direction: column; cursor: pointer; transition: border-color .15s, transform .15s; }
   .demo-card:hover { border-color: var(--accent); transform: translateY(-2px); }
   .demo-card.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
   .demo-card img { width: 100%; aspect-ratio: 16/9; object-fit: cover; display: block; background: #000; }
-  .demo-body { padding: 14px; display: flex; flex-direction: column; gap: 6px; flex: 1; }
-  .demo-meta { display: flex; gap: 8px; flex-wrap: wrap; font-size: 11px; color: var(--muted); }
-  .badge { background: var(--surface-2); border: 1px solid var(--border); border-radius: 999px; padding: 2px 8px; }
-  .badge.ok { border-color: rgba(34,197,94,.4); color: var(--ok); }
-  .steps-strip { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; margin-top: 14px; }
-  .steps-strip a img { width: 100%; aspect-ratio: 16/9; object-fit: cover; border-radius: 8px; border: 1px solid var(--border); display: block; }
+  .demo-body { padding: 13px 14px; display: flex; flex-direction: column; gap: 6px; flex: 1; }
+  .demo-meta { display: flex; gap: 6px; flex-wrap: wrap; font-size: 11px; color: var(--muted); }
+  .badge { background: var(--surface); border: 1px solid var(--border); border-radius: 999px; padding: 2px 8px; font-weight: 600; }
+  .badge.ok { border-color: rgba(34,197,94,.45); color: var(--ok); }
+  .badge.accent { border-color: rgba(200,245,59,.45); color: var(--accent); }
+  .steps-strip { display: grid; grid-template-columns: repeat(auto-fill, minmax(165px, 1fr)); gap: 10px; margin-top: 12px; }
+  .step-thumb { background: none; border: 1px solid var(--border); border-radius: 9px; padding: 0; overflow: hidden; cursor: zoom-in; transition: border-color .15s, transform .15s; }
+  .step-thumb:hover { border-color: var(--accent); transform: scale(1.02); }
+  .step-thumb img { width: 100%; aspect-ratio: 16/9; object-fit: cover; display: block; }
   table { width: 100%; border-collapse: collapse; font-size: 12px; }
   th, td { border-bottom: 1px solid var(--border); padding: 10px 8px; text-align: left; vertical-align: top; }
   th { color: var(--muted); font-weight: 600; }
   h1, h2, h3 { margin: 0; }
   .muted { color: var(--muted); font-size: 13px; }
+  /* Cinema Lightbox */
+  .lightbox { position: fixed; inset: 0; background: rgba(5, 7, 11, 0.94); z-index: 100; display: none; flex-direction: column; align-items: center; justify-content: center; padding: 24px; gap: 14px; }
+  .lightbox.open { display: flex; }
+  .lightbox img { max-width: 94vw; max-height: 80vh; border-radius: 12px; border: 1px solid var(--border); box-shadow: 0 24px 72px rgba(0,0,0,.7); }
+  .lightbox-bar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; justify-content: center; }
 </style>
 </head>
 <body>
@@ -489,34 +454,50 @@ function writeOfflineShowcaseHtml(demos, master, teaser) {
   <div class="brand">
     <span class="pill">OVPT · ai-guard</span>
     <div>
-      <h1 style="font-size:18px">Bibliothèque Vidéo Full HD 1080p &amp; Matrice Quadruple-Oracle</h1>
-      <div class="muted">100 % hors-ligne · Zéro mock · Zéro triche · Zéro secret · v0.0.1</div>
+      <h1 style="font-size:17px">Portail Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v3</h1>
+      <div class="muted" style="font-size:12px">100 % hors-ligne · Crossfades Cinéma · Sous-titres WebVTT FR/EN · Zéro mock · Zéro secret · v0.0.1</div>
     </div>
   </div>
   <div class="kpis">
-    <div class="kpi"><strong>${demos.length}${master ? " + Reel" : ""}${teaser ? " + Teaser" : ""}</strong>Vidéos 1080p H.264</div>
-    <div class="kpi"><strong>${totalSec} s (${totalMb} Mio)</strong>Durée cumulée</div>
+    <div class="kpi"><strong>${demos.length} + ${validReels.length} Reels</strong>${demos.length + validReels.length} MP4s 1080p</div>
+    <div class="kpi"><strong>${totalSec} s (${totalMb} Mio)</strong>Durée démos</div>
     <div class="kpi"><strong>${matrix?.summary ? `${matrix.summary.oracle_probes_passed}/${matrix.summary.oracle_probes_total}` : "100 %"}</strong>Sondes backend</div>
+    <div class="kpi"><strong>${matrix?.summary ? `${matrix.summary.geometry_views_passed}/${matrix.summary.geometry_views_total}` : "100 %"}</strong>Vues 390/768/1080</div>
     <div class="kpi"><strong>${matrix?.summary ? `${matrix.summary.interactive_controls_covered}/${matrix.summary.interactive_controls_total}` : "100 %"}</strong>Contrôles UI</div>
   </div>
 </header>
 
 <main>
-  <section class="player-grid">
+  <section class="spotlight" id="spotlight-bar"></section>
+
+  <section class="player-grid" id="player-grid">
     <div class="card">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:12px;flex-wrap:wrap">
-        <div>
-          <h2 id="active-title" style="font-size:17px">${escapeHtml(master ? "Master Product Showcase 2026 (Compilation 1080p)" : demos[0]?.title ?? "ai-guard")}</h2>
-          <div id="active-promise" class="muted"></div>
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:12px;flex-wrap:wrap">
+        <div style="flex:1;min-width:260px">
+          <h2 id="active-title" style="font-size:17px">${escapeHtml(validReels[0]?.title ?? demos[0]?.title ?? "ai-guard")}</h2>
+          <div id="active-promise" class="muted" style="margin-top:3px"></div>
         </div>
-        <div id="active-links" style="display:flex;gap:8px;flex-wrap:wrap;font-size:12px"></div>
+        <div id="active-links" style="display:flex;gap:6px;flex-wrap:wrap"></div>
       </div>
-      <video id="player" controls preload="metadata"></video>
+      <video id="player" controls preload="metadata" crossorigin="anonymous"></video>
+      <div class="controls-bar">
+        <div class="speed-group">
+          <span class="muted" style="font-size:12px">Vitesse :</span>
+          <button class="btn speed-btn" data-rate="0.75">0.75×</button>
+          <button class="btn speed-btn active" data-rate="1">1×</button>
+          <button class="btn speed-btn" data-rate="1.25">1.25×</button>
+          <button class="btn speed-btn" data-rate="1.5">1.5×</button>
+          <button class="btn speed-btn" data-rate="2">2×</button>
+        </div>
+        <div class="speed-group">
+          <button class="btn" id="theater-btn" title="Raccourci clavier : T">Mode Théâtre</button>
+        </div>
+      </div>
       <div id="steps-container"></div>
     </div>
     <div class="card">
-      <h3 style="font-size:15px">Chapitres cliquables</h3>
-      <div class="muted" id="active-meta"></div>
+      <h3 style="font-size:15px">Chapitres synchronisés</h3>
+      <div class="muted" id="active-meta" style="font-size:12px;margin-top:3px"></div>
       <div id="chapters" class="chapters"></div>
     </div>
   </section>
@@ -524,9 +505,9 @@ function writeOfflineShowcaseHtml(demos, master, teaser) {
   <section class="card">
     <div class="toolbar" style="margin-bottom:16px">
       <div class="filters">
-        <button class="btn active" data-filter="all">Tout (${demos.length}${master ? " + Reel" : ""})</button>
+        <button class="btn active" data-filter="all">Tout (${demos.length} démos + ${validReels.length} reels)</button>
         <button class="btn" data-filter="levels">4 Paliers</button>
-        <button class="btn" data-filter="features">Démos Fonctionnelles</button>
+        <button class="btn" data-filter="features">Démos Fonctionnelles (${demos.filter((d) => d.category === "features").length})</button>
       </div>
       <input id="search" type="search" placeholder="Filtrer par titre, promesse, mode..." />
     </div>
@@ -534,15 +515,30 @@ function writeOfflineShowcaseHtml(demos, master, teaser) {
   </section>
 
   <section class="card" id="matrix-section" style="overflow-x:auto">
-    <h2 style="font-size:16px;margin-bottom:12px">Matrice Fonctionnelle 100 % Cas / Boutons / Branches (B1..B5)</h2>
+    <div class="toolbar" style="margin-bottom:12px">
+      <h2 style="font-size:16px">Matrice Fonctionnelle 100 % Cas / Boutons / Branches (F01..F16 · B1..B5)</h2>
+      <input id="matrix-search" type="search" placeholder="Filtrer la matrice (SSRF, Ed25519, K8s...)" />
+    </div>
     <div id="matrix-table"></div>
   </section>
 </main>
+
+<div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Visionneuse haute définition">
+  <img id="lb-img" alt="Capture 1080p" />
+  <div class="lightbox-bar">
+    <button class="btn" id="lb-prev">← Précédente</button>
+    <span id="lb-caption" class="muted"></span>
+    <button class="btn" id="lb-next">Suivante →</button>
+    <button class="btn active" id="lb-close">Fermer (Échap)</button>
+  </div>
+</div>
 
 <script id="showcase-data" type="application/json">${payload.replaceAll("</script>", "<\\/script>")}</script>
 <script>
 const DATA = JSON.parse(document.getElementById("showcase-data").textContent);
 const player = document.getElementById("player");
+const playerGrid = document.getElementById("player-grid");
+const spotlightEl = document.getElementById("spotlight-bar");
 const titleEl = document.getElementById("active-title");
 const promiseEl = document.getElementById("active-promise");
 const metaEl = document.getElementById("active-meta");
@@ -551,48 +547,79 @@ const chaptersEl = document.getElementById("chapters");
 const stepsEl = document.getElementById("steps-container");
 const catalogEl = document.getElementById("catalog");
 const searchEl = document.getElementById("search");
+const matrixSearchEl = document.getElementById("matrix-search");
+const lb = document.getElementById("lightbox");
+const lbImg = document.getElementById("lb-img");
+const lbCaption = document.getElementById("lb-caption");
 
-let activeSlug = DATA.master ? "__master__" : (DATA.demos[0]?.slug ?? "");
+let activeSlug = DATA.reels[0]?.key ?? DATA.demos[0]?.slug ?? "";
 let currentFilter = "all";
+let activeChapters = [];
+let activeSteps = [];
+let lbIndex = 0;
+
+function renderSpotlight() {
+  spotlightEl.innerHTML = DATA.reels
+    .map(
+      (r) =>
+        '<button type="button" class="reel-pill ' + (activeSlug === r.key ? "active" : "") + '" data-slug="' + r.key + '">' +
+        '<img src="./' + r.thumb + '" alt="' + r.badge + '" />' +
+        '<div><div class="demo-meta" style="margin-bottom:3px"><span class="badge accent">' + r.badge + '</span><span class="badge">' + r.durationSec + ' s</span><span class="badge">' + r.chapters.length + ' ch</span></div>' +
+        '<strong style="font-size:13px;display:block">' + r.title + '</strong></div></button>'
+    )
+    .join("");
+  spotlightEl.querySelectorAll(".reel-pill").forEach((btn) => {
+    btn.addEventListener("click", () => selectItem(btn.dataset.slug));
+  });
+}
+
+function setVideoTracks(frVtt, enVtt) {
+  player.querySelectorAll("track").forEach((t) => t.remove());
+  const addTrack = (src, srclang, label, isDefault) => {
+    const tr = document.createElement("track");
+    tr.kind = "subtitles";
+    tr.src = src;
+    tr.srclang = srclang;
+    tr.label = label;
+    if (isDefault) tr.default = true;
+    player.appendChild(tr);
+  };
+  addTrack(frVtt, "fr", "Français (VTT)", true);
+  addTrack(enVtt, "en", "English (VTT)", false);
+}
+
+function openLightbox(idx) {
+  if (!activeSteps.length) return;
+  lbIndex = (idx + activeSteps.length) % activeSteps.length;
+  const s = activeSteps[lbIndex];
+  lbImg.src = s.href;
+  lbCaption.textContent = (lbIndex + 1) + " / " + activeSteps.length + " · " + s.name;
+  lb.classList.add("open");
+}
 
 function selectItem(slug) {
   activeSlug = slug;
-  const isMaster = slug === "__master__" && DATA.master;
-  const isTeaser = slug === "__teaser__" && DATA.teaser;
-  const item = isMaster
+  const reel = DATA.reels.find((r) => r.key === slug);
+  const item = reel
     ? {
-        slug: "__master__",
-        title: "Master Product Showcase 2026 — Compilation 1080p",
-        promise: "Bande-annonce complète des capacités phares d'ai-guard (Egress 16 règles, GuardPort v1.1, Kill-Switch, Sandboxes Éphémères 6 étapes, Résilience, Dark/EN WCAG, Palette Cmd+K & Red-Team Live).",
-        src: "./" + DATA.master.filename,
-        meta: DATA.master.resolution + " · " + DATA.master.durationSec + " s · " + DATA.master.sizeKb + " Kio · H.264 High CRF 18",
-        chapters: DATA.master.chapters,
+        slug: reel.key,
+        title: reel.title,
+        promise: reel.promise,
+        src: "./" + reel.filename,
+        vttFr: "./" + reel.prefix + ".vtt",
+        vttEn: "./" + reel.prefix + ".en.vtt",
+        meta: reel.resolution + " · " + reel.durationSec + " s · " + reel.sizeKb + " Kio · H.264 High CRF 18 · xfade",
+        chapters: reel.chapters,
         steps: [],
         links: [
-          { href: "./" + DATA.master.filename, label: "Télécharger MP4" },
-          { href: "./00-ai-guard-master-showcase-chapters.txt", label: "Chapitres" },
-          { href: "./00-ai-guard-master-showcase.srt", label: "SRT FR" },
-          { href: "./00-ai-guard-master-showcase.en.srt", label: "SRT EN" },
-          { href: "./00-ai-guard-master-showcase-youtube.md", label: "Description YouTube" },
+          { href: "./" + reel.filename, label: "MP4 1080p" },
+          { href: "./" + reel.prefix + "-chapters.txt", label: "Chapitres" },
+          { href: "./" + reel.prefix + ".srt", label: "SRT FR" },
+          { href: "./" + reel.prefix + ".en.srt", label: "SRT EN" },
+          ...(reel.hasYoutubeDesc ? [{ href: "./" + reel.prefix + "-youtube.md", label: "YouTube MD" }] : []),
         ],
       }
-    : isTeaser
-      ? {
-          slug: "__teaser__",
-          title: "Teaser Exécutif 30s — ai-guard 1080p",
-          promise: "Format court 30 secondes prêt réseaux sociaux / keynote : Egress Zéro-Trust, Approbation Humaine, Kill-Switch SSE, Sandboxes 0 résidu, Cmd+K & Red-Team.",
-          src: "./" + DATA.teaser.filename,
-          meta: DATA.teaser.resolution + " · " + DATA.teaser.durationSec + " s · " + DATA.teaser.sizeKb + " Kio · H.264 High CRF 18",
-          chapters: DATA.teaser.chapters,
-          steps: [],
-          links: [
-            { href: "./" + DATA.teaser.filename, label: "Télécharger MP4" },
-            { href: "./00-ai-guard-30s-teaser-chapters.txt", label: "Chapitres" },
-            { href: "./00-ai-guard-30s-teaser.srt", label: "SRT FR" },
-            { href: "./00-ai-guard-30s-teaser.en.srt", label: "SRT EN" },
-          ],
-        }
-      : (() => {
+    : (() => {
         const d = DATA.demos.find((x) => x.slug === slug);
         if (!d) return null;
         return {
@@ -600,6 +627,8 @@ function selectItem(slug) {
           title: d.title,
           promise: d.promise,
           src: "./" + d.slug + "/demo.mp4",
+          vttFr: "./" + d.slug + "/subtitles.fr.vtt",
+          vttEn: "./" + d.slug + "/subtitles.en.vtt",
           meta: d.resolution + " · " + d.durationSec + " s · " + d.sizeKb + " Kio · " + d.probesTotal + " sondes · " + d.geoTotal + " vues",
           chapters: d.chapters,
           steps: d.steps.map((f) => ({ name: f, href: "./" + d.slug + "/steps/" + f })),
@@ -615,15 +644,19 @@ function selectItem(slug) {
       })();
   if (!item) return;
 
+  activeChapters = item.chapters;
+  activeSteps = item.steps;
   titleEl.textContent = item.title;
   promiseEl.textContent = item.promise;
   metaEl.textContent = item.meta;
   player.src = item.src;
+  setVideoTracks(item.vttFr, item.vttEn);
+
   linksEl.innerHTML = item.links
-    .map((l) => '<a class="btn" style="text-decoration:none;padding:5px 10px;font-size:12px" target="_blank" href="' + l.href + '">' + l.label + "</a>")
+    .map((l) => '<a class="btn" target="_blank" href="' + l.href + '">' + l.label + "</a>")
     .join("");
   chaptersEl.innerHTML = item.chapters
-    .map((c) => '<button class="chap-btn" data-sec="' + c.sec + '"><span class="chap-ts">' + c.ts + "</span><span>" + c.label + "</span></button>")
+    .map((c, idx) => '<button class="chap-btn" data-idx="' + idx + '" data-sec="' + c.sec + '"><span class="chap-ts">' + c.ts + "</span><span>" + c.label + "</span></button>")
     .join("");
   chaptersEl.querySelectorAll(".chap-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -633,36 +666,63 @@ function selectItem(slug) {
   });
 
   if (item.steps.length > 0) {
-    stepsEl.innerHTML = '<div class="muted" style="margin-top:16px">Captures vérifiées (' + item.steps.length + ' PNG)</div><div class="steps-strip">' +
-      item.steps.map((s) => '<a target="_blank" href="' + s.href + '" title="' + s.name + '"><img loading="lazy" src="' + s.href + '" alt="' + s.name + '" /></a>').join("") +
+    stepsEl.innerHTML =
+      '<div class="muted" style="margin-top:16px">Captures vérifiées (' + item.steps.length + ' PNG · cliquer pour lightbox plein écran)</div><div class="steps-strip">' +
+      item.steps.map((s, idx) => '<button type="button" class="step-thumb" data-idx="' + idx + '" title="' + s.name + '"><img loading="lazy" src="' + s.href + '" alt="' + s.name + '" /></button>').join("") +
       "</div>";
+    stepsEl.querySelectorAll(".step-thumb").forEach((btn) => {
+      btn.addEventListener("click", () => openLightbox(Number(btn.dataset.idx)));
+    });
   } else {
     stepsEl.innerHTML = "";
   }
+  renderSpotlight();
   renderCatalog();
 }
+
+player.addEventListener("timeupdate", () => {
+  if (!activeChapters.length) return;
+  const now = player.currentTime;
+  let activeIdx = 0;
+  for (let i = 0; i < activeChapters.length; i += 1) {
+    if (now >= activeChapters[i].sec - 0.15) activeIdx = i;
+  }
+  chaptersEl.querySelectorAll(".chap-btn").forEach((btn, idx) => {
+    btn.classList.toggle("playing", idx === activeIdx);
+  });
+});
+
+document.querySelectorAll(".speed-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".speed-btn").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    player.playbackRate = Number(btn.dataset.rate || 1);
+  });
+});
+
+document.getElementById("theater-btn").addEventListener("click", () => {
+  playerGrid.classList.toggle("theater");
+});
+
+document.getElementById("lb-prev").addEventListener("click", () => openLightbox(lbIndex - 1));
+document.getElementById("lb-next").addEventListener("click", () => openLightbox(lbIndex + 1));
+document.getElementById("lb-close").addEventListener("click", () => lb.classList.remove("open"));
+lb.addEventListener("click", (e) => {
+  if (e.target === lb) lb.classList.remove("open");
+});
+window.addEventListener("keydown", (e) => {
+  if (lb.classList.contains("open")) {
+    if (e.key === "Escape") lb.classList.remove("open");
+    if (e.key === "ArrowRight") openLightbox(lbIndex + 1);
+    if (e.key === "ArrowLeft") openLightbox(lbIndex - 1);
+  } else if (e.key.toLowerCase() === "t" && document.activeElement?.tagName !== "INPUT") {
+    playerGrid.classList.toggle("theater");
+  }
+});
 
 function renderCatalog() {
   const q = (searchEl.value || "").trim().toLowerCase();
   const cards = [];
-  if (DATA.master && currentFilter === "all" && (!q || "master showcase compilation reel".includes(q))) {
-    cards.push(
-      '<article class="demo-card ' + (activeSlug === "__master__" ? "selected" : "") + '" data-slug="__master__">' +
-      '<img src="./12-interconnexion-aifm-mode2-ephemere-et-persistant/thumbnail.png" alt="Master Showcase" />' +
-      '<div class="demo-body"><div class="demo-meta"><span class="badge ok">MASTER REEL</span><span class="badge">' + DATA.master.resolution + '</span><span class="badge">' + DATA.master.durationSec + ' s</span></div>' +
-      '<h3 style="font-size:14px">00 — Master Product Showcase 2026 (Compilation 1080p)</h3>' +
-      '<div class="muted" style="font-size:12px">Synthèse prête YouTube (' + DATA.master.chapters.length + ' séquences clés + chapitres + .srt FR/EN).</div></div></article>'
-    );
-  }
-  if (DATA.teaser && currentFilter === "all" && (!q || "teaser 30s executive short bande annonce".includes(q))) {
-    cards.push(
-      '<article class="demo-card ' + (activeSlug === "__teaser__" ? "selected" : "") + '" data-slug="__teaser__">' +
-      '<img src="./04-egress-control-and-simulator/thumbnail.png" alt="Executive Teaser 30s" />' +
-      '<div class="demo-body"><div class="demo-meta"><span class="badge ok">TEASER 30s</span><span class="badge">' + DATA.teaser.resolution + '</span><span class="badge">' + DATA.teaser.durationSec + ' s</span></div>' +
-      '<h3 style="font-size:14px">00b — Teaser Exécutif 30s (Format Court 1080p)</h3>' +
-      '<div class="muted" style="font-size:12px">6 temps forts de 5s prêts keynote / réseaux sociaux (+ .srt FR/EN).</div></div></article>'
-    );
-  }
   for (const d of DATA.demos) {
     if (currentFilter !== "all" && d.category !== currentFilter) continue;
     const hay = (d.slug + " " + d.title + " " + d.promise + " " + d.mode).toLowerCase();
@@ -690,15 +750,17 @@ function renderMatrix() {
     el.textContent = "Matrice non encore générée.";
     return;
   }
+  const q = (matrixSearchEl.value || "").trim().toLowerCase();
+  const rows = DATA.matrix.features.filter((f) => !q || JSON.stringify(f).toLowerCase().includes(q));
   el.innerHTML =
     "<table><thead><tr><th>ID</th><th>Fonctionnalité</th><th>B1 Nominal</th><th>B2 Édition</th><th>B3 Validation</th><th>B4 Isolation</th><th>B5 Résilience</th><th>Statut</th></tr></thead><tbody>" +
-    DATA.matrix.features
+    rows
       .map(
         (f) =>
           "<tr><td><code>" + f.id + "</code></td><td><strong>" + (f.feature || f.name || "") + "</strong></td><td>" +
           (f.branches.B1_nominal || "") + "</td><td>" + (f.branches.B2_edit_delete || "") + "</td><td>" +
-          (f.branches.B3_validation_unicode || f.branches.B3_validation_errors || "") + "</td><td>" + (f.branches.B4_rbac_isolation || f.branches.B4_permissions_isolation || "") + "</td><td>" +
-          (f.branches.B5_resilience || f.branches.B5_concurrency_resilience || "") + '</td><td><span class="badge ok">' + f.status + "</span></td></tr>",
+          (f.branches.B3_validation_unicode || "") + "</td><td>" + (f.branches.B4_rbac_isolation || "") + "</td><td>" +
+          (f.branches.B5_resilience || "") + '</td><td><span class="badge ok">' + f.status + "</span></td></tr>",
       )
       .join("") +
     "</tbody></table>";
@@ -713,6 +775,7 @@ document.querySelectorAll(".filters .btn").forEach((btn) => {
   });
 });
 searchEl.addEventListener("input", renderCatalog);
+matrixSearchEl.addEventListener("input", renderMatrix);
 
 renderMatrix();
 selectItem(activeSlug);
@@ -728,11 +791,78 @@ function main() {
     throw new Error(`Demo root not found: ${DEMO_ROOT}`);
   }
   const demos = collectDemos();
-  const master = buildMasterShowcase(demos);
-  const teaser = buildExecutiveTeaser(demos);
-  writeOfflineShowcaseHtml(demos, master, teaser);
+
+  const master = buildCinemaReel(demos, {
+    key: "__master__",
+    prefix: "00-ai-guard-master-showcase",
+    badge: "MASTER REEL",
+    title: "ai-guard — Master Product Showcase 2026 (15 Chapitres · Crossfade 1080p)",
+    description:
+      "Bande-annonce complète des 15 capacités phares d’ai-guard : Egress 16 règles, Assistant IA Opt-In, GuardPort v1.1 Anti-Rejeu, Kill-Switch SSE, Sandboxes Éphémères 6 étapes, Chaos Offline, Dark/EN WCAG & Red-Team Live.",
+    thumb: "12-interconnexion-aifm-mode2-ephemere-et-persistant/thumbnail.png",
+    writeYoutubeDesc: true,
+    segments: [
+      { slug: "01-local-opensource-overview", start: 0, dur: 9, label: "Mode local Open-Source autonome (Apache-2.0)", labelEn: "Standalone Open-Source Local Mode (Apache-2.0)" },
+      { slug: "04-egress-control-and-simulator", start: 22, dur: 11, label: "Contrôle Egress manuel (16 règles), anti-SSRF & simulateur", labelEn: "Manual Egress Control (16 rules), anti-SSRF & simulator" },
+      { slug: "29-ai-assistant-optin-explain-and-safe-remediation-flow", start: 4, dur: 11, label: "Assistant IA Opt-In : détection SSRF & correctif validé (auto_applied=false)", labelEn: "Opt-In AI Assistant: SSRF detection & human-approved fix (auto_applied=false)" },
+      { slug: "05-human-approval-and-jev", start: 2, dur: 10, label: "Approbation humaine GuardPort v1.1 & moteur Jev Réel", labelEn: "Human Approval GuardPort v1.1 & Real Jev Engine" },
+      { slug: "28-guardport-v11-crypto-replay-tamper-et-approval-race", start: 3, dur: 11, label: "GuardPort v1.1 Cryptographique : forge & rejeu bloqués fail-closed", labelEn: "Cryptographic GuardPort v1.1: Forged & Replayed Approvals Blocked" },
+      { slug: "06-live-kill-switch-and-revocation", start: 4, dur: 10, label: "Kill-Switch temps réel SSE & survie Cold-Restart", labelEn: "Real-Time SSE Kill-Switch & Cold-Restart Survival" },
+      { slug: "12-interconnexion-aifm-mode2-ephemere-et-persistant", start: 18, dur: 12, label: "Sandboxes Éphémères 6 étapes (0 pod résiduel) & Workspace Unleash", labelEn: "6-Stage Ephemeral Sandboxes (0 residual pod) & Unleash Workspace" },
+      { slug: "23-session-lifecycle-suspend-resume-pod2-et-quarantine", start: 2, dur: 10, label: "Mode 2 AIFM : Destruction Pod 1, Approbation & Reprise Pod 2 Vierge", labelEn: "AIFM Mode 2: Pod 1 Destruction, Approval & Fresh Pod 2 Resume" },
+      { slug: "31-docker-persistent-workspace-multi-checkpoint-and-instant-kill", start: 2, dur: 10, label: "Workspace Persistant : 3 Checkpoints SHA-256, Ticket UI & Kill-Switch", labelEn: "Persistent Workspace: 3 SHA-256 Checkpoints, UI Ticket & Kill-Switch" },
+      { slug: "27-chaos-resilience-offline-recovery-et-zero-crash", start: 2, dur: 10, label: "Résilience Chaos : Coupure Réseau Offline, Reconnexion & Store15", labelEn: "Chaos Resilience: Real Offline Outage, Recovery & Store15 Integrity" },
+      { slug: "13-resilience-concurrence-double-clic-et-reprise", start: 10, dur: 10, label: "Résilience double-clic 0ms & concurrence", labelEn: "0ms Double-Click Resilience & Concurrency" },
+      { slug: "22-command-palette-keyboard-workflows-et-navigation-rapide", start: 1, dur: 9, label: "Palette Cmd+K, Mode Sombre Obsidian & Simulateur 1 Clic", labelEn: "Cmd+K Palette, Obsidian Dark Mode & 1-Click Simulator" },
+      { slug: "30-full-enterprise-admin-tour-360-audit-quotas-and-exports", start: 2, dur: 10, label: "Tour Exécutif 360° Obsidian EN : KPIs, Quotas & Intégrité Store15", labelEn: "360° Executive Tour (Obsidian EN): KPIs, Quotas & Store15 Integrity" },
+      { slug: "17-adversarial-red-team-cross-tenant-ssrf-csrf-replay", start: 4, dur: 11, label: "Red-Team Live : isolation cross-tenant, SSRF IPv6, anti-CSWSH & rejeu", labelEn: "Live Red-Team: Cross-Tenant Isolation, IPv6 SSRF, anti-CSWSH & Replay" },
+      { slug: "18-responsive-mobile-tablet-et-navigation-adaptive", start: 2, dur: 9, label: "Responsive Mobile 390px, Tablette 768px & Desktop 1080p", labelEn: "Responsive Mobile 390px, Tablet 768px & Desktop 1080p" },
+    ],
+  });
+
+  const teaser = buildCinemaReel(demos, {
+    key: "__teaser__",
+    prefix: "00-ai-guard-30s-teaser",
+    badge: "TEASER 30s",
+    title: "Teaser Exécutif 30s — ai-guard 1080p",
+    description:
+      "Format court 30 secondes prêt keynote / réseaux sociaux : Egress Zéro-Trust, Assistant IA Opt-In, Kill-Switch SSE, Sandboxes 0 résidu, Cmd+K Obsidian & Red-Team.",
+    thumb: "04-egress-control-and-simulator/thumbnail.png",
+    xfadeDur: 0.25,
+    segments: [
+      { slug: "04-egress-control-and-simulator", start: 22, dur: 5.2, label: "Contrôle Egress Zéro-Trust & Anti-SSRF", labelEn: "Zero-Trust Egress Control & Anti-SSRF" },
+      { slug: "29-ai-assistant-optin-explain-and-safe-remediation-flow", start: 6, dur: 5.2, label: "Assistant IA Opt-In (auto_applied=false)", labelEn: "Opt-In AI Assistant (auto_applied=false)" },
+      { slug: "06-live-kill-switch-and-revocation", start: 4, dur: 5.2, label: "Kill-Switch Instantané SSE", labelEn: "Instant SSE Kill-Switch" },
+      { slug: "23-session-lifecycle-suspend-resume-pod2-et-quarantine", start: 4, dur: 5.2, label: "Sandboxes Éphémères · 0 Pod Résiduel", labelEn: "Ephemeral Sandboxes · 0 Residual Pod" },
+      { slug: "22-command-palette-keyboard-workflows-et-navigation-rapide", start: 2, dur: 5.2, label: "UX Clavier Cmd+K & Mode Sombre Obsidian", labelEn: "Cmd+K Keyboard UX & Obsidian Dark Mode" },
+      { slug: "17-adversarial-red-team-cross-tenant-ssrf-csrf-replay", start: 4, dur: 5.2, label: "Défense Red-Team & Audit Ed25519", labelEn: "Red-Team Defense & Ed25519 Audit" },
+    ],
+  });
+
+  const security = buildCinemaReel(demos, {
+    key: "__security__",
+    prefix: "00-ai-guard-security-deep-dive",
+    badge: "CISO DEEP-DIVE 60s",
+    title: "Sécurité CISO & Red-Team Deep-Dive (60s · 1080p)",
+    description:
+      "Condensé sécurité 60 secondes dédié aux RSSI/auditeurs : Anti-SSRF & IA Opt-In, GuardPort v1.1 Anti-Forge/Anti-Rejeu, Destruction Pod 1 → Pod 2 vierge, Isolation Boréal vs Astérive, Chaos Offline & Audit Store15.",
+    thumb: "17-adversarial-red-team-cross-tenant-ssrf-csrf-replay/thumbnail.png",
+    xfadeDur: 0.35,
+    segments: [
+      { slug: "29-ai-assistant-optin-explain-and-safe-remediation-flow", start: 5, dur: 10.3, label: "1. Blocage SSRF (169.254.169.254 / 127.0.0.1) & Remédiation Validée", labelEn: "1. SSRF Blocking (169.254.169.254 / 127.0.0.1) & Validated Fix" },
+      { slug: "28-guardport-v11-crypto-replay-tamper-et-approval-race", start: 4, dur: 10.3, label: "2. GuardPort v1.1 : Forge Prématurée & Rejeu Rejetés Fail-Closed", labelEn: "2. GuardPort v1.1: Forged & Replayed Approvals Denied Fail-Closed" },
+      { slug: "23-session-lifecycle-suspend-resume-pod2-et-quarantine", start: 4, dur: 10.3, label: "3. Destruction Pod 1 pendant l’Attente Humaine → Pod 2 Vierge (0 Résidu)", labelEn: "3. Pod 1 Destroyed During Human Wait → Fresh Pod 2 (0 Residual)" },
+      { slug: "26-multi-tenant-simultaneous-live-side-by-side-isolation", start: 2, dur: 10.3, label: "4. Cloisonnement Multi-Tenants Boréal vs Astérive & Store15 Indépendant", labelEn: "4. Multi-Tenant Isolation Boréal vs Astérive & Dedicated Store15" },
+      { slug: "17-adversarial-red-team-cross-tenant-ssrf-csrf-replay", start: 5, dur: 10.3, label: "5. Red-Team Live : IPv6-Mapped SSRF, Anti-CSWSH & Escalade 403", labelEn: "5. Live Red-Team: IPv6-Mapped SSRF, Anti-CSWSH & 403 Escalation Block" },
+      { slug: "27-chaos-resilience-offline-recovery-et-zero-crash", start: 4, dur: 10.3, label: "6. Chaos Coupure Réseau & Vérification Cryptographique Store15", labelEn: "6. Offline Chaos Recovery & Cryptographic Store15 Verification" },
+    ],
+  });
+
+  const reels = [master, teaser, security].filter(Boolean);
+  writeOfflineShowcaseHtml(demos, reels);
   console.log(
-    `[generate-showcase] PASS — showcase.html (${demos.length} demos) + ${master ? `${master.filename} (${master.durationSec}s, ${master.sizeKb} Kio, ${master.chapters.length} chapters)` : "no master reel"} + ${teaser ? `${teaser.filename} (${teaser.durationSec}s, ${teaser.sizeKb} Kio, ${teaser.chapters.length} cuts)` : "no teaser"}`,
+    `[generate-showcase] PASS — showcase.html v3 (${demos.length} demos) + ` +
+      reels.map((r) => `${r.filename} (${r.durationSec}s, ${r.sizeKb} Kio, ${r.chapters.length} ch)`).join(" + "),
   );
 }
 

@@ -144,6 +144,12 @@ function parseSummary(dirPath, slug) {
   }
   const srtRaw = readFileSync(srtPath, "utf8");
   const srtEnRaw = readFileSync(srtEnPath, "utf8");
+  const toVtt = (srt) =>
+    "WEBVTT\n\n" + srt.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, "$1.$2");
+  const vttPath = join(dirPath, "subtitles.fr.vtt");
+  const vttEnPath = join(dirPath, "subtitles.en.vtt");
+  writeFileSync(vttPath, toVtt(srtRaw), "utf8");
+  writeFileSync(vttEnPath, toVtt(srtEnRaw), "utf8");
 
   return {
     slug,
@@ -208,8 +214,13 @@ function main() {
           "- **Teaser Exécutif 30s 1080p** : [00-ai-guard-30s-teaser-1080p.mp4](./00-ai-guard-30s-teaser-1080p.mp4) · [chapitres](./00-ai-guard-30s-teaser-chapters.txt) · [SRT FR](./00-ai-guard-30s-teaser.srt) · [SRT EN](./00-ai-guard-30s-teaser.en.srt)",
         ]
       : []),
+    ...(existsSync(join(DEMO_ROOT, "00-ai-guard-security-deep-dive-1080p.mp4"))
+      ? [
+          "- **Reel Sécurité CISO & Red-Team 60s 1080p** : [00-ai-guard-security-deep-dive-1080p.mp4](./00-ai-guard-security-deep-dive-1080p.mp4) · [chapitres](./00-ai-guard-security-deep-dive-chapters.txt) · [SRT FR](./00-ai-guard-security-deep-dive.srt) · [SRT EN](./00-ai-guard-security-deep-dive.en.srt)",
+        ]
+      : []),
     ...(existsSync(join(DEMO_ROOT, "showcase.html"))
-      ? ["- **Portail Interactif Hors-Ligne** : [showcase.html](./showcase.html) (lecteur 1080p, Teaser 30s, Master Reel, chapitres cliquables, galerie captures, matrice `F01..F14` & sondes Quadruple-Oracle)"]
+      ? ["- **Portail Cinéma Interactif Hors-Ligne v3** : [showcase.html](./showcase.html) (lecteur 1080p + sous-titres WebVTT FR/EN, 3 Reels `xfade`, lightbox clavier, sync chapitres live, vitesse `0.75×..2×`, matrice `F01..F16` & sondes Quadruple-Oracle)"]
       : []),
     "- **Matrices & Audits** : [functional-matrix.md](./functional-matrix.md) ([JSON](./functional-matrix.json)) · [buttons-coverage.md](./buttons-coverage.md) · [deployments-matrix.md](./deployments-matrix.md) · [visual-ux-audit.md](./visual-ux-audit.md) · [resilience-report.md](./resilience-report.md)",
     "",
@@ -272,6 +283,15 @@ function main() {
     "00-ai-guard-30s-teaser-chapters.txt",
     "00-ai-guard-30s-teaser.srt",
     "00-ai-guard-30s-teaser.en.srt",
+    "00-ai-guard-30s-teaser.vtt",
+    "00-ai-guard-30s-teaser.en.vtt",
+    "00-ai-guard-security-deep-dive-chapters.txt",
+    "00-ai-guard-security-deep-dive.srt",
+    "00-ai-guard-security-deep-dive.en.srt",
+    "00-ai-guard-security-deep-dive.vtt",
+    "00-ai-guard-security-deep-dive.en.vtt",
+    "00-ai-guard-master-showcase.vtt",
+    "00-ai-guard-master-showcase.en.vtt",
   ]) {
     const extraPath = join(DEMO_ROOT, extraName);
     if (existsSync(extraPath)) {
