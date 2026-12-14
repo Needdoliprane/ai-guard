@@ -153,6 +153,8 @@ pub struct ContainerBackendOptionsV1 {
     pub user: String,
     /// Optional pre-configured loopback-only egress proxy network name.
     /// When omitted (default), `--network=none` is enforced. `host`, `bridge`, `default`, `container:*` are refused.
+    /// Before each `run`, the engine must report it `Internal=true` (`network inspect`);
+    /// otherwise the run is refused fail-closed.
     #[serde(default)]
     pub loopback_egress_network: Option<String>,
 }
