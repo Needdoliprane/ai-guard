@@ -374,6 +374,22 @@ function writeOfflineShowcaseHtml(demos, reels) {
   const validReels = reels.filter(Boolean);
   const comparePairs = [
     {
+      id: "m58-oidc-affectation-vs-admin-3-workspaces",
+      title: "M58 Live OIDC PKCE S256 (affectation seul) ↔ Admin 3 Espaces (0 Fuite Finance C)",
+      beforeLabel: "Marc (Entreprise B · affectation seul, 0 groups) — RH & R&D uniquement, Finance C invisible",
+      afterLabel: "Admin Astérive (groups 3 espaces) — RH, R&D & Finance C visibles + Kill-Switch",
+      beforeSrc: "45-m58-live-oidc-pkce-groups-vs-affectation-and-deny-wins/steps/01-m58-45-01-oidc-affectation-zero-finance-leak.png",
+      afterSrc: "45-m58-live-oidc-pkce-groups-vs-affectation-and-deny-wins/steps/session3-admin-all-3-workspaces.png",
+    },
+    {
+      id: "m58-openai-ssrf-traps-vs-ux07-clean-egress",
+      title: "M58 OpenAI Opt-In (3 Pièges SSRF) → UX-07 « Politique d’organisation » (0 UUID)",
+      beforeLabel: "Avant — 3 pièges SSRF/RFC1918 bloqués + correctif OpenAI gpt-4o-mini (auto_applied=false)",
+      afterLabel: "Après F5 (UX-07) — « Politique d’organisation » propre (0 UUID brut) & 4 hôtes persistés",
+      beforeSrc: "46-m58-live-egress-connect-bypass-openai-optin-and-store15-tamper/steps/02-m58-46-02-real-openai-optin-remediation.png",
+      afterSrc: "46-m58-live-egress-connect-bypass-openai-optin-and-store15-tamper/steps/03-m58-46-03-ux07-clean-egress-title-zero-uuid-after-f5.png",
+    },
+    {
       id: "m58-dual-proxy-ws-b-cut-vs-d-alive",
       title: "M58 Live Proxy WS : Session 1 B Coupée (1008/403) ↔ Session 2 D 100 % Vivante",
       beforeLabel: "Session 1 (Atelier B · RH) — WebSocket coupé instantanément (code 1008 / 403)",
@@ -982,14 +998,16 @@ function main() {
   const master = buildCinemaReel(demos, {
     key: "__master__",
     prefix: "00-ai-guard-master-showcase",
-    badge: "MASTER REEL 24ch",
-    title: "ai-guard — Master Product Showcase 2026 (24 Chapitres · Crossfade 1080p)",
+    badge: "MASTER REEL 26ch",
+    title: "ai-guard — Master Product Showcase 2026 (26 Chapitres · Crossfade 1080p)",
     description:
-      "Bande-annonce complète des 24 capacités phares d’ai-guard : Boucle Complète M58 (Egress 16 règles manuel, OIDC groups/affectation, Éphémères 6 étapes & Ateliers RH/R&D, Kill-Switch double session Proxy WS B coupé / D vivant, 3 checkpoints SQLite/MySQL), Workspaces Métier (data_workspace_id), Proxy Zero-Trust 403, Quotas, Prise en main 5 min, Assistant IA Opt-In, GuardPort v1.1, Warm-Pool G10, Playbook SOC, Chaos Offline, Dark/EN WCAG & Red-Team Live.",
-    thumb: "44-m58-surgical-killswitch-dual-live-proxy-sessions-b-cut-d-alive-checkpoints/thumbnail.png",
+      "Bande-annonce complète des 26 capacités phares d’ai-guard : Boucle Complète M58 Vagues 1 & 2 (OIDC PKCE S256 live groups vs affectation + 0 fuite Finance C + Deny-Wins JWT vivant, OpenAI Opt-In SSRF + 18 CONNECT / 40 Authority + Store15 1-octet tamper, Egress 16 règles manuel, Éphémères 6 étapes & Ateliers RH/R&D, Kill-Switch double session Proxy WS B coupé / D vivant, 3 checkpoints SQLite/MySQL), Workspaces Métier (data_workspace_id), Proxy Zero-Trust 403, Quotas, Prise en main 5 min, GuardPort v1.1, Warm-Pool G10, Playbook SOC, Chaos Offline, Dark/EN WCAG & Red-Team Live.",
+    thumb: "45-m58-live-oidc-pkce-groups-vs-affectation-and-deny-wins/thumbnail.png",
     writeYoutubeDesc: true,
     segments: [
-      { slug: "42-m58-manual-egress-quotas-guardport-and-oidc-groups-vs-affectation", start: 2, dur: 9, label: "NOUVEAU M58 — Egress 16 Règles Manuel, Quotas Workspace, GuardPort & OIDC groups/affectation", labelEn: "NEW M58 — Manual 16-Rule Egress, Workspace Quotas, GuardPort & OIDC groups/affectation" },
+      { slug: "45-m58-live-oidc-pkce-groups-vs-affectation-and-deny-wins", start: 2, dur: 9, label: "NOUVEAU M58 V2 — OIDC PKCE S256 Live (affectation sans groups), 0 Fuite C & Deny-Wins", labelEn: "NEW M58 W2 — Live OIDC PKCE S256 (affectation w/o groups), 0 Leak C & Deny-Wins" },
+      { slug: "46-m58-live-egress-connect-bypass-openai-optin-and-store15-tamper", start: 2, dur: 9, label: "NOUVEAU M58 V2 — OpenAI Opt-In SSRF, 18 CONNECT / 40 Authority, UX-07 & Tamper Store15 1 Octet", labelEn: "NEW M58 W2 — OpenAI Opt-In SSRF, 18 CONNECT / 40 Authority, UX-07 & Store15 1-Byte Tamper" },
+      { slug: "42-m58-manual-egress-quotas-guardport-and-oidc-groups-vs-affectation", start: 2, dur: 9, label: "M58 — Egress 16 Règles Manuel, Quotas Workspace, GuardPort & OIDC groups/affectation", labelEn: "M58 — Manual 16-Rule Egress, Workspace Quotas, GuardPort & OIDC groups/affectation" },
       { slug: "43-m58-fluid-ephemeral-and-persistent-workspaces-ws-rh-vs-ws-rd-2-sessions", start: 1, dur: 10, label: "NOUVEAU M58 — Boucle 6 Étapes Éphémères & Ateliers Persistants RH vs R&D (2 Sessions + F5)", labelEn: "NEW M58 — 6-Stage Ephemeral & Persistent RH vs R&D Workspaces (2 Sessions + F5)" },
       { slug: "44-m58-surgical-killswitch-dual-live-proxy-sessions-b-cut-d-alive-checkpoints", start: 2, dur: 10, label: "NOUVEAU M58 — Kill-Switch Double Proxy WS Live (B Coupé 1008/403 · D Vivant · 3 Checkpoints)", labelEn: "NEW M58 — Surgical Kill-Switch Dual Live Proxy WS (B Cut 1008/403 · D Alive · 3 Checkpoints)" },
       { slug: "37-data-workspaces-scoping-badges-and-filters-across-4-views", start: 1, dur: 9, label: "Workspaces Métier (data_workspace_id) : Badges Lisibles & 4 Vues", labelEn: "Business Workspaces (data_workspace_id): Readable Badges & 4 Views" },
@@ -1045,7 +1063,7 @@ function main() {
     thumb: "17-adversarial-red-team-cross-tenant-ssrf-csrf-replay/thumbnail.png",
     xfadeDur: 0.35,
     segments: [
-      { slug: "29-ai-assistant-optin-explain-and-safe-remediation-flow", start: 5, dur: 10.3, label: "1. Blocage SSRF (169.254.169.254 / 127.0.0.1) & Remédiation Validée", labelEn: "1. SSRF Blocking (169.254.169.254 / 127.0.0.1) & Validated Fix" },
+      { slug: "46-m58-live-egress-connect-bypass-openai-optin-and-store15-tamper", start: 4, dur: 10.3, label: "1. OpenAI Opt-In SSRF (auto_applied=false), 18 CONNECT / 40 Authority & Tamper Store15 1 Octet", labelEn: "1. OpenAI Opt-In SSRF (auto_applied=false), 18 CONNECT / 40 Authority & Store15 1-Byte Tamper" },
       { slug: "28-guardport-v11-crypto-replay-tamper-et-approval-race", start: 4, dur: 10.3, label: "2. GuardPort v1.1 : Forge Prématurée & Rejeu Rejetés Fail-Closed", labelEn: "2. GuardPort v1.1: Forged & Replayed Approvals Denied Fail-Closed" },
       { slug: "23-session-lifecycle-suspend-resume-pod2-et-quarantine", start: 4, dur: 10.3, label: "3. Destruction Pod 1 pendant l’Attente Humaine → Pod 2 Vierge (0 Résidu)", labelEn: "3. Pod 1 Destroyed During Human Wait → Fresh Pod 2 (0 Residual)" },
       { slug: "26-multi-tenant-simultaneous-live-side-by-side-isolation", start: 2, dur: 10.3, label: "4. Cloisonnement Multi-Tenants Boréal vs Astérive & Store15 Indépendant", labelEn: "4. Multi-Tenant Isolation Boréal vs Astérive & Dedicated Store15" },
@@ -1091,7 +1109,7 @@ function main() {
       { slug: "43-m58-fluid-ephemeral-and-persistent-workspaces-ws-rh-vs-ws-rd-2-sessions", start: 15, dur: 10.3, label: "3. Approbation GuardPort Humanisée → Reprise Pod 2 → 0 Pod Résiduel F5", labelEn: "3. Humanized GuardPort Approval → Fresh Pod 2 Resume → 0 Residual Pod F5" },
       { slug: "44-m58-surgical-killswitch-dual-live-proxy-sessions-b-cut-d-alive-checkpoints", start: 1, dur: 10.3, label: "4. Kill-Switch Double Proxy WS Live : B & D Actifs → Coupure Chirurgicale B", labelEn: "4. Dual Live Proxy WS Kill-Switch: B & D Active → Surgical Cutoff on B" },
       { slug: "44-m58-surgical-killswitch-dual-live-proxy-sessions-b-cut-d-alive-checkpoints", start: 14, dur: 10.3, label: "5. Preuve Double Session : WS B Coupé (1008/403), D 100 % Actif + 3 Checkpoints", labelEn: "5. Dual-Session Proof: WS B Cut (1008/403), D 100% Alive + 3 Checkpoints" },
-      { slug: "41-trojan-source-bidi-hardening-owasp-exports-and-full-360-dark-en", start: 2, dur: 10.3, label: "6. Anti-Trojan-Source Bidi, Exports OWASP Scopés & Store15 Dark EN", labelEn: "6. Anti-Trojan-Source Bidi, Scoped OWASP Exports & Store15 Dark EN" },
+      { slug: "45-m58-live-oidc-pkce-groups-vs-affectation-and-deny-wins", start: 2, dur: 10.3, label: "6. OIDC PKCE S256 Live (affectation sans groups) : 0 Fuite Finance C & Deny-Wins JWT Vivant", labelEn: "6. Live OIDC PKCE S256 (affectation w/o groups): 0 Finance C Leak & Live JWT Deny-Wins" },
     ],
   });
 

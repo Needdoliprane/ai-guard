@@ -510,6 +510,19 @@ export function humanGuardScopeLabel(raw: string | null | undefined, locale: Loc
     }
   }
 
+  const spaceMatch = primary.match(/^(tenant|session|project|agent|worker|organization|organisation)\s+(.+)$/i);
+  if (spaceMatch) {
+    const kind = (spaceMatch[1] ?? "").toLowerCase();
+    const rest = (spaceMatch[2] ?? "").trim();
+    if (isOpaqueMachineId(rest)) {
+      if (kind === "tenant" || kind === "organization" || kind === "organisation") {
+        return locale === "fr" ? "Politique d’organisation" : "Organization policy";
+      }
+      const prefixLabel = GUARD_SCOPE_PREFIX_LABELS[locale][kind];
+      return prefixLabel ?? (locale === "fr" ? "Périmètre contrôlé" : "Controlled scope");
+    }
+  }
+
   if (isOpaqueMachineId(primary)) {
     return locale === "fr" ? "Périmètre contrôlé" : "Controlled scope";
   }

@@ -633,6 +633,81 @@ export async function openLocalTokenDemoSession(
   return { handle, trimStartSeconds };
 }
 
+/**
+ * Opens a recorded 1080p browser session against a native stack running real RS256 OIDC PKCE S256
+ * (`enterpriseOidc`), authenticates through the real `login-sso-btn` PKCE S256 redirect flow
+ * (keeping the real SSO flow visible when `keepLoginInVideo: true`, or trimming to post-login),
+ * and returns a full Quadruple-Oracle `DemoSessionHandle`.
+ */
+export async function openLoopbackOidcDemoSession(
+  browser: Browser,
+  opts: {
+    slug: string;
+    baseUrl: string;
+    preferredMode?: "administration" | "personal";
+    keepLoginInVideo?: boolean;
+    extraSecrets?: string[];
+  },
+): Promise<{ handle: DemoSessionHandle; trimStartSeconds: number }> {
+  const outDir = join(DEMO_OUT_ROOT, opts.slug);
+  const stepsDir = join(outDir, "steps");
+  const rawVideoDir = join(outDir, ".tmp-video");
+  mkdirSync(stepsDir, { recursive: true });
+  rmSync(rawVideoDir, { recursive: true, force: true });
+  mkdirSync(rawVideoDir, { recursive: true });
+
+  const t0 = Date.now();
+  const sinceIso = new Date(t0 - 1000).toISOString();
+  const context = await browser.newContext({
+    acceptDownloads: true,
+    viewport: { width: 1920, height: 1080 },
+    recordVideo: {
+      dir: rawVideoDir,
+      size: { width: 1920, height: 1080 },
+    },
+  });
+  const page = await context.newPage();
+  const watchdog = await attachPageWatchdog(page);
+  await installCspSafeCursorOverlay(page);
+
+  await page.goto(opts.baseUrl, { waitUntil: "domcontentloaded" });
+  const ssoBtn = page.getByTestId("login-sso-btn");
+  await expect(ssoBtn).toBeVisible({ timeout: 20_000 });
+  await ssoBtn.click();
+
+  await page.waitForSelector(
+    '[data-testid="primary-nav"], [data-testid="context-enter-administration"], [data-testid="context-enter-personal"]',
+    { timeout: 25_000 },
+  );
+  const desiredMode = opts.preferredMode ?? "administration";
+  const enterBtn = page.getByTestId(`context-enter-${desiredMode}`).first();
+  if (await enterBtn.isVisible({ timeout: 2_000 }).catch(() => false)) {
+    await enterBtn.click();
+  }
+  await expect(page.getByTestId("primary-nav")).toBeVisible({ timeout: 15_000 });
+  const dismiss = page.getByTestId("onboarding-dismiss");
+  if (await dismiss.isVisible({ timeout: 1_000 }).catch(() => false)) {
+    await dismiss.click();
+  }
+  await page.waitForTimeout(400);
+  const trimStartSeconds = opts.keepLoginInVideo ? 0 : Math.max(0, (Date.now() - t0) / 1000);
+
+  const handle = createSessionHandle({
+    slug: opts.slug,
+    outDir,
+    stepsDir,
+    rawVideoDir,
+    context,
+    page,
+    watchdog,
+    baseUrl: opts.baseUrl,
+    sinceIso,
+    recordedAtMs: t0,
+    extraSecrets: opts.extraSecrets ?? [],
+  });
+  return { handle, trimStartSeconds };
+}
+
 function defaultLogSourceFor(baseUrl: string, sinceIso: string): { label: string; logs: () => string } | null {
   const origin = (u: string) => {
     try {
@@ -912,11 +987,45 @@ export interface AifmMode2Client {
   ) => Promise<{ status: number; body: T }>;
 }
 
+export interface EnterpriseOidcUserProfile {
+  id: string;
+  subject: string;
+  displayName: string;
+  /** Optional `groups` claim (absent for Entreprise B affectation-only users). */
+  groups?: string[];
+  /** Optional `affectation` claim (delimited string or string array). */
+  affectation?: string | string[];
+  roles?: string[];
+}
+
+export interface EnterpriseOidcOptions {
+  providerLabel?: string;
+  workspaceClaimPaths: string[];
+  workspaceValueDelimiter?: string;
+  workspaceDenyPatterns?: string[];
+  workspaceBindings: Record<string, string>;
+  workspaceIncludePublic?: boolean;
+  users: EnterpriseOidcUserProfile[];
+}
+
+export interface LoopbackOidcIdpHandle {
+  issuer: string;
+  setActiveUser: (profileId: string) => void;
+  stats: () => { authorizeCount: number; tokenCount: number; pkceVerifiedCount: number };
+  close: () => Promise<void>;
+}
+
 export interface NativePersistentStack {
   baseUrl: string;
   gatewayUrl: string;
   adminToken: string;
   tenantId: string;
+  binPath: string;
+  humanSourcesManifest: string;
+  tenantsFile: string;
+  tenantAuditDbPath: string;
+  canonicalRoot: string;
+  oidcIdp?: LoopbackOidcIdpHandle;
   guardV1?: GuardV1Client;
   aifm?: AifmMode2Client;
   /** Captured gateway + dashboard NDJSON logs (in memory, never written to demo/). */
@@ -930,6 +1039,8 @@ export interface NativePersistentStack {
   /** Read-only SQLite probe of a private store under the stack root (`aifm` or `persistent-sessions`). */
   sqliteQuery: (store: "aifm" | "persistent-sessions", sql: string) => Array<Record<string, unknown>>;
   restartGateway: () => Promise<void>;
+  /** Stops dashboard & gateway cleanly while keeping files intact for offline CLI probes (`audit-backup create/verify`). */
+  stopControlOnly: () => Promise<void>;
   stop: () => Promise<void>;
 }
 
@@ -1498,6 +1609,200 @@ async function waitHealthz(url: string, timeoutMs = 20_000): Promise<void> {
 }
 
 /**
+ * Real loopback RS256 OIDC Identity Provider with genuine Authorization Code + PKCE S256
+ * verification (`/.well-known/openid-configuration`, `/keys`, `/authorize`, `/token`).
+ * Allows proving real Enterprise OIDC `workspace_claim_paths = ["groups", "affectation"]`
+ * in live Chromium sessions without external dependencies.
+ */
+async function startLoopbackOidcIdpServer(
+  users: EnterpriseOidcUserProfile[],
+): Promise<LoopbackOidcIdpHandle> {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const jwk = publicKey.export({ format: "jwk" });
+  const kid = "m58-oidc-rs256-1";
+  const jwksJson = JSON.stringify({
+    keys: [{ kty: "RSA", kid, use: "sig", alg: "RS256", n: jwk.n, e: jwk.e }],
+  });
+
+  let activeUserId = users[0]?.id ?? "";
+  let authorizeCount = 0;
+  let tokenCount = 0;
+  let pkceVerifiedCount = 0;
+
+  interface PendingCode {
+    user: EnterpriseOidcUserProfile;
+    clientId: string;
+    redirectUri: string;
+    nonce: string;
+    codeChallenge: string;
+  }
+  const codes = new Map<string, PendingCode>();
+
+  const signJwt = (payload: Record<string, unknown>): string => {
+    const headerB64 = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT", kid }), "utf8").toString("base64url");
+    const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+    const signingInput = `${headerB64}.${payloadB64}`;
+    const signer = crypto.createSign("RSA-SHA256");
+    signer.update(signingInput, "utf8");
+    signer.end();
+    const sigB64 = signer.sign(privateKey, "base64url");
+    return `${signingInput}.${sigB64}`;
+  };
+
+  let issuer = "";
+  const server = http.createServer((req, res) => {
+    const rawUrl = req.url ?? "/";
+    const u = new URL(rawUrl, "http://127.0.0.1");
+    const pathname = u.pathname;
+
+    if (req.method === "GET" && pathname.endsWith("/.well-known/openid-configuration")) {
+      const body = JSON.stringify({
+        issuer,
+        authorization_endpoint: `${issuer}/authorize`,
+        token_endpoint: `${issuer}/token`,
+        jwks_uri: `${issuer}/keys`,
+        end_session_endpoint: `${issuer}/logout`,
+        response_types_supported: ["code"],
+        subject_types_supported: ["public"],
+        id_token_signing_alg_values_supported: ["RS256"],
+        token_endpoint_auth_methods_supported: ["none"],
+        code_challenge_methods_supported: ["S256"],
+      });
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
+      res.end(body);
+      return;
+    }
+
+    if (req.method === "GET" && pathname.endsWith("/keys")) {
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(jwksJson) });
+      res.end(jwksJson);
+      return;
+    }
+
+    if (req.method === "GET" && pathname.endsWith("/authorize")) {
+      authorizeCount += 1;
+      const clientId = u.searchParams.get("client_id") ?? "web-public";
+      const redirectUri = u.searchParams.get("redirect_uri") ?? "";
+      const state = u.searchParams.get("state") ?? "";
+      const nonce = u.searchParams.get("nonce") ?? "";
+      const codeChallenge = u.searchParams.get("code_challenge") ?? "";
+      const codeChallengeMethod = u.searchParams.get("code_challenge_method") ?? "";
+      if (codeChallengeMethod !== "S256" || !codeChallenge || !redirectUri) {
+        res.writeHead(400, { "Content-Type": "text/plain" });
+        res.end("PKCE S256 required");
+        return;
+      }
+      const user = users.find((x) => x.id === activeUserId) ?? users[0]!;
+      const code = `m58-code-${crypto.randomBytes(16).toString("hex")}`;
+      codes.set(code, { user, clientId, redirectUri, nonce, codeChallenge });
+      const target = new URL(redirectUri);
+      target.searchParams.set("code", code);
+      target.searchParams.set("state", state);
+      res.writeHead(302, { Location: target.toString() });
+      res.end();
+      return;
+    }
+
+    if (req.method === "POST" && pathname.endsWith("/token")) {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const rawBody = Buffer.concat(chunks).toString("utf8");
+        const params = new URLSearchParams(rawBody);
+        const code = params.get("code") ?? "";
+        const verifier = params.get("code_verifier") ?? "";
+        const pending = codes.get(code);
+        codes.delete(code);
+        if (!pending) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_grant" }));
+          return;
+        }
+        const computedChallenge = crypto.createHash("sha256").update(verifier, "utf8").digest("base64url");
+        if (computedChallenge !== pending.codeChallenge) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_grant", error_description: "PKCE S256 mismatch" }));
+          return;
+        }
+        pkceVerifiedCount += 1;
+        tokenCount += 1;
+        const nowSec = Math.floor(Date.now() / 1000);
+        const extraClaims: Record<string, unknown> = {};
+        if (pending.user.groups !== undefined) extraClaims.groups = pending.user.groups;
+        if (pending.user.affectation !== undefined) extraClaims.affectation = pending.user.affectation;
+        const roles = pending.user.roles ?? ["admin-ai-guard"];
+        const accessToken = signJwt({
+          iss: issuer,
+          sub: pending.user.subject,
+          aud: "guard-api",
+          azp: pending.clientId,
+          exp: nowSec + 600,
+          iat: nowSec,
+          jti: `at-${crypto.randomUUID()}`,
+          typ: "Bearer",
+          roles,
+          ...extraClaims,
+        });
+        const atHash = Buffer.from(
+          crypto.createHash("sha256").update(accessToken, "utf8").digest("hex"),
+          "hex",
+        )
+          .subarray(0, 16);
+        const atHashB64 = Buffer.from(atHash).toString("base64url");
+        const idToken = signJwt({
+          iss: issuer,
+          sub: pending.user.subject,
+          aud: pending.clientId,
+          azp: pending.clientId,
+          exp: nowSec + 600,
+          iat: nowSec,
+          jti: `id-${crypto.randomUUID()}`,
+          nonce: pending.nonce,
+          at_hash: atHashB64,
+          roles,
+          ...extraClaims,
+        });
+        const out = JSON.stringify({
+          token_type: "Bearer",
+          access_token: accessToken,
+          id_token: idToken,
+          refresh_token: `m58-refresh-${crypto.randomBytes(12).toString("hex")}`,
+          expires_in: 600,
+        });
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(out) });
+        res.end(out);
+      });
+      return;
+    }
+
+    res.writeHead(404);
+    res.end("not found");
+  });
+
+  const port = await new Promise<number>((res, rej) => {
+    server.once("error", rej);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      if (!addr || typeof addr === "string") {
+        rej(new Error("failed to bind loopback OIDC IdP"));
+        return;
+      }
+      res(addr.port);
+    });
+  });
+  issuer = `http://127.0.0.1:${port}/realm`;
+
+  return {
+    issuer,
+    setActiveUser: (profileId: string) => {
+      activeUserId = profileId;
+    },
+    stats: () => ({ authorizeCount, tokenCount, pkceVerifiedCount }),
+    close: () => new Promise<void>((res) => server.close(() => res())),
+  };
+}
+
+/**
  * Spawns an isolated native APFS `agentsandbox gateway` + `agentsandbox dashboard`
  * with `--persistent-sessions-dir` (Podman engine, alpine:3.21) and optional real
  * OpenAI `gpt-4o-mini` AI Assistant loaded strictly in RAM from `.env`.
@@ -1514,6 +1819,8 @@ export async function startNativePersistentDemoStack(opts: {
   /** Starts a real loopback HMAC-verifying Unleash Workspace UI + RFC 6455 WebSocket upstream for `/ui-proxy/workspaces/*` live browser proofs. */
   enableLiveWorkspaceUiProxy?: boolean;
   aifmDataWorkspacePolicy?: AifmDataWorkspacePolicy;
+  /** Enables real RS256 OIDC PKCE S256 SSO (`setup prepare` + `--oidc-config` + `--oidc-web-origin`) with configurable `workspace_claim_paths`. */
+  enterpriseOidc?: EnterpriseOidcOptions;
 }): Promise<NativePersistentStack> {
   const repoRoot = resolve(process.cwd(), "..");
   const binPath = resolveNativeBinaryPath(repoRoot);
@@ -1587,32 +1894,153 @@ export async function startNativePersistentDemoStack(opts: {
   chmodSync(policyCopy, 0o600);
   cpSync(frontDistSrc, frontCopy, { recursive: true });
 
-  const initStdout = execFileSync(
-    binPath,
-    [
-      "human-sources",
-      "initialize-native",
-      "--output-dir",
-      installDir,
-      "--tenant-id",
-      tenantId,
-      "--initial-operator-name",
-      "Admin Astérive",
-      "--initial-operator-organization",
-      "Astérive",
-      "--initial-operator-capabilities",
-      "read-metadata,read-content,export,read-tenant-metadata,manage-memberships,manage-grants,read-broker-registry,read-worker-registry,approve-launch,read-memberships,read-configuration,launch-session,send-session-message,approve-egress,stop-session,settle-execution",
-    ],
-    { encoding: "utf8" },
-  );
-  const initDoc = JSON.parse(initStdout) as {
+  let oidcIdp: LoopbackOidcIdpHandle | undefined;
+  let oidcConfigPath: string | null = null;
+  let initDoc: {
     human_sources_manifest: string;
     tenants_file: string;
-    initial_operator: { credential_file: string };
   };
-  const adminToken = readFileSync(initDoc.initial_operator.credential_file, "utf8").trim();
-  // In-memory only: every credential below must never appear in captured server logs.
-  const scanSecrets: string[] = [adminToken];
+  let adminToken = "";
+  const scanSecrets: string[] = [];
+
+  if (opts.enterpriseOidc) {
+    oidcIdp = await startLoopbackOidcIdpServer(opts.enterpriseOidc.users);
+    const webOrigin = `http://127.0.0.1:${opts.dashboardPort}`;
+    const allCaps = [
+      "read_metadata",
+      "read_content",
+      "export",
+      "read_tenant_metadata",
+      "manage_memberships",
+      "manage_grants",
+      "read_broker_registry",
+      "read_worker_registry",
+      "approve_launch",
+      "read_memberships",
+      "read_configuration",
+      "launch_session",
+      "send_session_message",
+      "approve_egress",
+      "stop_session",
+      "settle_execution",
+    ];
+    const setupManifest = {
+      version: 2,
+      gateway: {
+        version: 1,
+        provider_label: opts.enterpriseOidc.providerLabel ?? "OVPT Enterprise OIDC (PKCE S256)",
+        web_origin: webOrigin,
+        provider: {
+          version: 1,
+          issuer: oidcIdp.issuer,
+          web_client_id: "web-public",
+          cli_client_id: "cli-public",
+          api_audience: "guard-api",
+          authorization_endpoint: `${oidcIdp.issuer}/authorize`,
+          token_endpoint: `${oidcIdp.issuer}/token`,
+          jwks_uri: `${oidcIdp.issuer}/keys`,
+          web_redirect_uri: `${webOrigin}/auth/oidc/callback`,
+          cli_callback_path: "/oidc/callback",
+          end_session_endpoint: `${oidcIdp.issuer}/logout`,
+          web_post_logout_redirect_uri: "https://127.0.0.1/oidc/logout-complete/web",
+          cli_post_logout_redirect_uri: "https://127.0.0.1/oidc/logout-complete/cli",
+          transport: { kind: "isolated_demo_http", exact_issuer: oidcIdp.issuer },
+        },
+        mapping: {
+          revision: "m58-enterprise-oidc-1",
+          default_capabilities: ["read_metadata"],
+          rules: [
+            {
+              claim_path: ["roles"],
+              equals: "admin-ai-guard",
+              capabilities: allCaps,
+            },
+          ],
+          workspace_claim_paths: opts.enterpriseOidc.workspaceClaimPaths,
+          ...(opts.enterpriseOidc.workspaceValueDelimiter
+            ? { workspace_value_delimiter: opts.enterpriseOidc.workspaceValueDelimiter }
+            : {}),
+          workspace_deny_patterns: opts.enterpriseOidc.workspaceDenyPatterns ?? ["vpn-*", "*-admin"],
+          workspace_bindings: opts.enterpriseOidc.workspaceBindings,
+          workspace_include_public: opts.enterpriseOidc.workspaceIncludePublic ?? true,
+        },
+      },
+      authentication_policy: {
+        max_records: 2000,
+        max_serialized_bytes: 2_097_152,
+        approved_clients: [
+          { issuer: oidcIdp.issuer, client_id: "web-public" },
+          { issuer: oidcIdp.issuer, client_id: "cli-public" },
+        ],
+      },
+      capacity_plan: {
+        version: 1,
+        unscoped: { max_records: 100, max_serialized_bytes: 262_144 },
+        tenants: [
+          {
+            tenant_id: tenantId,
+            capacity: { max_records: 1000, max_serialized_bytes: 1_048_576 },
+          },
+        ],
+      },
+      ca_bundle_pem: null,
+      tenants: [
+        {
+          tenant_id: tenantId,
+          organization_id: "Astérive Systèmes",
+          worker_quota: {
+            version: 1,
+            max_active_workers: 10,
+            max_cpu_millis: 12000,
+            max_memory_bytes: 8_589_934_592,
+            max_timeout_seconds: 3600,
+          },
+          identities: opts.enterpriseOidc.users.map((u) => ({
+            principal: { kind: "human_oidc", issuer: oidcIdp!.issuer, subject: u.subject },
+            display_name: u.displayName,
+            capabilities: allCaps,
+          })),
+        },
+      ],
+    };
+    execFileSync(binPath, ["setup", "prepare", "--input", "-", "--output-dir", installDir], {
+      input: JSON.stringify(setupManifest),
+      encoding: "utf8",
+    });
+    initDoc = {
+      human_sources_manifest: join(installDir, "closure", "manifest.json"),
+      tenants_file: join(installDir, "tenants.json"),
+    };
+    oidcConfigPath = join(installDir, "oidc.json");
+  } else {
+    const initStdout = execFileSync(
+      binPath,
+      [
+        "human-sources",
+        "initialize-native",
+        "--output-dir",
+        installDir,
+        "--tenant-id",
+        tenantId,
+        "--initial-operator-name",
+        "Admin Astérive",
+        "--initial-operator-organization",
+        "Astérive",
+        "--initial-operator-capabilities",
+        "read-metadata,read-content,export,read-tenant-metadata,manage-memberships,manage-grants,read-broker-registry,read-worker-registry,approve-launch,read-memberships,read-configuration,launch-session,send-session-message,approve-egress,stop-session,settle-execution",
+      ],
+      { encoding: "utf8" },
+    );
+    const parsed = JSON.parse(initStdout) as {
+      human_sources_manifest: string;
+      tenants_file: string;
+      initial_operator: { credential_file: string };
+    };
+    initDoc = parsed;
+    adminToken = readFileSync(parsed.initial_operator.credential_file, "utf8").trim();
+    scanSecrets.push(adminToken);
+  }
+  const tenantAuditDbPath = join(installDir, "tenants", tenantId, "audit.sqlite");
   let aifmDbPath: string | null = null;
 
   // Optional GuardPort v1.1 config (`--guard-v1-config`)
@@ -2030,6 +2458,9 @@ export async function startNativePersistentDemoStack(opts: {
       "--deployment-mode",
       opts.deploymentMode ?? "enterprise",
     ];
+    if (oidcConfigPath) {
+      gwArgs.push("--oidc-config", oidcConfigPath, "--human-oidc-mapping-revision", "1");
+    }
     if (guardV1ConfigFile) {
       gwArgs.push("--guard-v1-config", guardV1ConfigFile);
     }
@@ -2064,25 +2495,25 @@ export async function startNativePersistentDemoStack(opts: {
 
   await launchGateway();
 
-  const dashProc = spawn(
-    binPath,
-    [
-      "dashboard",
-      "--listen",
-      `127.0.0.1:${opts.dashboardPort}`,
-      "--upstream",
-      `http://127.0.0.1:${opts.gatewayPort}`,
-      "--front-dir",
-      frontCopy,
-      "--human-source-mode",
-      "owned_sources",
-      "--shared-tenants",
-      "--persistent-sessions-enabled",
-      "--deployment-mode",
-      opts.deploymentMode ?? "enterprise",
-    ],
-    { env: childEnv, stdio: ["ignore", "pipe", "pipe"] },
-  );
+  const dashArgs = [
+    "dashboard",
+    "--listen",
+    `127.0.0.1:${opts.dashboardPort}`,
+    "--upstream",
+    `http://127.0.0.1:${opts.gatewayPort}`,
+    "--front-dir",
+    frontCopy,
+    "--human-source-mode",
+    "owned_sources",
+    "--shared-tenants",
+    "--persistent-sessions-enabled",
+    "--deployment-mode",
+    opts.deploymentMode ?? "enterprise",
+  ];
+  if (oidcConfigPath) {
+    dashArgs.push("--oidc-web-origin", `http://127.0.0.1:${opts.dashboardPort}`);
+  }
+  const dashProc = spawn(binPath, dashArgs, { env: childEnv, stdio: ["ignore", "pipe", "pipe"] });
   dashProc.stdout?.on("data", captureLog);
   dashProc.stderr?.on("data", captureLog);
   await waitHealthz(`http://127.0.0.1:${opts.dashboardPort}/healthz`);
@@ -2153,6 +2584,12 @@ export async function startNativePersistentDemoStack(opts: {
     gatewayUrl: `http://127.0.0.1:${opts.gatewayPort}`,
     adminToken,
     tenantId,
+    binPath,
+    humanSourcesManifest: initDoc.human_sources_manifest,
+    tenantsFile: initDoc.tenants_file,
+    tenantAuditDbPath,
+    canonicalRoot,
+    oidcIdp,
     guardV1: guardV1Client,
     aifm: aifmClient,
     logs: readLogs,
@@ -2166,10 +2603,18 @@ export async function startNativePersistentDemoStack(opts: {
       gwProc = null;
       await launchGateway();
     },
+    stopControlOnly: async () => {
+      await killProc(dashProc);
+      await killProc(gwProc);
+      gwProc = null;
+    },
     stop: async () => {
       unregisterOracleSource(stackBaseUrl);
       await killProc(dashProc);
       await killProc(gwProc);
+      if (oidcIdp) {
+        await oidcIdp.close().catch(() => {});
+      }
       if (liveUiServer) {
         await liveUiServer.close().catch(() => {});
       }

@@ -448,7 +448,7 @@ export function EphemeralSandboxesPanel({
                       />
                     </div>
                     <ol
-                      className="grid grid-cols-6 gap-1"
+                      className="grid grid-cols-3 sm:grid-cols-6 gap-1"
                       aria-label={locale === "fr" ? "Étapes du cycle de vie" : "Lifecycle stages"}
                     >
                       {EPHEMERAL_SANDBOX_STAGES.map((stage, idx) => {

@@ -2111,9 +2111,9 @@ export function SessionsView({
             <label htmlFor="dws-kill-reason" className="block text-xs font-semibold text-[var(--ink)]">
               {t("decisionReasonLabel")}
             </label>
-            <input
+            <textarea
               id="dws-kill-reason"
-              type="text"
+              rows={2}
               maxLength={256}
               value={dwsKillReason}
               onChange={(e) => setDwsKillReason(e.target.value)}
@@ -2121,7 +2121,7 @@ export function SessionsView({
               placeholder={
                 locale === "fr" ? "Motif de l’arrêt d’urgence workspace…" : "Reason for workspace emergency stop…"
               }
-              className="h-9 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg)] px-3 text-sm text-[var(--ink)]"
+              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--ink)] resize-none"
             />
           </div>
           <label className="flex items-center gap-2 text-xs text-[var(--ink-secondary)]">
