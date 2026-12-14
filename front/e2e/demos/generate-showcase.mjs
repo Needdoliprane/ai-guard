@@ -1,17 +1,18 @@
 #!/usr/bin/env node
 /**
- * Builds 3 Cinema-Grade Full HD 1080p Reels with smooth `xfade` crossfade transitions,
+ * Builds 4 Cinema-Grade Full HD 1080p Reels with smooth `xfade` crossfade transitions,
  * chapters, bilingual FR/EN `.srt` AND `.vtt` WebVTT tracks:
- *   1. `00-ai-guard-master-showcase-1080p.mp4`   (15 flagship chapters)
- *   2. `00-ai-guard-30s-teaser-1080p.mp4`        (30s Executive Keynote Teaser)
- *   3. `00-ai-guard-security-deep-dive-1080p.mp4`(60s CISO / Red-Team Security Deep-Dive)
- * And generates the 100% offline Cinema & Audit Hub v3 (`showcase.html`) featuring:
- *   - 3-Reel Spotlight Bar + Catalog filtering
+ *   1. `00-ai-guard-master-showcase-1080p.mp4`            (18 flagship chapters)
+ *   2. `00-ai-guard-30s-teaser-1080p.mp4`                 (30s Executive Keynote Teaser)
+ *   3. `00-ai-guard-security-deep-dive-1080p.mp4`         (60s CISO / Red-Team Security Deep-Dive)
+ *   4. `00-ai-guard-incident-and-architecture-90s-1080p.mp4` (90s Architecture Zero-Trust & SOC Incident Playbook)
+ * And generates the 100% offline Studio Cinéma & Audit Hub v4 (`showcase.html`) featuring:
+ *   - 4-Reel Spotlight Bar + Multi-Axis Catalog Filtering
+ *   - Interactive Before / After Split-Screen Image Comparator (4 curated 1080p proof pairs)
  *   - Toggleable HTML5 WebVTT FR/EN subtitles directly inside the <video> player
- *   - Live chapter auto-sync as the video plays
- *   - Playback speed controls (0.75x..2x) & Theater Mode toggle
- *   - Interactive Fullscreen Screenshot Lightbox (ArrowLeft/ArrowRight/Escape)
- *   - Live searchable Functional Matrix (F01..F16) & Quadruple-Oracle KPI Scoreboard
+ *   - Storyboard Filmstrip with direct video timecode seek + Fullscreen Lightbox (ArrowLeft/ArrowRight/Escape)
+ *   - Playback speed controls (0.75x..2x) & Theater Mode toggle (T)
+ *   - Live searchable Functional Matrix (F01..F20) & Quadruple-Oracle KPI Scoreboard
  *
  * Strictly zero external CDNs, zero mocks, zero secrets.
  */
@@ -371,11 +372,55 @@ function writeOfflineShowcaseHtml(demos, reels) {
   const matrix = existsSync(matrixPath) ? JSON.parse(readFileSync(matrixPath, "utf8")) : null;
 
   const validReels = reels.filter(Boolean);
+  const comparePairs = [
+    {
+      id: "simulator-allow-vs-ssrf",
+      title: "Simulateur Live : Autorisé ↔ Blocage SSRF",
+      beforeLabel: "Cible légitime (api.github.com:443) — Action autorisée",
+      afterLabel: "Cible métadonnées (169.254.169.254:80) — Action bloquée anti-SSRF",
+      beforeSrc: "33-action-simulator-live-decision-matrix-allow-review-deny/steps/01-sim33-01-legitimate-evaluation.png",
+      afterSrc: "33-action-simulator-live-decision-matrix-allow-review-deny/steps/02-sim33-02-ssrf-metadata-blocked.png",
+    },
+    {
+      id: "ssrf-remediation",
+      title: "Remédiation Anti-SSRF (auto_applied=false)",
+      beforeLabel: "Avant — Pièges SSRF bloqués (169.254.169.254 & 127.0.0.1)",
+      afterLabel: "Après — Politique assainie publiée (api.github.com:443)",
+      beforeSrc: "29-ai-assistant-optin-explain-and-safe-remediation-flow/steps/01-ai-remediation-01-ssrf-detected.png",
+      afterSrc: "29-ai-assistant-optin-explain-and-safe-remediation-flow/steps/03-ai-remediation-03-clean-published.png",
+    },
+    {
+      id: "soc-incident",
+      title: "Playbook Incident SOC : Actif → Arrêt d’urgence",
+      beforeLabel: "Avant — Workspace actif détecté sous supervision",
+      afterLabel: "Après — Snapshot SHA-256 & Arrêt d’urgence immédiat",
+      beforeSrc: "36-full-incident-response-detect-isolate-revoke-export-verify/steps/01-soc36-01-active-workload-detected.png",
+      afterSrc: "36-full-incident-response-detect-isolate-revoke-export-verify/steps/02-soc36-02-isolated-and-stopped.png",
+    },
+    {
+      id: "theme-contrast",
+      title: "Design System 2026 : Clair ↔ Obsidian Dark EN",
+      beforeLabel: "Mode Clair FR — Prise en main 5 min",
+      afterLabel: "Mode Sombre Obsidian EN — Tour Exécutif 360°",
+      beforeSrc: "32-onboarding-guided-wizard-et-first-5-minutes-zero-friction/steps/01-onboard-01-welcome-checklist.png",
+      afterSrc: "30-full-enterprise-admin-tour-360-audit-quotas-and-exports/steps/01-exec360-01-overview-dark-en.png",
+    },
+    {
+      id: "rbac-isolation",
+      title: "Moindre Privilège RBAC : Admin 360° ↔ Utilisateur Standard",
+      beforeLabel: "Admin Entreprise — Chaîne Store15 & Réglages effectifs",
+      afterLabel: "Utilisateur Standard (user-1) — Zéro escalade admin",
+      beforeSrc: "30-full-enterprise-admin-tour-360-audit-quotas-and-exports/steps/05-exec360-05-config-integrity-dark-en.png",
+      afterSrc: "24-rbac-personal-user-zero-privilege-escalation/thumbnail.png",
+    },
+  ].filter((p) => existsSync(join(DEMO_ROOT, p.beforeSrc)) && existsSync(join(DEMO_ROOT, p.afterSrc)));
+
   const payload = JSON.stringify({
     generatedAt: new Date().toISOString(),
     reels: validReels,
     demos,
     matrix,
+    comparePairs,
   });
   const totalSec = Math.round(demos.reduce((s, d) => s + d.durationSec, 0));
   const totalMb = (demos.reduce((s, d) => s + d.sizeKb, 0) / 1024).toFixed(1);
@@ -385,7 +430,7 @@ function writeOfflineShowcaseHtml(demos, reels) {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ai-guard — Portail Cinéma Full HD 1080p & Matrice Quadruple-Oracle v3</title>
+<title>ai-guard — Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v4</title>
 <style>
   :root {
     --bg: #090b10; --surface: #111520; --surface-2: #171d2c; --border: #252f44;
@@ -447,6 +492,18 @@ function writeOfflineShowcaseHtml(demos, reels) {
   .lightbox.open { display: flex; }
   .lightbox img { max-width: 94vw; max-height: 80vh; border-radius: 12px; border: 1px solid var(--border); box-shadow: 0 24px 72px rgba(0,0,0,.7); }
   .lightbox-bar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; justify-content: center; }
+  /* Interactive Before/After Comparator (Studio v4) */
+  .compare-stage { position: relative; width: 100%; max-width: 1120px; aspect-ratio: 16/9; margin: 14px auto 0; border-radius: 14px; overflow: hidden; border: 1px solid var(--border); background: #000; user-select: none; }
+  .compare-stage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+  .compare-after-wrap { position: absolute; inset: 0; overflow: hidden; }
+  .compare-divider { position: absolute; top: 0; bottom: 0; width: 3px; background: var(--accent); box-shadow: 0 0 18px rgba(200,245,59,.7); pointer-events: none; }
+  .compare-label { position: absolute; bottom: 12px; background: rgba(9,11,16,.84); border: 1px solid var(--border); color: var(--ink); font-size: 11px; font-weight: 700; padding: 5px 10px; border-radius: 8px; pointer-events: none; max-width: 44%; }
+  .compare-label.left { left: 12px; }
+  .compare-label.right { right: 12px; border-color: rgba(200,245,59,.45); color: var(--accent); }
+  .compare-range { width: 100%; max-width: 1120px; display: block; margin: 12px auto 0; accent-color: var(--accent); cursor: ew-resize; }
+  .step-card { display: flex; flex-direction: column; gap: 5px; }
+  .step-seek { font-size: 11px; padding: 4px 8px; border-radius: 7px; border: 1px solid var(--border); background: var(--surface-2); color: var(--accent); cursor: pointer; font-weight: 600; text-align: center; }
+  .step-seek:hover { border-color: var(--accent); }
 </style>
 </head>
 <body>
@@ -454,8 +511,8 @@ function writeOfflineShowcaseHtml(demos, reels) {
   <div class="brand">
     <span class="pill">OVPT · ai-guard</span>
     <div>
-      <h1 style="font-size:17px">Portail Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v3</h1>
-      <div class="muted" style="font-size:12px">100 % hors-ligne · Crossfades Cinéma · Sous-titres WebVTT FR/EN · Zéro mock · Zéro secret · v0.0.1</div>
+      <h1 style="font-size:17px">Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v4</h1>
+      <div class="muted" style="font-size:12px">100 % hors-ligne · 4 Reels xfade · Comparateur Avant/Après · Storyboard · WebVTT FR/EN · Zéro mock · Zéro secret · v0.0.1</div>
     </div>
   </div>
   <div class="kpis">
@@ -502,6 +559,24 @@ function writeOfflineShowcaseHtml(demos, reels) {
     </div>
   </section>
 
+  <section class="card" id="compare-section" style="display:none">
+    <div class="toolbar" style="margin-bottom:10px">
+      <div>
+        <h2 style="font-size:16px">Comparateur Interactif Avant / Après (Preuves 1080p Réelles)</h2>
+        <div class="muted" style="font-size:12px">Glissez le curseur pour comparer instantanément les captures avant et après action de sécurité</div>
+      </div>
+      <div class="filters" id="compare-tabs"></div>
+    </div>
+    <div class="compare-stage" id="compare-stage">
+      <img id="compare-before" alt="Capture Avant 1080p" />
+      <div class="compare-after-wrap" id="compare-after-wrap"><img id="compare-after" alt="Capture Après 1080p" /></div>
+      <div class="compare-divider" id="compare-divider"></div>
+      <span class="compare-label left" id="compare-before-lbl"></span>
+      <span class="compare-label right" id="compare-after-lbl"></span>
+    </div>
+    <input type="range" min="0" max="100" value="50" id="compare-range" class="compare-range" aria-label="Position du curseur Avant / Après" />
+  </section>
+
   <section class="card">
     <div class="toolbar" style="margin-bottom:16px">
       <div class="filters">
@@ -516,8 +591,8 @@ function writeOfflineShowcaseHtml(demos, reels) {
 
   <section class="card" id="matrix-section" style="overflow-x:auto">
     <div class="toolbar" style="margin-bottom:12px">
-      <h2 style="font-size:16px">Matrice Fonctionnelle 100 % Cas / Boutons / Branches (F01..F16 · B1..B5)</h2>
-      <input id="matrix-search" type="search" placeholder="Filtrer la matrice (SSRF, Ed25519, K8s...)" />
+      <h2 style="font-size:16px">Matrice Fonctionnelle 100 % Cas / Boutons / Branches (F01..F20 · B1..B5)</h2>
+      <input id="matrix-search" type="search" placeholder="Filtrer la matrice (SSRF, Ed25519, Trojan Source, G10, K8s...)" />
     </div>
     <div id="matrix-table"></div>
   </section>
@@ -667,11 +742,37 @@ function selectItem(slug) {
 
   if (item.steps.length > 0) {
     stepsEl.innerHTML =
-      '<div class="muted" style="margin-top:16px">Captures vérifiées (' + item.steps.length + ' PNG · cliquer pour lightbox plein écran)</div><div class="steps-strip">' +
-      item.steps.map((s, idx) => '<button type="button" class="step-thumb" data-idx="' + idx + '" title="' + s.name + '"><img loading="lazy" src="' + s.href + '" alt="' + s.name + '" /></button>').join("") +
+      '<div class="muted" style="margin-top:16px">Storyboard Filmstrip vérifié (' + item.steps.length + ' PNG · cliquer image pour lightbox ou timecode pour sauter dans la vidéo)</div><div class="steps-strip">' +
+      item.steps
+        .map((s, idx) => {
+          const chap = item.chapters[idx + 1] || item.chapters[idx] || null;
+          const seekBtn = chap
+            ? '<button type="button" class="step-seek" data-sec="' + chap.sec + '">▶ ' + chap.ts + "</button>"
+            : "";
+          return (
+            '<div class="step-card"><button type="button" class="step-thumb" data-idx="' +
+            idx +
+            '" title="' +
+            s.name +
+            '"><img loading="lazy" src="' +
+            s.href +
+            '" alt="' +
+            s.name +
+            '" /></button>' +
+            seekBtn +
+            "</div>"
+          );
+        })
+        .join("") +
       "</div>";
     stepsEl.querySelectorAll(".step-thumb").forEach((btn) => {
       btn.addEventListener("click", () => openLightbox(Number(btn.dataset.idx)));
+    });
+    stepsEl.querySelectorAll(".step-seek").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        player.currentTime = Number(btn.dataset.sec || 0);
+        player.play().catch(() => {});
+      });
     });
   } else {
     stepsEl.innerHTML = "";
@@ -777,6 +878,60 @@ document.querySelectorAll(".filters .btn").forEach((btn) => {
 searchEl.addEventListener("input", renderCatalog);
 matrixSearchEl.addEventListener("input", renderMatrix);
 
+function initComparator() {
+  const pairs = DATA.comparePairs || [];
+  if (!pairs.length) return;
+  const sec = document.getElementById("compare-section");
+  const tabs = document.getElementById("compare-tabs");
+  const beforeImg = document.getElementById("compare-before");
+  const afterImg = document.getElementById("compare-after");
+  const afterWrap = document.getElementById("compare-after-wrap");
+  const divider = document.getElementById("compare-divider");
+  const beforeLbl = document.getElementById("compare-before-lbl");
+  const afterLbl = document.getElementById("compare-after-lbl");
+  const range = document.getElementById("compare-range");
+  sec.style.display = "block";
+
+  const setSplit = (pct) => {
+    const clamped = Math.max(0, Math.min(100, Number(pct)));
+    afterWrap.style.clipPath = "inset(0 0 0 " + clamped + "%)";
+    divider.style.left = clamped + "%";
+  };
+
+  let activePair = pairs[0].id;
+  const renderTabs = () => {
+    tabs.innerHTML = pairs
+      .map(
+        (p) =>
+          '<button type="button" class="btn ' +
+          (p.id === activePair ? "active" : "") +
+          '" data-pair="' +
+          p.id +
+          '">' +
+          p.title +
+          "</button>",
+      )
+      .join("");
+    tabs.querySelectorAll(".btn").forEach((btn) => {
+      btn.addEventListener("click", () => selectPair(btn.dataset.pair));
+    });
+  };
+  const selectPair = (id) => {
+    const p = pairs.find((x) => x.id === id) || pairs[0];
+    activePair = p.id;
+    beforeImg.src = "./" + p.beforeSrc;
+    afterImg.src = "./" + p.afterSrc;
+    beforeLbl.textContent = p.beforeLabel;
+    afterLbl.textContent = p.afterLabel;
+    range.value = "50";
+    setSplit(50);
+    renderTabs();
+  };
+  range.addEventListener("input", () => setSplit(range.value));
+  selectPair(activePair);
+}
+
+initComparator();
 renderMatrix();
 selectItem(activeSlug);
 </script>
@@ -795,28 +950,31 @@ function main() {
   const master = buildCinemaReel(demos, {
     key: "__master__",
     prefix: "00-ai-guard-master-showcase",
-    badge: "MASTER REEL",
-    title: "ai-guard — Master Product Showcase 2026 (15 Chapitres · Crossfade 1080p)",
+    badge: "MASTER REEL 18ch",
+    title: "ai-guard — Master Product Showcase 2026 (18 Chapitres · Crossfade 1080p)",
     description:
-      "Bande-annonce complète des 15 capacités phares d’ai-guard : Egress 16 règles, Assistant IA Opt-In, GuardPort v1.1 Anti-Rejeu, Kill-Switch SSE, Sandboxes Éphémères 6 étapes, Chaos Offline, Dark/EN WCAG & Red-Team Live.",
+      "Bande-annonce complète des 18 capacités phares d’ai-guard : Prise en main 5 min, Egress 16 règles, Assistant IA Opt-In, Simulateur d’Action, GuardPort v1.1, Kill-Switch SSE, Sandboxes Éphémères & Warm-Pool G10, Réponse à Incident SOC, Chaos Offline, Dark/EN WCAG & Red-Team Live.",
     thumb: "12-interconnexion-aifm-mode2-ephemere-et-persistant/thumbnail.png",
     writeYoutubeDesc: true,
     segments: [
-      { slug: "01-local-opensource-overview", start: 0, dur: 9, label: "Mode local Open-Source autonome (Apache-2.0)", labelEn: "Standalone Open-Source Local Mode (Apache-2.0)" },
-      { slug: "04-egress-control-and-simulator", start: 22, dur: 11, label: "Contrôle Egress manuel (16 règles), anti-SSRF & simulateur", labelEn: "Manual Egress Control (16 rules), anti-SSRF & simulator" },
-      { slug: "29-ai-assistant-optin-explain-and-safe-remediation-flow", start: 4, dur: 11, label: "Assistant IA Opt-In : détection SSRF & correctif validé (auto_applied=false)", labelEn: "Opt-In AI Assistant: SSRF detection & human-approved fix (auto_applied=false)" },
-      { slug: "05-human-approval-and-jev", start: 2, dur: 10, label: "Approbation humaine GuardPort v1.1 & moteur Jev Réel", labelEn: "Human Approval GuardPort v1.1 & Real Jev Engine" },
-      { slug: "28-guardport-v11-crypto-replay-tamper-et-approval-race", start: 3, dur: 11, label: "GuardPort v1.1 Cryptographique : forge & rejeu bloqués fail-closed", labelEn: "Cryptographic GuardPort v1.1: Forged & Replayed Approvals Blocked" },
-      { slug: "06-live-kill-switch-and-revocation", start: 4, dur: 10, label: "Kill-Switch temps réel SSE & survie Cold-Restart", labelEn: "Real-Time SSE Kill-Switch & Cold-Restart Survival" },
-      { slug: "12-interconnexion-aifm-mode2-ephemere-et-persistant", start: 18, dur: 12, label: "Sandboxes Éphémères 6 étapes (0 pod résiduel) & Workspace Unleash", labelEn: "6-Stage Ephemeral Sandboxes (0 residual pod) & Unleash Workspace" },
-      { slug: "23-session-lifecycle-suspend-resume-pod2-et-quarantine", start: 2, dur: 10, label: "Mode 2 AIFM : Destruction Pod 1, Approbation & Reprise Pod 2 Vierge", labelEn: "AIFM Mode 2: Pod 1 Destruction, Approval & Fresh Pod 2 Resume" },
-      { slug: "31-docker-persistent-workspace-multi-checkpoint-and-instant-kill", start: 2, dur: 10, label: "Workspace Persistant : 3 Checkpoints SHA-256, Ticket UI & Kill-Switch", labelEn: "Persistent Workspace: 3 SHA-256 Checkpoints, UI Ticket & Kill-Switch" },
-      { slug: "27-chaos-resilience-offline-recovery-et-zero-crash", start: 2, dur: 10, label: "Résilience Chaos : Coupure Réseau Offline, Reconnexion & Store15", labelEn: "Chaos Resilience: Real Offline Outage, Recovery & Store15 Integrity" },
-      { slug: "13-resilience-concurrence-double-clic-et-reprise", start: 10, dur: 10, label: "Résilience double-clic 0ms & concurrence", labelEn: "0ms Double-Click Resilience & Concurrency" },
-      { slug: "22-command-palette-keyboard-workflows-et-navigation-rapide", start: 1, dur: 9, label: "Palette Cmd+K, Mode Sombre Obsidian & Simulateur 1 Clic", labelEn: "Cmd+K Palette, Obsidian Dark Mode & 1-Click Simulator" },
-      { slug: "30-full-enterprise-admin-tour-360-audit-quotas-and-exports", start: 2, dur: 10, label: "Tour Exécutif 360° Obsidian EN : KPIs, Quotas & Intégrité Store15", labelEn: "360° Executive Tour (Obsidian EN): KPIs, Quotas & Store15 Integrity" },
-      { slug: "17-adversarial-red-team-cross-tenant-ssrf-csrf-replay", start: 4, dur: 11, label: "Red-Team Live : isolation cross-tenant, SSRF IPv6, anti-CSWSH & rejeu", labelEn: "Live Red-Team: Cross-Tenant Isolation, IPv6 SSRF, anti-CSWSH & Replay" },
-      { slug: "18-responsive-mobile-tablet-et-navigation-adaptive", start: 2, dur: 9, label: "Responsive Mobile 390px, Tablette 768px & Desktop 1080p", labelEn: "Responsive Mobile 390px, Tablet 768px & Desktop 1080p" },
+      { slug: "32-onboarding-guided-wizard-et-first-5-minutes-zero-friction", start: 0, dur: 8, label: "Prise en main 5 minutes : Checklist 3 étapes & concordance build 0.0.1", labelEn: "5-Minute Onboarding: 3-Step Guide & 0.0.1 Build Concordance" },
+      { slug: "01-local-opensource-overview", start: 0, dur: 8, label: "Mode local Open-Source autonome (Apache-2.0)", labelEn: "Standalone Open-Source Local Mode (Apache-2.0)" },
+      { slug: "04-egress-control-and-simulator", start: 22, dur: 10, label: "Contrôle Egress manuel (16 règles), anti-SSRF & simulateur", labelEn: "Manual Egress Control (16 rules), anti-SSRF & simulator" },
+      { slug: "33-action-simulator-live-decision-matrix-allow-review-deny", start: 2, dur: 9, label: "Simulateur d’Action Live : Cible légitime vs Blocage SSRF & IA Opt-In", labelEn: "Live Action Simulator: Legitimate Target vs SSRF Block & Opt-In AI" },
+      { slug: "29-ai-assistant-optin-explain-and-safe-remediation-flow", start: 4, dur: 10, label: "Assistant IA Opt-In : détection SSRF & correctif validé (auto_applied=false)", labelEn: "Opt-In AI Assistant: SSRF detection & human-approved fix (auto_applied=false)" },
+      { slug: "05-human-approval-and-jev", start: 2, dur: 9, label: "Approbation humaine GuardPort v1.1 & moteur Jev Réel", labelEn: "Human Approval GuardPort v1.1 & Real Jev Engine" },
+      { slug: "28-guardport-v11-crypto-replay-tamper-et-approval-race", start: 3, dur: 10, label: "GuardPort v1.1 Cryptographique : forge & rejeu bloqués fail-closed", labelEn: "Cryptographic GuardPort v1.1: Forged & Replayed Approvals Blocked" },
+      { slug: "06-live-kill-switch-and-revocation", start: 4, dur: 9, label: "Kill-Switch temps réel SSE & survie Cold-Restart", labelEn: "Real-Time SSE Kill-Switch & Cold-Restart Survival" },
+      { slug: "12-interconnexion-aifm-mode2-ephemere-et-persistant", start: 18, dur: 10, label: "Sandboxes Éphémères 6 étapes (0 pod résiduel) & Workspace Unleash", labelEn: "6-Stage Ephemeral Sandboxes (0 residual pod) & Unleash Workspace" },
+      { slug: "23-session-lifecycle-suspend-resume-pod2-et-quarantine", start: 2, dur: 9, label: "Mode 2 AIFM : Destruction Pod 1, Approbation & Reprise Pod 2 Vierge", labelEn: "AIFM Mode 2: Pod 1 Destruction, Approval & Fresh Pod 2 Resume" },
+      { slug: "35-g10-100-durable-reservations-and-multi-tenant-quota-ceiling", start: 2, dur: 9, label: "Warm-Pool Durci gVisor & Plafonds G10 : Refus runc & Pierre Tombale", labelEn: "Hardened gVisor Warm-Pool & G10 Ceilings: runc Refusal & Tombstone" },
+      { slug: "31-docker-persistent-workspace-multi-checkpoint-and-instant-kill", start: 2, dur: 9, label: "Workspace Persistant : 3 Checkpoints SHA-256, Ticket UI & Arrêt d’urgence", labelEn: "Persistent Workspace: 3 SHA-256 Checkpoints, UI Ticket & Emergency Stop" },
+      { slug: "36-full-incident-response-detect-isolate-revoke-export-verify", start: 2, dur: 10, label: "Playbook Incident SOC : Détection, Snapshot Forensique & Arrêt d’urgence", labelEn: "SOC Incident Playbook: Detection, Forensic Snapshot & Emergency Stop" },
+      { slug: "27-chaos-resilience-offline-recovery-et-zero-crash", start: 2, dur: 9, label: "Résilience Chaos : Coupure Réseau Offline, Reconnexion & Store15", labelEn: "Chaos Resilience: Real Offline Outage, Recovery & Store15 Integrity" },
+      { slug: "34-broker-fleet-supervision-health-quotas-and-technical-proofs", start: 2, dur: 9, label: "Supervision Flotte & Brokers, Annuaire Nominatif & Quotas billable=false", labelEn: "Fleet & Brokers Supervision, Nominative Directory & Non-Billable Quotas" },
+      { slug: "30-full-enterprise-admin-tour-360-audit-quotas-and-exports", start: 2, dur: 9, label: "Tour Exécutif 360° Obsidian EN : KPIs, Quotas & Intégrité Store15", labelEn: "360° Executive Tour (Obsidian EN): KPIs, Quotas & Store15 Integrity" },
+      { slug: "17-adversarial-red-team-cross-tenant-ssrf-csrf-replay", start: 4, dur: 9, label: "Red-Team Live : isolation cross-tenant, SSRF IPv6, anti-CSWSH & rejeu", labelEn: "Live Red-Team: Cross-Tenant Isolation, IPv6 SSRF, anti-CSWSH & Replay" },
+      { slug: "18-responsive-mobile-tablet-et-navigation-adaptive", start: 2, dur: 8, label: "Responsive Mobile 390px, Tablette 768px & Desktop 1080p", labelEn: "Responsive Mobile 390px, Tablet 768px & Desktop 1080p" },
     ],
   });
 
@@ -858,10 +1016,32 @@ function main() {
     ],
   });
 
-  const reels = [master, teaser, security].filter(Boolean);
+  const incidentArch = buildCinemaReel(demos, {
+    key: "__incident_arch__",
+    prefix: "00-ai-guard-incident-and-architecture-90s",
+    badge: "SOC & ARCHI 90s",
+    title: "Architecture Zero-Trust & Playbook Incident SOC (90s · 1080p)",
+    description:
+      "Parcours complet 90 secondes pour architectes et équipes SOC : Prise en main 5 min, Simulateur d’action SSRF, Flotte & Brokers, Warm-Pool gVisor G10, Playbook Incident SOC (snapshot forensique + arrêt d’urgence) et vérification cryptographique Store15.",
+    thumb: "36-full-incident-response-detect-isolate-revoke-export-verify/thumbnail.png",
+    xfadeDur: 0.35,
+    segments: [
+      { slug: "32-onboarding-guided-wizard-et-first-5-minutes-zero-friction", start: 0, dur: 10.3, label: "1. Prise en main 5 min : Concordance Build 0.0.1 & Checklist", labelEn: "1. 5-Min Onboarding: 0.0.1 Build Concordance & Checklist" },
+      { slug: "33-action-simulator-live-decision-matrix-allow-review-deny", start: 2, dur: 10.3, label: "2. Simulateur d’Action Live : Cible légitime vs Blocage SSRF", labelEn: "2. Live Action Simulator: Legitimate Target vs SSRF Block" },
+      { slug: "34-broker-fleet-supervision-health-quotas-and-technical-proofs", start: 2, dur: 10.3, label: "3. Supervision Unifiée Flotte, Brokers, Membres & Quotas", labelEn: "3. Unified Fleet, Brokers, Nominative Directory & Quotas" },
+      { slug: "35-g10-100-durable-reservations-and-multi-tenant-quota-ceiling", start: 2, dur: 10.3, label: "4. Warm-Pool Durci gVisor G10 : Refus runc & Pierre Tombale", labelEn: "4. Hardened gVisor Warm-Pool G10: runc Refusal & Tombstone" },
+      { slug: "31-docker-persistent-workspace-multi-checkpoint-and-instant-kill", start: 2, dur: 10.3, label: "5. Workspace Persistant : 3 Checkpoints SHA-256 & Ticket UI 60s", labelEn: "5. Persistent Workspace: 3 SHA-256 Checkpoints & 60s UI Ticket" },
+      { slug: "36-full-incident-response-detect-isolate-revoke-export-verify", start: 1, dur: 10.3, label: "6. Détection SOC & Snapshot Forensique avant Coupure", labelEn: "6. SOC Detection & Pre-Cutoff Forensic Snapshot" },
+      { slug: "36-full-incident-response-detect-isolate-revoke-export-verify", start: 14, dur: 10.3, label: "7. Isolement & Arrêt d’Urgence Immédiat (Preuve Préservée)", labelEn: "7. Isolation & Immediate Emergency Stop (Evidence Preserved)" },
+      { slug: "28-guardport-v11-crypto-replay-tamper-et-approval-race", start: 4, dur: 10.3, label: "8. GuardPort v1.1 Anti-Forge & Consommation Unique", labelEn: "8. GuardPort v1.1 Anti-Forgery & Single-Use Consumption" },
+      { slug: "30-full-enterprise-admin-tour-360-audit-quotas-and-exports", start: 12, dur: 10.3, label: "9. Vérification Cryptographique Store15 Intacte en Obsidian EN", labelEn: "9. Store15 Cryptographic Chain Verified Intact in Obsidian EN" },
+    ],
+  });
+
+  const reels = [master, teaser, security, incidentArch].filter(Boolean);
   writeOfflineShowcaseHtml(demos, reels);
   console.log(
-    `[generate-showcase] PASS — showcase.html v3 (${demos.length} demos) + ` +
+    `[generate-showcase] PASS — showcase.html v4 (${demos.length} demos) + ` +
       reels.map((r) => `${r.filename} (${r.durationSec}s, ${r.sizeKb} Kio, ${r.chapters.length} ch)`).join(" + "),
   );
 }

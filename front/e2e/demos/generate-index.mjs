@@ -219,8 +219,13 @@ function main() {
           "- **Reel Sécurité CISO & Red-Team 60s 1080p** : [00-ai-guard-security-deep-dive-1080p.mp4](./00-ai-guard-security-deep-dive-1080p.mp4) · [chapitres](./00-ai-guard-security-deep-dive-chapters.txt) · [SRT FR](./00-ai-guard-security-deep-dive.srt) · [SRT EN](./00-ai-guard-security-deep-dive.en.srt)",
         ]
       : []),
+    ...(existsSync(join(DEMO_ROOT, "00-ai-guard-incident-and-architecture-90s-1080p.mp4"))
+      ? [
+          "- **Reel Architecture Zero-Trust & Réponse à Incident SOC 90s 1080p** : [00-ai-guard-incident-and-architecture-90s-1080p.mp4](./00-ai-guard-incident-and-architecture-90s-1080p.mp4) · [chapitres](./00-ai-guard-incident-and-architecture-90s-chapters.txt) · [SRT FR](./00-ai-guard-incident-and-architecture-90s.srt) · [SRT EN](./00-ai-guard-incident-and-architecture-90s.en.srt)",
+        ]
+      : []),
     ...(existsSync(join(DEMO_ROOT, "showcase.html"))
-      ? ["- **Portail Cinéma Interactif Hors-Ligne v3** : [showcase.html](./showcase.html) (lecteur 1080p + sous-titres WebVTT FR/EN, 3 Reels `xfade`, lightbox clavier, sync chapitres live, vitesse `0.75×..2×`, matrice `F01..F16` & sondes Quadruple-Oracle)"]
+      ? ["- **Portail Studio Cinéma & Preuves Hors-Ligne v4** : [showcase.html](./showcase.html) (lecteur 1080p + sous-titres WebVTT FR/EN, 4 Reels `xfade`, comparateur Avant/Après interactif, Storyboard Filmstrip cliquable, téléchargement preuves, lightbox clavier, vitesse `0.75×..2×`, matrice `F01..F20` & sondes Quadruple-Oracle)"]
       : []),
     "- **Matrices & Audits** : [functional-matrix.md](./functional-matrix.md) ([JSON](./functional-matrix.json)) · [buttons-coverage.md](./buttons-coverage.md) · [deployments-matrix.md](./deployments-matrix.md) · [visual-ux-audit.md](./visual-ux-audit.md) · [resilience-report.md](./resilience-report.md)",
     "",
@@ -292,6 +297,11 @@ function main() {
     "00-ai-guard-security-deep-dive.en.vtt",
     "00-ai-guard-master-showcase.vtt",
     "00-ai-guard-master-showcase.en.vtt",
+    "00-ai-guard-incident-and-architecture-90s-chapters.txt",
+    "00-ai-guard-incident-and-architecture-90s.srt",
+    "00-ai-guard-incident-and-architecture-90s.en.srt",
+    "00-ai-guard-incident-and-architecture-90s.vtt",
+    "00-ai-guard-incident-and-architecture-90s.en.vtt",
   ]) {
     const extraPath = join(DEMO_ROOT, extraName);
     if (existsSync(extraPath)) {
