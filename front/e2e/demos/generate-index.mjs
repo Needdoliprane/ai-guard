@@ -230,9 +230,9 @@ function main() {
         ]
       : []),
     ...(existsSync(join(DEMO_ROOT, "showcase.html"))
-      ? ["- **Portail Studio Cinéma & Preuves Hors-Ligne v5** : [showcase.html](./showcase.html) (lecteur 1080p + sous-titres WebVTT FR/EN, 5 Reels `xfade`, comparateur Avant/Après interactif 7 paires, Storyboard Filmstrip cliquable, téléchargement preuves, lightbox clavier, vitesse `0.75×..2×`, matrice `F01..F24` & sondes Quadruple-Oracle)"]
+      ? ["- **Portail Studio Cinéma & Preuves Hors-Ligne v6 (Mandat 58)** : [showcase.html](./showcase.html) (lecteur 1080p + sous-titres WebVTT FR/EN, 5 Reels `xfade`, comparateur Avant/Après interactif 9 paires, Storyboard Filmstrip cliquable, téléchargement preuves, lightbox clavier, vitesse `0.75×..2×`, matrice `F01..F27 × B1..B6` & sondes Quadruple-Oracle)"]
       : []),
-    "- **Matrices & Audits** : [functional-matrix.md](./functional-matrix.md) ([JSON](./functional-matrix.json)) · [buttons-coverage.md](./buttons-coverage.md) · [deployments-matrix.md](./deployments-matrix.md) · [visual-ux-audit.md](./visual-ux-audit.md) · [resilience-report.md](./resilience-report.md)",
+    "- **Matrices & Audits (v3 `B1..B6`)** : [functional-matrix.md](./functional-matrix.md) ([JSON](./functional-matrix.json)) · [ux-friction-log.md](./ux-friction-log.md) · [buttons-coverage.md](./buttons-coverage.md) · [deployments-matrix.md](./deployments-matrix.md) · [visual-ux-audit.md](./visual-ux-audit.md) · [resilience-report.md](./resilience-report.md)",
     "",
     "---",
     "",
@@ -283,6 +283,7 @@ function main() {
     "buttons-coverage.md",
     "deployments-matrix.md",
     "visual-ux-audit.md",
+    "ux-friction-log.md",
     "resilience-report.md",
     "functional-matrix.md",
     "functional-matrix.json",

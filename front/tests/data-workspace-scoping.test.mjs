@@ -5,6 +5,7 @@ import {
   collectDataWorkspaceOptions,
   formatDataWorkspaceLabel,
 } from "../src/data-workspace-display.ts";
+import { humanApprovalSummary } from "../src/human-display.ts";
 import {
   ephemeralSandboxUrls,
   parseEphemeralSandboxView,
@@ -35,6 +36,9 @@ const AUDIT_ID = "88888888-8888-4888-8888-888888888888";
 test("M54 display: formats readable workspace names and never renders bare UUID alone", () => {
   assert.equal(formatDataWorkspaceLabel("direction-juridique", WS_B_ID, "fr"), "Direction Juridique");
   assert.equal(formatDataWorkspaceLabel("rh-sirh", WS_D_ID, "fr"), "RH SIRH");
+  assert.equal(formatDataWorkspaceLabel("ws-rh", WS_B_ID, "fr"), "RH");
+  assert.equal(formatDataWorkspaceLabel("ws-rd", WS_D_ID, "fr"), "R&D");
+  assert.equal(formatDataWorkspaceLabel("ws-finance", WS_B_ID, "en"), "Finance");
   assert.equal(formatDataWorkspaceLabel("public", WS_B_ID, "fr"), "Espace Public");
   assert.equal(formatDataWorkspaceLabel("public", WS_B_ID, "en"), "Public Workspace");
 
@@ -61,8 +65,21 @@ test("M54 display: collectDataWorkspaceOptions stays empty in local open-source 
   assert.equal(opts.length, 2);
   assert.equal(opts[0].id, WS_B_ID);
   assert.equal(opts[0].label, "Direction Juridique");
+  assert.equal(opts[0].count, 2);
   assert.equal(opts[1].id, WS_D_ID);
   assert.equal(opts[1].label, "RH SIRH");
+  assert.equal(opts[1].count, 1);
+
+  // M58 UX-02: humanApprovalSummary eliminates raw machine action codes on approval card facades
+  assert.equal(
+    humanApprovalSummary("Action git_remote (git.push) soumise à validation opérateur.", "fr"),
+    "Publication Git distante soumise à validation opérateur.",
+  );
+  assert.equal(
+    humanApprovalSummary("Action network_egress (http.post) awaiting operator approval.", "en"),
+    "Outbound network request awaiting operator approval.",
+  );
+  assert.ok(!humanApprovalSummary("Action git_remote (git.push) soumise à validation opérateur.", "fr").includes("git_remote"));
 });
 
 test("M54 models: ephemeral sandbox, persistent workspace, approvals, and audit events parse optional data_workspace_id/slug", () => {

@@ -14,7 +14,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import http, { type IncomingHttpHeaders } from "node:http";
+import http, { type DuplexSocket, type IncomingHttpHeaders } from "node:http";
 import https from "node:https";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -900,6 +900,10 @@ export interface AifmMode2Client {
   imageDigest: string;
   imageRef: string;
   internalNetwork: string;
+  /** Port of the loopback Unleash Workspace UI + RFC 6455 WebSocket server when `enableLiveWorkspaceUiProxy: true`. */
+  liveUiUpstreamPort?: number;
+  /** Live WebSocket connection stats observed by the upstream Unleash UI server keyed by `workspace_id`. */
+  liveUiStats?: () => { activeWsByWorkspace: Record<string, number>; verifiedRequests: number };
   k8sStats: () => { jobsCreated: number; jobsDeleted: number; activeJobs: number; activePods: number };
   k8sJobManifests: () => Array<{ name: string; manifest: Record<string, unknown> }>;
   apiJson: <T = Record<string, unknown>>(
@@ -1259,6 +1263,226 @@ async function startLoopbackMockK8sServer(
   };
 }
 
+function encodeWsTextFrame(text: string): Buffer {
+  const payload = Buffer.from(text, "utf8");
+  if (payload.length < 126) {
+    return Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
+  }
+  const hdr = Buffer.alloc(4);
+  hdr[0] = 0x81;
+  hdr[1] = 126;
+  hdr.writeUInt16BE(payload.length, 2);
+  return Buffer.concat([hdr, payload]);
+}
+
+function verifyProxySignatureFromHeaders(wsKeyDir: string, headers: IncomingHttpHeaders): {
+  verified: boolean;
+  workspaceId: string;
+  dataWorkspaceId: string;
+  dataWorkspaceSlug: string;
+  ownerDisplayName: string;
+  generation: string;
+} {
+  const h = (name: string) => {
+    const v = headers[name];
+    return typeof v === "string" ? v : Array.isArray(v) ? (v[0] ?? "") : "";
+  };
+  const tenantId = h("x-aiguard-tenant-id");
+  const ownerPrincipal = h("x-aiguard-owner-principal");
+  const ownerDisplayName = h("x-aiguard-owner-display-name");
+  const workspaceId = h("x-aiguard-workspace-id");
+  const generation = h("x-aiguard-generation");
+  const authTs = h("x-aiguard-auth-ts");
+  const authSig = h("x-aiguard-auth-sig");
+  const dataWorkspaceId = h("x-aiguard-data-workspace-id");
+  const dataWorkspaceSlug = h("x-aiguard-data-workspace-slug");
+
+  let verified = false;
+  try {
+    const keyPath = join(wsKeyDir, `ws-${workspaceId}.hmac.key`);
+    if (workspaceId && authSig && existsSync(keyPath)) {
+      const keyHex = readFileSync(keyPath, "utf8").trim();
+      const keyBytes = Buffer.from(keyHex, "hex");
+      const mac = crypto.createHmac("sha256", keyBytes);
+      mac.update(Buffer.from("aiguard.ui_proxy.identity.v1\0", "utf8"));
+      mac.update(`${tenantId}\n${ownerPrincipal}\n${ownerDisplayName}\n${workspaceId}\n${generation}\n${authTs}`);
+      if (dataWorkspaceId) mac.update(`\n${dataWorkspaceId}`);
+      const expected = Buffer.from(mac.digest("hex"), "hex");
+      const presented = Buffer.from(authSig, "hex");
+      verified = expected.length === presented.length && crypto.timingSafeEqual(expected, presented);
+    }
+  } catch {
+    verified = false;
+  }
+  return { verified, workspaceId, dataWorkspaceId, dataWorkspaceSlug, ownerDisplayName, generation };
+}
+
+function escapeHtmlAttr(raw: string): string {
+  return raw
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+async function startLoopbackUnleashWorkspaceUiServer(wsKeyDir: string): Promise<{
+  port: number;
+  stats: () => { activeWsByWorkspace: Record<string, number>; verifiedRequests: number };
+  close: () => Promise<void>;
+}> {
+  const activeWsByWorkspace = new Map<string, number>();
+  const sockets = new Set<DuplexSocket>();
+  let verifiedRequests = 0;
+
+  const appCss = [
+    "body{margin:0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;background:#0f172a;color:#f8fafc;padding:36px;}",
+    ".shell{max-width:860px;margin:0 auto;background:#1e293b;border:1px solid #334155;border-radius:18px;padding:28px;box-shadow:0 24px 60px rgba(0,0,0,.45);}",
+    ".top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:20px;}",
+    ".title{font-size:22px;font-weight:700;margin:0;}",
+    ".pill{display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:999px;font-size:13px;font-weight:600;background:#312e81;color:#e0e7ff;border:1px solid #4f46e5;}",
+    ".grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:18px 0;}",
+    ".card{background:#0f172a;border:1px solid #334155;border-radius:12px;padding:14px;}",
+    ".k{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:#94a3b8;margin-bottom:6px;}",
+    ".v{font-size:15px;font-weight:600;color:#f1f5f9;}",
+    ".ws-box{margin-top:20px;padding:18px;border-radius:14px;border:1px solid #065f46;background:#064e3b;color:#ecfdf5;}",
+    ".ws-box.closed{border-color:#9f1239;background:#4c0519;color:#ffe4e6;}",
+    ".beats{margin-top:8px;font-family:ui-monospace,SFMono-Regular,monospace;font-size:13px;opacity:.92;}",
+  ].join("\n");
+
+  const appJs = [
+    "(function(){",
+    "  const box = document.getElementById('ws-box');",
+    "  const st = document.getElementById('ws-status');",
+    "  const beats = document.getElementById('ws-beats');",
+    "  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';",
+    "  const base = location.pathname.endsWith('/') ? location.pathname : location.pathname + '/';",
+    "  const ws = new WebSocket(proto + location.host + base + 'ws');",
+    "  let seq = 0, timer = null;",
+    "  ws.addEventListener('open', () => {",
+    "    st.textContent = 'WebSocket Actif · Flux Zero-Trust connecté';",
+    "    st.setAttribute('data-state', 'open');",
+    "    ws.send('ping:' + (++seq));",
+    "    timer = setInterval(() => { if (ws.readyState === 1) ws.send('ping:' + (++seq)); }, 400);",
+    "  });",
+    "  ws.addEventListener('message', (ev) => {",
+    "    beats.textContent = 'Dernier battement serveur : ' + String(ev.data);",
+    "    beats.setAttribute('data-seq', String(seq));",
+    "  });",
+    "  ws.addEventListener('close', (ev) => {",
+    "    if (timer) clearInterval(timer);",
+    "    box.classList.add('closed');",
+    "    st.textContent = 'WebSocket coupé par AI-Guard (code ' + ev.code + ' · révocation immédiate)';",
+    "    st.setAttribute('data-state', 'closed');",
+    "    st.setAttribute('data-close-code', String(ev.code));",
+    "  });",
+    "})();",
+  ].join("\n");
+
+  const server = http.createServer((req, res) => {
+    const info = verifyProxySignatureFromHeaders(wsKeyDir, req.headers);
+    if (info.verified) verifiedRequests += 1;
+    const urlPath = (req.url ?? "/").split("?")[0] ?? "/";
+    if (urlPath.endsWith("/app.css")) {
+      res.writeHead(200, { "Content-Type": "text/css; charset=utf-8" });
+      res.end(appCss);
+      return;
+    }
+    if (urlPath.endsWith("/app.js")) {
+      res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+      res.end(appJs);
+      return;
+    }
+    if (urlPath.endsWith("/whoami")) {
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: info.verified, ...info }));
+      return;
+    }
+    const wsBadge = escapeHtmlAttr(info.dataWorkspaceSlug || "scoped");
+    const owner = escapeHtmlAttr(info.ownerDisplayName || "Utilisateur");
+    const sigText = info.verified ? "HMAC-SHA256 Vérifié" : "Signature Invalide";
+    const dwsShort = escapeHtmlAttr(info.dataWorkspaceId ? `${info.dataWorkspaceId.slice(0, 8)}…` : "—");
+    const html = `<!doctype html><html lang="fr"><head><meta charset="utf-8"><title>Atelier Unleash · ${wsBadge}</title><link rel="stylesheet" href="./app.css"></head><body><main class="shell"><div class="top"><h1 class="title">Atelier Unleash Confiné</h1><span class="pill" data-testid="unleash-proxy-ws-badge">Workspace : ${wsBadge} (confiné)</span></div><div class="grid"><div class="card"><div class="k">Propriétaire authentifié</div><div class="v" data-testid="unleash-proxy-owner">${owner}</div></div><div class="card"><div class="k">En-tête signé X-AIGuard-Data-Workspace-Id</div><div class="v" data-testid="unleash-proxy-dws-verified">${dwsShort} · ${sigText}</div></div><div class="card"><div class="k">Génération conteneur</div><div class="v">#${escapeHtmlAttr(info.generation || "1")}</div></div></div><section id="ws-box" class="ws-box" data-testid="unleash-proxy-ws-box"><div id="ws-status" data-testid="unleash-proxy-ws-status" data-state="connecting">Connexion WebSocket…</div><div id="ws-beats" data-testid="unleash-proxy-ws-beats" data-seq="0" class="beats">En attente du premier battement…</div></section></main><script src="./app.js"></script></body></html>`;
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(html);
+  });
+
+  server.on("upgrade", (req, socket) => {
+    const info = verifyProxySignatureFromHeaders(wsKeyDir, req.headers);
+    const key = req.headers["sec-websocket-key"];
+    if (!info.verified || typeof key !== "string") {
+      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    verifiedRequests += 1;
+    const accept = crypto
+      .createHash("sha1")
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest("base64");
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    sockets.add(socket);
+    activeWsByWorkspace.set(info.workspaceId, (activeWsByWorkspace.get(info.workspaceId) ?? 0) + 1);
+    const cleanup = () => {
+      if (!sockets.delete(socket)) return;
+      const cur = (activeWsByWorkspace.get(info.workspaceId) ?? 1) - 1;
+      if (cur <= 0) activeWsByWorkspace.delete(info.workspaceId);
+      else activeWsByWorkspace.set(info.workspaceId, cur);
+    };
+    socket.on("close", cleanup);
+    socket.on("error", cleanup);
+    socket.on("data", (buf) => {
+      if (buf.length < 2) return;
+      const opcode = buf[0]! & 0x0f;
+      if (opcode === 0x8) {
+        socket.end();
+        return;
+      }
+      if (opcode === 0x9) {
+        // Pong
+        socket.write(Buffer.from([0x8a, 0x00]));
+        return;
+      }
+      if (opcode === 0x1) {
+        const masked = (buf[1]! & 0x80) !== 0;
+        let len = buf[1]! & 0x7f;
+        let offset = 2;
+        if (len === 126 && buf.length >= 4) {
+          len = buf.readUInt16BE(2);
+          offset = 4;
+        }
+        const mask = masked ? buf.subarray(offset, offset + 4) : null;
+        if (masked) offset += 4;
+        const data = Buffer.from(buf.subarray(offset, offset + len));
+        if (mask) {
+          for (let i = 0; i < data.length; i++) data[i] = data[i]! ^ mask[i % 4]!;
+        }
+        const msg = data.toString("utf8");
+        socket.write(encodeWsTextFrame(`pong:${msg}:${info.dataWorkspaceSlug || info.workspaceId.slice(0, 8)}`));
+      }
+    });
+  });
+
+  await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", () => resolveListen()));
+  const addr = server.address();
+  if (!addr || typeof addr === "string") throw new Error("Failed to bind loopback Unleash Workspace UI server");
+
+  return {
+    port: addr.port,
+    stats: () => ({
+      activeWsByWorkspace: Object.fromEntries(activeWsByWorkspace.entries()),
+      verifiedRequests,
+    }),
+    close: () =>
+      new Promise<void>((resolveClose) => {
+        for (const s of sockets) s.destroy();
+        sockets.clear();
+        server.close(() => resolveClose());
+      }),
+  };
+}
+
 async function waitHealthz(url: string, timeoutMs = 20_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -1287,6 +1511,8 @@ export async function startNativePersistentDemoStack(opts: {
   enableOpenAiAssistant?: boolean;
   enableGuardV1?: boolean;
   enableAifmMode2?: boolean;
+  /** Starts a real loopback HMAC-verifying Unleash Workspace UI + RFC 6455 WebSocket upstream for `/ui-proxy/workspaces/*` live browser proofs. */
+  enableLiveWorkspaceUiProxy?: boolean;
   aifmDataWorkspacePolicy?: AifmDataWorkspacePolicy;
 }): Promise<NativePersistentStack> {
   const repoRoot = resolve(process.cwd(), "..");
@@ -1507,6 +1733,7 @@ export async function startNativePersistentDemoStack(opts: {
   let aifmConfigFile: string | null = null;
   let aifmClient: AifmMode2Client | undefined;
   let mockK8s: Awaited<ReturnType<typeof startLoopbackMockK8sServer>> | null = null;
+  let liveUiServer: Awaited<ReturnType<typeof startLoopbackUnleashWorkspaceUiServer>> | null = null;
   let podmanWsNet: string | null = null;
   let podmanWsImageTag: string | null = null;
   let podmanWsImage: string | null = null;
@@ -1560,6 +1787,28 @@ export async function startNativePersistentDemoStack(opts: {
     }).trim();
     const imageDigest = rawDigest.startsWith("sha256:") ? rawDigest : `sha256:${rawDigest}`;
     podmanWsImage = `localhost/aig-unleash-ws-demo@${imageDigest}`;
+
+    let wsProgram = podmanBin;
+    if (opts.enableLiveWorkspaceUiProxy) {
+      liveUiServer = await startLoopbackUnleashWorkspaceUiServer(wsKeyDir);
+      const shimPath = join(canonicalRoot, "podman-ui-shim.sh");
+      writeFileSync(
+        shimPath,
+        [
+          "#!/bin/sh",
+          'if [ "$1" = "inspect" ] && [ "$2" = "--format" ] && echo "$3" | grep -q "IPAddress"; then',
+          `  "${podmanBin}" "$@" >/dev/null || exit $?`,
+          '  echo "127.0.0.1"',
+          "  exit 0",
+          "fi",
+          `exec "${podmanBin}" "$@"`,
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      chmodSync(shimPath, 0o700);
+      wsProgram = shimPath;
+    }
 
     aifmConfigFile = join(canonicalRoot, "aifm-config.json");
     writeFileSync(
@@ -1648,10 +1897,12 @@ export async function startNativePersistentDemoStack(opts: {
             max_redirect_hops: 5,
             max_browser_permit_ttl_seconds: 3600,
           },
-          ui_proxy_origin: `http://127.0.0.1:${opts.dashboardPort}`,
+          ui_proxy_origin: opts.enableLiveWorkspaceUiProxy
+            ? `http://localhost:${opts.gatewayPort}`
+            : `http://127.0.0.1:${opts.dashboardPort}`,
           persistent_workspaces: {
             kind: "docker",
-            program: podmanBin,
+            program: wsProgram,
             internal_network: podmanWsNet,
             key_dir: wsKeyDir,
           },
@@ -1690,6 +1941,12 @@ export async function startNativePersistentDemoStack(opts: {
       imageDigest,
       imageRef: podmanWsImage,
       internalNetwork: podmanWsNet,
+      ...(liveUiServer
+        ? {
+            liveUiUpstreamPort: liveUiServer.port,
+            liveUiStats: () => liveUiServer!.stats(),
+          }
+        : {}),
       k8sStats: () => mockK8s!.stats(),
       k8sJobManifests: () => mockK8s!.jobManifests(),
       apiJson: async <T = Record<string, unknown>>(
@@ -1913,6 +2170,9 @@ export async function startNativePersistentDemoStack(opts: {
       unregisterOracleSource(stackBaseUrl);
       await killProc(dashProc);
       await killProc(gwProc);
+      if (liveUiServer) {
+        await liveUiServer.close().catch(() => {});
+      }
       if (mockK8s) {
         await mockK8s.close().catch(() => {});
       }

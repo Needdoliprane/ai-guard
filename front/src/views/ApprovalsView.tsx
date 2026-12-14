@@ -11,6 +11,7 @@ import {
   formatCount,
   humanApprovalActionLabel,
   humanApprovalStatus,
+  humanApprovalSummary,
   humanGuardScopeLabel,
   stripBidiControls,
 } from "../human-display.ts";
@@ -256,29 +257,31 @@ export function ApprovalsView({
           </span>
           <button
             type="button"
+            aria-pressed={workspaceFilter === "all"}
             data-testid="approvals-ws-filter-all"
             onClick={() => setWorkspaceFilter("all")}
-            className={`rounded-full border px-2.5 py-0.5 text-xs font-medium cursor-pointer transition-colors ${
+            className={`min-h-7 rounded-full border px-3 py-1 text-xs font-medium cursor-pointer transition-colors tabular-nums ${
               workspaceFilter === "all"
                 ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-ink)]"
                 : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:text-[var(--ink)]"
             }`}
           >
-            {locale === "fr" ? "Tous" : "All"}
+            {locale === "fr" ? `Tous (${items.length})` : `All (${items.length})`}
           </button>
           {workspaceOptions.map((opt) => (
             <button
               key={opt.id}
               type="button"
+              aria-pressed={workspaceFilter === opt.id}
               data-testid={`approvals-ws-filter-${opt.slug ?? opt.id}`}
               onClick={() => setWorkspaceFilter(opt.id)}
-              className={`rounded-full border px-2.5 py-0.5 text-xs font-medium cursor-pointer transition-colors ${
+              className={`min-h-7 rounded-full border px-3 py-1 text-xs font-medium cursor-pointer transition-colors tabular-nums ${
                 workspaceFilter === opt.id
                   ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-ink)]"
                   : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:text-[var(--ink)]"
               }`}
             >
-              {opt.label}
+              {opt.label} ({opt.count})
             </button>
           ))}
         </div>
@@ -311,7 +314,7 @@ export function ApprovalsView({
                       <h2 className="text-base font-semibold text-[var(--ink)]">{actionLabel}</h2>
                     </div>
                     <p data-audit-user-text="true" className="text-sm text-[var(--ink-secondary)] leading-relaxed">
-                      {stripBidiControls(item.action_summary)}
+                      {humanApprovalSummary(item.action_summary, locale)}
                     </p>
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--ink-muted)]">
                       <span className="inline-flex items-center gap-1.5">

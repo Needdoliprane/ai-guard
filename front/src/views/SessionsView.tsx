@@ -864,6 +864,238 @@ export function SessionsView({
         onNavigateApprovals={onNavigate ? () => onNavigate("approvals") : undefined}
       />
 
+      {/* Mode 2 Persistent Unleash Workspaces — prioritized immediately below Ephemeral Sandboxes above the fold */}
+      {wsReadFailed ? (
+        <div
+          role="alert"
+          data-testid="pw-load-error"
+          className="flex flex-wrap items-center gap-3 rounded-xl border border-[var(--rose-border)] bg-[var(--rose-bg)]/50 px-4 py-3 text-xs text-[var(--rose-ink)]"
+        >
+          <span>
+            {locale === "fr" ? "Lecture des workspaces impossible." : "Could not load workspaces."}
+            {unleashWorkspaces.length > 0 &&
+              (locale === "fr"
+                ? " Les dernières données affichées peuvent être périmées."
+                : " The last available data may be out of date.")}
+          </span>
+          <Button
+            size="sm"
+            variant="secondary"
+            loading={sessionsLoading}
+            onClick={() => void loadTargetsAndSessions()}
+          >
+            {locale === "fr" ? "Réessayer" : "Retry"}
+          </Button>
+        </div>
+      ) : null}
+      {unleashWorkspaces.length > 0 ? (() => {
+        const wsOptions = collectDataWorkspaceOptions(unleashWorkspaces, locale);
+        const selectedWsOption = wsOptions.find((opt) => opt.id === wsDataWorkspaceFilter) ?? null;
+        const visibleWorkspaces =
+          wsDataWorkspaceFilter === "all"
+            ? unleashWorkspaces
+            : unleashWorkspaces.filter((ws) => ws.data_workspace_id === wsDataWorkspaceFilter);
+        return (
+        <Card data-testid="persistent-unleash-workspaces-card">
+          <CardHeader
+            title={
+              locale === "fr"
+                ? "Workspaces Unleash (Persistants)"
+                : "Persistent Unleash Workspaces"
+            }
+            subtitle={
+              locale === "fr"
+                ? "Workspaces interactifs confinés sans secret, supervisés en direct par ai-guard."
+                : "Zero-secret confined interactive workspaces supervised live by ai-guard."
+            }
+            action={
+              <Badge tone="indigo">
+                {visibleWorkspaces.filter((ws) => ws.state === "RUNNING").length} /{" "}
+                {visibleWorkspaces.length} {locale === "fr" ? "actif(s)" : "running"}
+              </Badge>
+            }
+          />
+          {wsOptions.length > 0 ? (
+            <div
+              className="mx-5 mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg)]/60 px-3 py-2"
+              data-testid="pw-data-workspace-filter-bar"
+            >
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
+                  {locale === "fr" ? "Workspace :" : "Workspace:"}
+                </span>
+                <button
+                  type="button"
+                  aria-pressed={wsDataWorkspaceFilter === "all"}
+                  data-testid="pw-ws-filter-all"
+                  onClick={() => setWsDataWorkspaceFilter("all")}
+                  className={cn(
+                    "min-h-7 rounded-full border px-3 py-1 text-xs font-medium cursor-pointer transition-colors tabular-nums",
+                    wsDataWorkspaceFilter === "all"
+                      ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-ink)]"
+                      : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:text-[var(--ink)]",
+                  )}
+                >
+                  {locale === "fr" ? `Tous (${unleashWorkspaces.length})` : `All (${unleashWorkspaces.length})`}
+                </button>
+                {wsOptions.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={wsDataWorkspaceFilter === opt.id}
+                    data-testid={`pw-ws-filter-${opt.slug ?? opt.id}`}
+                    onClick={() => setWsDataWorkspaceFilter(opt.id)}
+                    className={cn(
+                      "min-h-7 rounded-full border px-3 py-1 text-xs font-medium cursor-pointer transition-colors tabular-nums",
+                      wsDataWorkspaceFilter === opt.id
+                        ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-ink)]"
+                        : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:text-[var(--ink)]",
+                    )}
+                  >
+                    {opt.label} ({opt.count})
+                  </button>
+                ))}
+              </div>
+              {selectedWsOption ? (
+                <Button
+                  variant="danger"
+                  size="sm"
+                  data-testid="pw-data-workspace-kill-switch-btn"
+                  onClick={() => {
+                    setDwsKillTarget(selectedWsOption);
+                    setDwsKillReason("");
+                    setDwsKillRemoveVolumes(false);
+                  }}
+                >
+                  <OctagonX className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>
+                    {locale === "fr"
+                      ? `Arrêt d’urgence · ${selectedWsOption.label}`
+                      : `Emergency stop · ${selectedWsOption.label}`}
+                  </span>
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+          <div className="overflow-x-auto">
+            <table className="ag-table ag-table-stack">
+              <thead>
+                <tr>
+                  <th>{locale === "fr" ? "Workspace" : "Workspace"}</th>
+                  <th>{locale === "fr" ? "Propriétaire" : "Owner"}</th>
+                  <th>{t("status")}</th>
+                  <th>{locale === "fr" ? "Ressources" : "Resources"}</th>
+                  <th>Runtime</th>
+                  <th className="text-right">{locale === "fr" ? "Actions" : "Actions"}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleWorkspaces.map((ws) => {
+                  const busy = wsReadFailed || wsBusyIds.has(ws.workspace_id);
+                  const canPause = ws.state === "RUNNING";
+                  const canKill = ws.state !== "KILLED";
+                  const dataWsLabel = formatDataWorkspaceLabel(
+                    ws.data_workspace_slug,
+                    ws.data_workspace_id,
+                    locale,
+                  );
+                  return (
+                    <tr key={ws.workspace_id} data-testid={`pw-row-${ws.workspace_id}`}>
+                      <td data-label="Workspace">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium text-[var(--ink)]">{ws.label}</span>
+                          {dataWsLabel ? (
+                            <Badge tone="indigo" data-testid="persistent-workspace-data-badge">
+                              {dataWsLabel}
+                            </Badge>
+                          ) : null}
+                        </div>
+                        <div className="text-xs text-[var(--ink-muted)]">
+                          {locale === "fr" ? `Génération #${ws.generation}` : `Generation #${ws.generation}`}
+                          {ws.latest_checkpoint_sha256
+                            ? ` · ${locale === "fr" ? "Snapshot vérifié" : "Verified checkpoint"}`
+                            : ""}
+                        </div>
+                      </td>
+                      <td data-label={locale === "fr" ? "Propriétaire" : "Owner"} className="text-sm text-[var(--ink-secondary)]">
+                        {ws.owner_display_name}
+                      </td>
+                      <td data-label={t("status")}>
+                        <Badge tone={persistentWorkspaceStateTone(ws.state)} dot>
+                          {persistentWorkspaceStateLabel(ws.state, locale)}
+                        </Badge>
+                      </td>
+                      <td data-label={locale === "fr" ? "Ressources" : "Resources"} className="tabular-nums text-xs text-[var(--ink-secondary)]">
+                        {formatWorkspaceResourcesSummary(ws.resources)}
+                      </td>
+                      <td data-label="Runtime" className="text-xs text-[var(--ink-secondary)]">
+                        {ws.runtime_kind === "kubernetes" ? "Kubernetes" : "Docker"}
+                      </td>
+                      <td data-label="Actions">
+                        <div className="flex flex-wrap justify-end gap-2">
+                          {ws.state === "RUNNING" &&
+                          typeof ws.ui_base_path === "string" &&
+                          ws.ui_base_path.startsWith("/ui-proxy/workspaces/") ? (
+                            <a
+                              href={ws.ui_base_path}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              data-testid={`pw-open-ui-${ws.workspace_id}`}
+                              className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--ink)] hover:bg-[var(--surface-hover)]"
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>{locale === "fr" ? "Ouvrir l’UI" : "Open UI"}</span>
+                            </a>
+                          ) : null}
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            data-testid={`pw-inspect-${ws.workspace_id}`}
+                            onClick={() => setWsInspectTarget(ws)}
+                          >
+                            <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{t("inspect")}</span>
+                          </Button>
+                          {canPause ? (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={busy}
+                              data-testid={`pw-pause-${ws.workspace_id}`}
+                              onClick={() => void handleWorkspacePause(ws)}
+                            >
+                              <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                              {locale === "fr" ? "Mettre en veille" : "Pause"}
+                            </Button>
+                          ) : null}
+                          {canKill ? (
+                            <Button
+                              variant="danger"
+                              size="sm"
+                              disabled={busy}
+                              data-testid={`pw-kill-${ws.workspace_id}`}
+                              onClick={() => {
+                                setWsKillTarget(ws);
+                                setWsKillReason("");
+                                setWsKillRemoveVolume(false);
+                              }}
+                            >
+                              <OctagonX className="h-3.5 w-3.5" aria-hidden="true" />
+                              {t("emergencyStopAction")}
+                            </Button>
+                          ) : null}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+        );
+      })() : null}
+
       {/* Persistent Long Sessions Deck (when enabled on gateway) */}
       {persistentEnabled ? (
         <Card data-testid="persistent-sessions-section">
@@ -911,23 +1143,39 @@ export function SessionsView({
                   : "Loading isolated sessions…"}
               </p>
             ) : persistentSessions.length === 0 ? (
-              <EmptyState
-                icon={<Terminal className="h-6 w-6" />}
-                title={locale === "fr" ? "Aucune session isolée active" : "No active isolated sessions"}
-                description={
-                  locale === "fr"
-                    ? "Lancez une session isolée confinée avec le wizard guidé en 3 étapes."
-                    : "Launch a confined isolated session using the 3-step guided wizard."
-                }
-                action={
-                  offers.prepare ? (
-                    <Button variant="primary" size="sm" onClick={() => setPsWizardOpen(true)}>
+              unleashWorkspaces.length > 0 && context.mode === "administration" ? (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/50 px-4 py-3 text-xs text-[var(--ink-secondary)]">
+                  <span>
+                    {locale === "fr"
+                      ? "Aucune session isolée CLI active. Les workspaces Unleash ci-dessus sont supervisés en direct."
+                      : "No active CLI isolated sessions. The Unleash workspaces above are supervised live."}
+                  </span>
+                  {offers.prepare ? (
+                    <Button variant="secondary" size="sm" onClick={() => setPsWizardOpen(true)}>
                       <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>{t("newPersistentSession")}</span>
                     </Button>
-                  ) : undefined
-                }
-              />
+                  ) : null}
+                </div>
+              ) : (
+                <EmptyState
+                  icon={<Terminal className="h-6 w-6" />}
+                  title={locale === "fr" ? "Aucune session isolée active" : "No active isolated sessions"}
+                  description={
+                    locale === "fr"
+                      ? "Lancez une session isolée confinée avec le wizard guidé en 3 étapes."
+                      : "Launch a confined isolated session using the 3-step guided wizard."
+                  }
+                  action={
+                    offers.prepare ? (
+                      <Button variant="primary" size="sm" onClick={() => setPsWizardOpen(true)}>
+                        <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{t("newPersistentSession")}</span>
+                      </Button>
+                    ) : undefined
+                  }
+                />
+              )
             ) : (
               <div className="space-y-3">
                 {persistentSessions.length >= 2 ? (
@@ -1699,236 +1947,6 @@ export function SessionsView({
           </div>
         </Card>
       ) : null}
-
-      {/* Mode 2 Persistent Unleash Workspaces (Mandat 41) */}
-      {wsReadFailed ? (
-        <div
-          role="alert"
-          data-testid="pw-load-error"
-          className="flex flex-wrap items-center gap-3 rounded-xl border border-[var(--rose-border)] bg-[var(--rose-bg)]/50 px-4 py-3 text-xs text-[var(--rose-ink)]"
-        >
-          <span>
-            {locale === "fr" ? "Lecture des workspaces impossible." : "Could not load workspaces."}
-            {unleashWorkspaces.length > 0 &&
-              (locale === "fr"
-                ? " Les dernières données affichées peuvent être périmées."
-                : " The last available data may be out of date.")}
-          </span>
-          <Button
-            size="sm"
-            variant="secondary"
-            loading={sessionsLoading}
-            onClick={() => void loadTargetsAndSessions()}
-          >
-            {locale === "fr" ? "Réessayer" : "Retry"}
-          </Button>
-        </div>
-      ) : null}
-      {unleashWorkspaces.length > 0 ? (() => {
-        const wsOptions = collectDataWorkspaceOptions(unleashWorkspaces, locale);
-        const selectedWsOption = wsOptions.find((opt) => opt.id === wsDataWorkspaceFilter) ?? null;
-        const visibleWorkspaces =
-          wsDataWorkspaceFilter === "all"
-            ? unleashWorkspaces
-            : unleashWorkspaces.filter((ws) => ws.data_workspace_id === wsDataWorkspaceFilter);
-        return (
-        <Card data-testid="persistent-unleash-workspaces-card">
-          <CardHeader
-            title={
-              locale === "fr"
-                ? "Workspaces Unleash (Persistants)"
-                : "Persistent Unleash Workspaces"
-            }
-            subtitle={
-              locale === "fr"
-                ? "Workspaces interactifs confinés sans secret, supervisés en direct par ai-guard."
-                : "Zero-secret confined interactive workspaces supervised live by ai-guard."
-            }
-            action={
-              <Badge tone="indigo">
-                {visibleWorkspaces.filter((ws) => ws.state === "RUNNING").length} /{" "}
-                {visibleWorkspaces.length} {locale === "fr" ? "actif(s)" : "running"}
-              </Badge>
-            }
-          />
-          {wsOptions.length > 0 ? (
-            <div
-              className="mx-5 mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg)]/60 px-3 py-2"
-              data-testid="pw-data-workspace-filter-bar"
-            >
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
-                  {locale === "fr" ? "Workspace :" : "Workspace:"}
-                </span>
-                <button
-                  type="button"
-                  data-testid="pw-ws-filter-all"
-                  onClick={() => setWsDataWorkspaceFilter("all")}
-                  className={cn(
-                    "rounded-full border px-2.5 py-0.5 text-xs font-medium cursor-pointer transition-colors",
-                    wsDataWorkspaceFilter === "all"
-                      ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-ink)]"
-                      : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:text-[var(--ink)]",
-                  )}
-                >
-                  {locale === "fr" ? "Tous" : "All"}
-                </button>
-                {wsOptions.map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    data-testid={`pw-ws-filter-${opt.slug ?? opt.id}`}
-                    onClick={() => setWsDataWorkspaceFilter(opt.id)}
-                    className={cn(
-                      "rounded-full border px-2.5 py-0.5 text-xs font-medium cursor-pointer transition-colors",
-                      wsDataWorkspaceFilter === opt.id
-                        ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-ink)]"
-                        : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:text-[var(--ink)]",
-                    )}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-              {selectedWsOption ? (
-                <Button
-                  variant="danger"
-                  size="sm"
-                  data-testid="pw-data-workspace-kill-switch-btn"
-                  onClick={() => {
-                    setDwsKillTarget(selectedWsOption);
-                    setDwsKillReason("");
-                    setDwsKillRemoveVolumes(false);
-                  }}
-                >
-                  <OctagonX className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>
-                    {locale === "fr"
-                      ? `Arrêt d’urgence · ${selectedWsOption.label}`
-                      : `Emergency stop · ${selectedWsOption.label}`}
-                  </span>
-                </Button>
-              ) : null}
-            </div>
-          ) : null}
-          <div className="overflow-x-auto">
-            <table className="ag-table ag-table-stack">
-              <thead>
-                <tr>
-                  <th>{locale === "fr" ? "Workspace" : "Workspace"}</th>
-                  <th>{locale === "fr" ? "Propriétaire" : "Owner"}</th>
-                  <th>{t("status")}</th>
-                  <th>{locale === "fr" ? "Ressources" : "Resources"}</th>
-                  <th>Runtime</th>
-                  <th className="text-right">{locale === "fr" ? "Actions" : "Actions"}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {visibleWorkspaces.map((ws) => {
-                  const busy = wsReadFailed || wsBusyIds.has(ws.workspace_id);
-                  const canPause = ws.state === "RUNNING";
-                  const canKill = ws.state !== "KILLED";
-                  const dataWsLabel = formatDataWorkspaceLabel(
-                    ws.data_workspace_slug,
-                    ws.data_workspace_id,
-                    locale,
-                  );
-                  return (
-                    <tr key={ws.workspace_id} data-testid={`pw-row-${ws.workspace_id}`}>
-                      <td data-label="Workspace">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-medium text-[var(--ink)]">{ws.label}</span>
-                          {dataWsLabel ? (
-                            <Badge tone="indigo" data-testid="persistent-workspace-data-badge">
-                              {dataWsLabel}
-                            </Badge>
-                          ) : null}
-                        </div>
-                        <div className="text-xs text-[var(--ink-muted)]">
-                          {locale === "fr" ? `Génération #${ws.generation}` : `Generation #${ws.generation}`}
-                          {ws.latest_checkpoint_sha256
-                            ? ` · ${locale === "fr" ? "Snapshot vérifié" : "Verified checkpoint"}`
-                            : ""}
-                        </div>
-                      </td>
-                      <td data-label={locale === "fr" ? "Propriétaire" : "Owner"} className="text-sm text-[var(--ink-secondary)]">
-                        {ws.owner_display_name}
-                      </td>
-                      <td data-label={t("status")}>
-                        <Badge tone={persistentWorkspaceStateTone(ws.state)} dot>
-                          {persistentWorkspaceStateLabel(ws.state, locale)}
-                        </Badge>
-                      </td>
-                      <td data-label={locale === "fr" ? "Ressources" : "Resources"} className="tabular-nums text-xs text-[var(--ink-secondary)]">
-                        {formatWorkspaceResourcesSummary(ws.resources)}
-                      </td>
-                      <td data-label="Runtime" className="text-xs text-[var(--ink-secondary)]">
-                        {ws.runtime_kind === "kubernetes" ? "Kubernetes" : "Docker"}
-                      </td>
-                      <td data-label="Actions">
-                        <div className="flex flex-wrap justify-end gap-2">
-                          {ws.state === "RUNNING" &&
-                          typeof ws.ui_base_path === "string" &&
-                          ws.ui_base_path.startsWith("/ui-proxy/workspaces/") ? (
-                            <a
-                              href={ws.ui_base_path}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              data-testid={`pw-open-ui-${ws.workspace_id}`}
-                              className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--ink)] hover:bg-[var(--surface-hover)]"
-                            >
-                              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>{locale === "fr" ? "Ouvrir l’UI" : "Open UI"}</span>
-                            </a>
-                          ) : null}
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            data-testid={`pw-inspect-${ws.workspace_id}`}
-                            onClick={() => setWsInspectTarget(ws)}
-                          >
-                            <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>{t("inspect")}</span>
-                          </Button>
-                          {canPause ? (
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              disabled={busy}
-                              data-testid={`pw-pause-${ws.workspace_id}`}
-                              onClick={() => void handleWorkspacePause(ws)}
-                            >
-                              <Pause className="h-3.5 w-3.5" aria-hidden="true" />
-                              {locale === "fr" ? "Mettre en veille" : "Pause"}
-                            </Button>
-                          ) : null}
-                          {canKill ? (
-                            <Button
-                              variant="danger"
-                              size="sm"
-                              disabled={busy}
-                              data-testid={`pw-kill-${ws.workspace_id}`}
-                              onClick={() => {
-                                setWsKillTarget(ws);
-                                setWsKillReason("");
-                                setWsKillRemoveVolume(false);
-                              }}
-                            >
-                              <OctagonX className="h-3.5 w-3.5" aria-hidden="true" />
-                              {t("emergencyStopAction")}
-                            </Button>
-                          ) : null}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </Card>
-        );
-      })() : null}
 
       {/* Structured Inspection Drawer for Persistent Sessions */}
       <InspectionDrawer
