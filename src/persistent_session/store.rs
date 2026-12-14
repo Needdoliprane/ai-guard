@@ -454,7 +454,70 @@ impl PersistentSessionStore {
 
 impl TenantPersistentSessionStore {
     fn open_or_create(db_path: &Path, tenant_id: &str) -> Result<Self, PersistentSessionError> {
-        prepare_private_sqlite_file(db_path, true)?;
+        if std::fs::symlink_metadata(db_path).is_err() {
+            // Crash-safe atomic initialization (BUG-SIGKILL-01): stage schema + bound
+            // `tenant_meta.tenant_id` in a hidden 0600 sibling file, checkpoint out of WAL,
+            // fsync, and atomically rename into place. A SIGKILL at any microsecond can never
+            // leave an unbound `tenant-*.sqlite` that permanently bricks gateway startup.
+            let parent = db_path.parent().ok_or_else(|| {
+                PersistentSessionError::Store(format!(
+                    "tenant sqlite path `{}` has no parent directory",
+                    db_path.display()
+                ))
+            })?;
+            let tmp_path = parent.join(format!(
+                ".tmp-init-{}-{}.sqlite",
+                std::process::id(),
+                Uuid::new_v4()
+            ));
+            let cleanup_tmp = |p: &Path| {
+                let _ = std::fs::remove_file(p);
+                let _ = std::fs::remove_file(format!("{}-wal", p.display()));
+                let _ = std::fs::remove_file(format!("{}-shm", p.display()));
+            };
+            let stage_result = (|| -> Result<(), PersistentSessionError> {
+                prepare_private_sqlite_file(&tmp_path, true)?;
+                {
+                    let conn = open_hardened_connection(&tmp_path)?;
+                    init_schema(&conn)?;
+                    let bound = read_or_bind_tenant_meta(&conn, tenant_id)?;
+                    if bound != tenant_id {
+                        return Err(PersistentSessionError::Store(format!(
+                            "staged tenant store bound to `{bound}`, expected `{tenant_id}`"
+                        )));
+                    }
+                    conn.execute_batch(
+                        "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;",
+                    )
+                    .map_err(|e| {
+                        PersistentSessionError::Store(format!(
+                            "checkpoint staged tenant store: {e}"
+                        ))
+                    })?;
+                }
+                if let Ok(file) = std::fs::File::open(&tmp_path) {
+                    let _ = file.sync_all();
+                }
+                let _ = std::fs::remove_file(format!("{}-wal", tmp_path.display()));
+                let _ = std::fs::remove_file(format!("{}-shm", tmp_path.display()));
+                std::fs::rename(&tmp_path, db_path).map_err(|e| {
+                    PersistentSessionError::Store(format!(
+                        "atomically publish tenant store `{}`: {e}",
+                        db_path.display()
+                    ))
+                })?;
+                if let Ok(dir) = std::fs::File::open(parent) {
+                    let _ = dir.sync_all();
+                }
+                Ok(())
+            })();
+            if let Err(err) = stage_result {
+                cleanup_tmp(&tmp_path);
+                return Err(err);
+            }
+        }
+
+        prepare_private_sqlite_file(db_path, false)?;
         let conn = open_hardened_connection(db_path)?;
         init_schema(&conn)?;
 
@@ -1721,4 +1784,62 @@ fn row_to_record(
         })
     })();
     Ok(parsed)
+}
+
+#[cfg(test)]
+mod crash_recovery_tests {
+    use super::*;
+    use crate::guard_v1::kill_switch::{KillSwitchRecord, KillSwitchScope};
+    use tempfile::TempDir;
+
+    #[test]
+    fn atomic_stage_and_publish_survives_aborted_tmp_files_and_binds_tenant_meta_durably() {
+        let dir = TempDir::new().unwrap();
+        let store = PersistentSessionStore::open(dir.path()).unwrap();
+
+        // Simulate an interrupted SIGKILL leaving behind a half-written staging file
+        let orphan_tmp = dir.path().join("tenants/.tmp-init-99999-aborted.sqlite");
+        std::fs::write(&orphan_tmp, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&orphan_tmp, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // Re-opening must ignore orphan staging files and never brick startup
+        let reopened_before = PersistentSessionStore::open(dir.path()).unwrap();
+        assert!(
+            reopened_before
+                .list_all_durable_revocations()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Creating a real tenant store must publish an immediately-bound tenant_meta.tenant_id
+        let ks = KillSwitchRecord {
+            revocation_id: "rev-sigkill-proof".into(),
+            scope: KillSwitchScope::Tenant {
+                tenant_id: "tenant-sigkill-proof".into(),
+            },
+            reason: "sigkill_crash_safety".into(),
+            actor_id: "operator".into(),
+            revoked_at_ms: 1_700_000_000_000,
+        };
+        store.record_durable_revocation(&ks).unwrap();
+        drop(store);
+
+        // Even if the WAL sidecars were never created or discarded after a cold SIGKILL,
+        // the published tenant-*.sqlite file must open cleanly and retain tenant_meta.tenant_id.
+        let db_path = dir.path().join("tenants").join(format!(
+            "tenant-{}.sqlite",
+            &hex::encode(Sha256::digest(b"tenant-sigkill-proof"))[..32]
+        ));
+        assert!(db_path.is_file());
+        let reopened = PersistentSessionStore::open(dir.path()).unwrap();
+        let revs = reopened
+            .list_durable_revocations_for_tenant("tenant-sigkill-proof")
+            .unwrap();
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].revocation_id, "rev-sigkill-proof");
+    }
 }

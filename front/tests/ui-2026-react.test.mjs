@@ -50,6 +50,19 @@ test("workspace failures remain visible and cannot offer stale actions", () => {
   }
 });
 
+test("UX-10/11/12 (WCAG 2.2 AA): skip-to-main link, dynamic document.title per view, and zero raw ISO timestamp on integrity facade", () => {
+  const app = readFileSync(join(frontRoot, "src/App.tsx"), "utf8");
+  assert.ok(app.includes('data-testid="skip-to-main"'), "App.tsx must provide WCAG 2.4.1 skip-to-main link");
+  assert.ok(app.includes('id="main-content"'), "App.tsx <main> must expose #main-content target");
+  assert.ok(app.includes("document.title ="), "App.tsx must update document.title per active view (WCAG 2.4.2)");
+  const cfg = readFileSync(join(frontRoot, "src/views/ConfigurationView.tsx"), "utf8");
+  assert.ok(
+    !cfg.includes('<span className="font-mono text-[11px]">{integrity.read_receipt.received_at}</span>'),
+    "ConfigurationView must format received_at cleanly on the facade instead of leaking raw ISO-8601 UTC",
+  );
+  assert.ok(cfg.includes("Intl.DateTimeFormat"), "ConfigurationView must format human time with Intl.DateTimeFormat");
+});
+
 test("la stack 2026 utilise React 19, Tailwind v4, Radix UI, lucide-react et Recharts sans dépendances interdites", () => {
   const deps = pkg.dependencies ?? {};
   const devDeps = pkg.devDependencies ?? {};

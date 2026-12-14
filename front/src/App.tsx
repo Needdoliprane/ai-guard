@@ -625,6 +625,20 @@ function WorkspaceApp() {
     return list;
   }, [allNavItems, context, dark, identity, locale, navigateView, runtimeCaps, t, toggleLocale]);
 
+  // UX-12 (WCAG 2.2 AA 2.4.2 Page Titled): keep browser tab title synced with the active view and locale.
+  useEffect(() => {
+    if (!identity) {
+      document.title = `${t("signInTitle")} — ai-guard`;
+      return;
+    }
+    if (!context || view === "contexts") {
+      document.title = `${t("chooseWorkspace")} — ai-guard`;
+      return;
+    }
+    const activeItem = allNavItems.find((item) => item.id === view);
+    document.title = activeItem ? `${activeItem.label} — ai-guard` : "ai-guard";
+  }, [allNavItems, context, identity, t, view]);
+
   // Unauthenticated view
   if (!identity || !apiRef.current) {
     return (
@@ -644,6 +658,14 @@ function WorkspaceApp() {
 
   return (
     <div className="min-h-dvh flex flex-col bg-[var(--bg)] text-[var(--ink)]">
+      {/* UX-10 (WCAG 2.2 AA 2.4.1 Bypass Blocks): keyboard skip link straight to main content */}
+      <a
+        href="#main-content"
+        data-testid="skip-to-main"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-lg focus:bg-[var(--primary)] focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-[var(--primary-ink)] focus:shadow-[var(--shadow-md)]"
+      >
+        {t("skipToMain")}
+      </a>
       {/* Top Bar */}
       <header className="sticky top-0 z-30 border-b border-[var(--border)] bg-[var(--bg)]/90 backdrop-blur-md">
         <div className="mx-auto flex h-15 max-w-7xl items-center justify-between gap-2.5 px-4 sm:px-6">
@@ -1020,7 +1042,7 @@ function WorkspaceApp() {
       </NativeDialog>
 
       {/* Main Content Area */}
-      <main className="flex-1 mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 sm:py-8">
+      <main id="main-content" tabIndex={-1} className="flex-1 mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 sm:py-8 focus:outline-none">
         {!context || view === "contexts" ? (
           <ContextsView
             identity={identity}

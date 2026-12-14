@@ -374,6 +374,30 @@ function writeOfflineShowcaseHtml(demos, reels) {
   const validReels = reels.filter(Boolean);
   const comparePairs = [
     {
+      id: "m58-sigkill-fail-closed-vs-recovered-store15",
+      title: "M58 V3 Crash SIGKILL (BUG-SIGKILL-01 Corrigé) → Reprise Store15 & Pod Lié Durable",
+      beforeLabel: "Pendant SIGKILL (kill -9) — Bandeau vert purgé immédiatement (CDX-GUARD-020)",
+      afterLabel: "Après reprise à froid + F5 — Jev réel (jev-1.14.0), Store15 valide & pod lié/pierre tombale durables",
+      beforeSrc: "48-m58-live-jev-typesafe-sigkill-crash-recovery-and-g10-100-burst/steps/02-m58-48-02-sigkill-fail-closed-alert-zero-stale-green.png",
+      afterSrc: "48-m58-live-jev-typesafe-sigkill-crash-recovery-and-g10-100-burst/steps/03-m58-48-03-recovered-after-sigkill-store15-and-100-pods-intact.png",
+    },
+    {
+      id: "m58-podman-confinement-blocked-vs-workspace-checkpoint",
+      title: "M58 V3 Confinement Noyau Podman : Évasions Bloquées → /workspace Unicode + SHA-256",
+      beforeLabel: "Évasions bloquées noyau — /etc Read-only & 1.1.1.1 refusé (--network none)",
+      afterLabel: "Écriture légitime Unicode (/workspace seul) & checkpoint SHA-256 vérifié",
+      beforeSrc: "49-m58-live-podman-confinement-network-none-ro-rootfs-and-9view-a11y/steps/02-m58-49-02-adversarial-ro-rootfs-and-network-none-blocked.png",
+      afterSrc: "49-m58-live-podman-confinement-network-none-ro-rootfs-and-9view-a11y/steps/03-m58-49-03-unicode-workspace-write-and-sha256-checkpoint.png",
+    },
+    {
+      id: "m58-mysql-g06-ux11-light-vs-cold-restart-dark",
+      title: "M58 V3 G06 MySQL 8.4 TLS/mTLS & UX-11 (0 ISO Brut) : Clair ↔ Reprise Obsidian",
+      beforeLabel: "UX-11 Mode Clair — Heure lisible locale (0 horodatage ISO UTC brut en façade)",
+      afterLabel: "Post-redémarrage Obsidian Dark — 4/4 suites G06 MySQL 8.4 TLS/mTLS & 35 tables PASS",
+      beforeSrc: "47-m58-live-mysql84-tls-mtls-g06-qualification-and-owned-gateway/steps/01-m58-47-01-ux11-clean-integrity-facade-zero-raw-iso.png",
+      afterSrc: "47-m58-live-mysql84-tls-mtls-g06-qualification-and-owned-gateway/steps/02-m58-47-02-cold-restart-integrity-dark-obsidian.png",
+    },
+    {
       id: "m58-oidc-affectation-vs-admin-3-workspaces",
       title: "M58 Live OIDC PKCE S256 (affectation seul) ↔ Admin 3 Espaces (0 Fuite Finance C)",
       beforeLabel: "Marc (Entreprise B · affectation seul, 0 groups) — RH & R&D uniquement, Finance C invisible",
@@ -478,7 +502,7 @@ function writeOfflineShowcaseHtml(demos, reels) {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ai-guard — Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v6 (Mandat 58)</title>
+<title>ai-guard — Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v7 (Mandat 58)</title>
 <style>
   :root {
     --bg: #090b10; --surface: #111520; --surface-2: #171d2c; --border: #252f44;
@@ -559,7 +583,7 @@ function writeOfflineShowcaseHtml(demos, reels) {
   <div class="brand">
     <span class="pill">OVPT · ai-guard</span>
     <div>
-      <h1 style="font-size:17px">Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v6 (Mandat 58)</h1>
+      <h1 style="font-size:17px">Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v7 (Mandat 58)</h1>
       <div class="muted" style="font-size:12px">100 % hors-ligne · 5 Reels xfade · Comparateur Avant/Après (${comparePairs.length} paires) · Storyboard · WebVTT FR/EN · B1..B6 · Zéro mock · Zéro secret · v0.0.1</div>
     </div>
   </div>
@@ -998,14 +1022,17 @@ function main() {
   const master = buildCinemaReel(demos, {
     key: "__master__",
     prefix: "00-ai-guard-master-showcase",
-    badge: "MASTER REEL 26ch",
-    title: "ai-guard — Master Product Showcase 2026 (26 Chapitres · Crossfade 1080p)",
+    badge: "MASTER REEL 29ch",
+    title: "ai-guard — Master Product Showcase 2026 (29 Chapitres · Crossfade 1080p)",
     description:
-      "Bande-annonce complète des 26 capacités phares d’ai-guard : Boucle Complète M58 Vagues 1 & 2 (OIDC PKCE S256 live groups vs affectation + 0 fuite Finance C + Deny-Wins JWT vivant, OpenAI Opt-In SSRF + 18 CONNECT / 40 Authority + Store15 1-octet tamper, Egress 16 règles manuel, Éphémères 6 étapes & Ateliers RH/R&D, Kill-Switch double session Proxy WS B coupé / D vivant, 3 checkpoints SQLite/MySQL), Workspaces Métier (data_workspace_id), Proxy Zero-Trust 403, Quotas, Prise en main 5 min, GuardPort v1.1, Warm-Pool G10, Playbook SOC, Chaos Offline, Dark/EN WCAG & Red-Team Live.",
-    thumb: "45-m58-live-oidc-pkce-groups-vs-affectation-and-deny-wins/thumbnail.png",
+      "Bande-annonce complète des 29 capacités phares d’ai-guard : Boucle Complète M58 Vagues 1, 2 & 3 (Qualification physique G06 MySQL 8.4 TLS/mTLS 4/4 + 35 tables, Moteur Jev réel TypeSafe + crash SIGKILL + rafale G10 100+1 + refus Docker bridge, Confinement noyau Podman ro/net-none + audit WCAG 2.2 AA 9 vues, OIDC PKCE S256 live groups vs affectation + 0 fuite Finance C + Deny-Wins JWT vivant, OpenAI Opt-In SSRF + 18 CONNECT / 40 Authority + Store15 1-octet tamper, Egress 16 règles manuel, Éphémères 6 étapes & Ateliers RH/R&D, Kill-Switch double session Proxy WS B coupé / D vivant).",
+    thumb: "48-m58-live-jev-typesafe-sigkill-crash-recovery-and-g10-100-burst/thumbnail.png",
     writeYoutubeDesc: true,
     segments: [
-      { slug: "45-m58-live-oidc-pkce-groups-vs-affectation-and-deny-wins", start: 2, dur: 9, label: "NOUVEAU M58 V2 — OIDC PKCE S256 Live (affectation sans groups), 0 Fuite C & Deny-Wins", labelEn: "NEW M58 W2 — Live OIDC PKCE S256 (affectation w/o groups), 0 Leak C & Deny-Wins" },
+      { slug: "47-m58-live-mysql84-tls-mtls-g06-qualification-and-owned-gateway", start: 1, dur: 8, label: "NOUVEAU M58 V3 — Qualification Physique G06 MySQL 8.4 TLS/mTLS (4/4 Suites + 35 Tables) & UX-11", labelEn: "NEW M58 W3 — Live G06 MySQL 8.4 TLS/mTLS Qualification (4/4 Suites + 35 Tables) & UX-11" },
+      { slug: "48-m58-live-jev-typesafe-sigkill-crash-recovery-and-g10-100-burst", start: 1, dur: 9, label: "NOUVEAU M58 V3 — Jev Réel (TypeSafe), Crash Brutal SIGKILL, Rafale G10 100+1 & Refus Docker Bridge", labelEn: "NEW M58 W3 — Real TypeSafe Jev, Live SIGKILL Recovery, G10 100+1 Burst & Docker Bridge Refusal" },
+      { slug: "49-m58-live-podman-confinement-network-none-ro-rootfs-and-9view-a11y", start: 1, dur: 9, label: "NOUVEAU M58 V3 — Confinement Noyau Podman (ro / --network none) & Audit WCAG 2.2 AA 9/9 Vues", labelEn: "NEW M58 W3 — Real Podman Kernel Confinement (ro / --network none) & 9-View WCAG 2.2 AA Audit" },
+      { slug: "45-m58-live-oidc-pkce-groups-vs-affectation-and-deny-wins", start: 2, dur: 9, label: "M58 V2 — OIDC PKCE S256 Live (affectation sans groups), 0 Fuite C & Deny-Wins", labelEn: "M58 W2 — Live OIDC PKCE S256 (affectation w/o groups), 0 Leak C & Deny-Wins" },
       { slug: "46-m58-live-egress-connect-bypass-openai-optin-and-store15-tamper", start: 2, dur: 9, label: "NOUVEAU M58 V2 — OpenAI Opt-In SSRF, 18 CONNECT / 40 Authority, UX-07 & Tamper Store15 1 Octet", labelEn: "NEW M58 W2 — OpenAI Opt-In SSRF, 18 CONNECT / 40 Authority, UX-07 & Store15 1-Byte Tamper" },
       { slug: "42-m58-manual-egress-quotas-guardport-and-oidc-groups-vs-affectation", start: 2, dur: 9, label: "M58 — Egress 16 Règles Manuel, Quotas Workspace, GuardPort & OIDC groups/affectation", labelEn: "M58 — Manual 16-Rule Egress, Workspace Quotas, GuardPort & OIDC groups/affectation" },
       { slug: "43-m58-fluid-ephemeral-and-persistent-workspaces-ws-rh-vs-ws-rd-2-sessions", start: 1, dur: 10, label: "NOUVEAU M58 — Boucle 6 Étapes Éphémères & Ateliers Persistants RH vs R&D (2 Sessions + F5)", labelEn: "NEW M58 — 6-Stage Ephemeral & Persistent RH vs R&D Workspaces (2 Sessions + F5)" },
@@ -1116,7 +1143,7 @@ function main() {
   const reels = [master, dataWorkspacesReel, teaser, security, incidentArch].filter(Boolean);
   writeOfflineShowcaseHtml(demos, reels);
   console.log(
-    `[generate-showcase] PASS — showcase.html v6 (${demos.length} demos) + ` +
+    `[generate-showcase] PASS — showcase.html v7 (${demos.length} demos) + ` +
       reels.map((r) => `${r.filename} (${r.durationSec}s, ${r.sizeKb} Kio, ${r.chapters.length} ch)`).join(" + "),
   );
 }

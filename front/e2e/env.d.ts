@@ -103,7 +103,14 @@ declare module "node:child_process" {
   export function spawnSync(
     command: string,
     args: readonly string[],
-    options?: { encoding: "utf8"; maxBuffer?: number; timeout?: number },
+    options?: {
+      encoding?: "utf8";
+      input?: string;
+      cwd?: string;
+      env?: NodeJS.ProcessEnv;
+      maxBuffer?: number;
+      timeout?: number;
+    },
   ): { status: number | null; stdout: string | null; stderr: string | null };
   export function execFileSync(
     file: string,

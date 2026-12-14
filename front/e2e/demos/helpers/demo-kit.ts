@@ -1039,6 +1039,10 @@ export interface NativePersistentStack {
   /** Read-only SQLite probe of a private store under the stack root (`aifm` or `persistent-sessions`). */
   sqliteQuery: (store: "aifm" | "persistent-sessions", sql: string) => Array<Record<string, unknown>>;
   restartGateway: () => Promise<void>;
+  /** Sends a real ungraceful SIGKILL (kill -9) to the live gateway process for crash-recovery testing. */
+  sigkillGateway: () => Promise<void>;
+  /** Cold-starts the gateway process back onto the exact same Store15/SQLite data after a SIGKILL. */
+  startGateway: () => Promise<void>;
   /** Stops dashboard & gateway cleanly while keeping files intact for offline CLI probes (`audit-backup create/verify`). */
   stopControlOnly: () => Promise<void>;
   stop: () => Promise<void>;
@@ -1814,6 +1818,10 @@ export async function startNativePersistentDemoStack(opts: {
   tenantId?: string;
   deploymentMode?: "local_compose" | "enterprise" | "kubernetes";
   enableOpenAiAssistant?: boolean;
+  /** Enables real TypeSafe Jev (`https://api.typesafe.ai/v1/systemone`, `jev-latest`) from `.env`'s `JEV_API_KEY` (0600 temp file, registered in zero-secret scanner). */
+  enableRealJev?: boolean;
+  /** Overrides `warm_pool.max_virgin_pods` (default 4; set 100 for live G10 100-reservation burst proofs). */
+  warmPoolMaxVirginPods?: number;
   enableGuardV1?: boolean;
   enableAifmMode2?: boolean;
   /** Starts a real loopback HMAC-verifying Unleash Workspace UI + RFC 6455 WebSocket upstream for `/ui-proxy/workspaces/*` live browser proofs. */
@@ -2298,7 +2306,7 @@ export async function startNativePersistentDemoStack(opts: {
           warm_pool: {
             schema_version: "ai-guard.warm-pool-config.v1",
             enabled: true,
-            max_virgin_pods: 4,
+            max_virgin_pods: opts.warmPoolMaxVirginPods ?? 4,
             virgin_pod_ttl_ms: 300000,
             target_admission_latency_ms: 3000,
           },
@@ -2397,14 +2405,15 @@ export async function startNativePersistentDemoStack(opts: {
     };
   }
 
-  // Optional real OpenAI key file (0600 on APFS, deleted on stop)
+  // Optional real OpenAI & TypeSafe Jev key files (0600 on APFS, registered in zero-secret scanner, deleted on stop)
   let openaiKeyFile: string | null = null;
-  if (opts.enableOpenAiAssistant) {
+  let jevKeyFile: string | null = null;
+  if (opts.enableOpenAiAssistant || opts.enableRealJev) {
     const dotenvPath = join(repoRoot, ".env");
     if (existsSync(dotenvPath)) {
       for (const line of readFileSync(dotenvPath, "utf8").split(/\r?\n/)) {
         const trimmed = line.trim();
-        if (trimmed.startsWith("OPENAI_API_KEY=")) {
+        if (opts.enableOpenAiAssistant && trimmed.startsWith("OPENAI_API_KEY=")) {
           const val = trimmed.slice("OPENAI_API_KEY=".length).trim().replace(/^["']|["']$/g, "");
           if (val) {
             scanSecrets.push(val);
@@ -2413,7 +2422,19 @@ export async function startNativePersistentDemoStack(opts: {
             chmodSync(openaiKeyFile, 0o600);
           }
         }
+        if (opts.enableRealJev && trimmed.startsWith("JEV_API_KEY=")) {
+          const val = trimmed.slice("JEV_API_KEY=".length).trim().replace(/^["']|["']$/g, "");
+          if (val) {
+            scanSecrets.push(val);
+            jevKeyFile = join(canonicalRoot, "jev.key");
+            writeFileSync(jevKeyFile, val, "utf8");
+            chmodSync(jevKeyFile, 0o600);
+          }
+        }
       }
+    }
+    if (opts.enableRealJev && !jevKeyFile) {
+      throw new Error("enableRealJev requires JEV_API_KEY in .env");
     }
   }
 
@@ -2447,8 +2468,20 @@ export async function startNativePersistentDemoStack(opts: {
       initDoc.tenants_file,
       "--policy",
       policyCopy,
-      "--jev-backend",
-      "rust-rules",
+      ...(jevKeyFile
+        ? [
+            "--jev-backend",
+            "typesafe",
+            "--jev-url",
+            "https://api.typesafe.ai/v1/systemone",
+            "--jev-model",
+            "jev-latest",
+            "--jev-key-file",
+            jevKeyFile,
+            "--jev-min-confidence",
+            "0.85",
+          ]
+        : ["--jev-backend", "rust-rules"]),
       "--persistent-sessions-dir",
       psDir,
       "--persistent-sessions-engine",
@@ -2601,6 +2634,19 @@ export async function startNativePersistentDemoStack(opts: {
     restartGateway: async () => {
       await killProc(gwProc);
       gwProc = null;
+      await launchGateway();
+    },
+    sigkillGateway: async () => {
+      const proc = gwProc;
+      gwProc = null;
+      if (!proc || proc.exitCode !== null) return;
+      await new Promise<void>((res) => {
+        proc.once("exit", () => res());
+        proc.kill("SIGKILL");
+        setTimeout(() => res(), 3000);
+      });
+    },
+    startGateway: async () => {
       await launchGateway();
     },
     stopControlOnly: async () => {
