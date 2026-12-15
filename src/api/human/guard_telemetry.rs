@@ -228,7 +228,7 @@ pub(super) async fn approval_decide(
                 .as_ref()
                 .ok_or_else(human_sources::unavailable)?;
             let source = owned_context_source(&state, &proof, &tenant)?;
-            owned.verify_writer_generation(source, tenant.store.sqlite_api()?)?;
+            owned.verify_business_writer_generation(source, tenant.store.sqlite_api()?)?;
             Ok(())
         },
     )

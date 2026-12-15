@@ -1550,6 +1550,19 @@ impl OwnedHumanGateway {
         self.check()
     }
 
+    /// Pre-body readiness check for an owned SQLite business writer (such as
+    /// GuardPort approval decisions that commit under `StoreOperationClass::Business`):
+    /// verifies gateway health, read-epoch availability (with bounded retry behind
+    /// active identity-authority writers), and live discovery generation without
+    /// acquiring an exclusive write epoch or starving concurrent UI reads with `GateBusy`.
+    pub(super) fn verify_business_writer_generation(
+        &self,
+        index: usize,
+        store: &Store,
+    ) -> ApiResult<()> {
+        self.read_for_writer(index, store, |_| Ok(()))
+    }
+
     #[cfg(test)]
     pub(super) fn force_stale_generation_for_test(&self, index: usize) {
         if let Some(slot) = self.discovery_generations.get(index) {
