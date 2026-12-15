@@ -272,6 +272,7 @@ test.describe("Demo 44 (M58-3) — Kill-Switch Chirurgical Double Proxy UI Live 
         await demo.pause(1200);
         await page.getByTestId("pw-data-workspace-kill-switch-btn").click();
         await expect(page.getByTestId("dws-kill-dialog")).toBeVisible();
+        await expect(page.getByTestId("dws-kill-remove-volumes")).not.toBeChecked();
         await page
           .getByTestId("dws-kill-reason-input")
           .fill("Compromission suspectée sur RH (ws-rh) — coupure immédiate B sans impacter R&D (ws-rd)");

@@ -229,7 +229,7 @@ test("le registre E2E interactive-coverage.json est synchronisé avec les specs 
     const match = /\[data-testid="([^"]+)"\]/.exec(ctrl.selector);
     if (match?.[1]) {
       const testId = match[1];
-      const prefix = testId.replace(/-(administration|personal|overview|sessions|approvals|egress|journal|memberships|usage|configuration|7d|active|all|destroyed)$/, "-");
+      const prefix = testId.replace(/-(administration|personal|overview|sessions|approvals|egress|journal|memberships|usage|configuration|1h|24h|7d|active|all|destroyed|\d+)$/, "-");
       const foundExact = allSrcText.includes(`"${testId}"`) || allSrcText.includes(`\`${testId}\``);
       const foundDynamic = allSrcText.includes(`\`${prefix}\${`);
       assert.ok(
@@ -364,4 +364,36 @@ test("UX-16/17 (Modern Web Guidance): Top-Layer popover=manual Toast + focus res
     0,
     "PersistentSessionWizardModal must report launch errors inline inside <dialog>",
   );
+});
+
+test("UX-18/19 (M74): localized FR modal control errors (audit_unavailable) & canonical OVPT §0 dark palette tokens", async () => {
+  const { translateControlMessage } = await import("../src/human-messages.ts");
+  const frAuditMsg = translateControlMessage("Persistent session store or audit is unavailable.", "audit_unavailable");
+  assert.ok(
+    /audit|stockage/i.test(frAuditMsg) && !/^Persistent session store/i.test(frAuditMsg),
+    `expected French translation for persistent-session audit outage, got: ${frAuditMsg}`,
+  );
+
+  for (const rel of [
+    "components/PersistentSessionWizardModal.tsx",
+    "components/EgressPolicyWizardModal.tsx",
+    "components/ActionSimulatorModal.tsx",
+  ]) {
+    const src = readFileSync(join(frontRoot, "src", rel), "utf8");
+    assert.match(src, /translateControlError/, `${rel} must localize control-plane errors in FR`);
+  }
+
+  const cssSrc = readFileSync(join(frontRoot, "src", "styles", "app.css"), "utf8");
+  // Light mode canonical OVPT §0
+  assert.match(cssSrc, /--bg:\s*#fafaf8;/i);
+  assert.match(cssSrc, /--nav-bg:\s*#161714;/i);
+  assert.match(cssSrc, /--accent:\s*#e2f471;/i);
+  // Dark mode canonical OVPT §0 (warm charcoal #151713 / #1c1f19 / #272b23 / #393a34 / #f2f4eb / #8a8aff)
+  const darkBlock = cssSrc.slice(cssSrc.indexOf(':root[data-theme="dark"]'));
+  assert.match(darkBlock, /--bg:\s*#151713;/i);
+  assert.match(darkBlock, /--surface:\s*#1c1f19;/i);
+  assert.match(darkBlock, /--bg-subtle:\s*#272b23;/i);
+  assert.match(darkBlock, /--border:\s*#393a34;/i);
+  assert.match(darkBlock, /--ink:\s*#f2f4eb;/i);
+  assert.match(darkBlock, /--focus-ring:\s*#8a8aff;/i);
 });

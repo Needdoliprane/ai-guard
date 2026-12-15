@@ -31,6 +31,17 @@ function findFfprobe() {
   return "ffprobe";
 }
 
+function parseFrameRate(raw) {
+  if (!raw) return 0;
+  const parts = String(raw).split("/");
+  if (parts.length === 2) {
+    const num = Number(parts[0]);
+    const den = Number(parts[1]);
+    return den > 0 ? num / den : 0;
+  }
+  return Number(raw) || 0;
+}
+
 function ffprobeVideo(videoPath) {
   const raw = execFileSync(
     findFfprobe(),
@@ -40,7 +51,7 @@ function ffprobeVideo(videoPath) {
       "-select_streams",
       "v:0",
       "-show_entries",
-      "stream=width,height,codec_name,pix_fmt,r_frame_rate",
+      "stream=width,height,codec_name,pix_fmt,avg_frame_rate,r_frame_rate",
       "-show_entries",
       "format=duration",
       "-of",
@@ -55,21 +66,48 @@ function ffprobeVideo(videoPath) {
   const height = Number(s.height ?? 0);
   const codec = String(s.codec_name ?? "");
   const pixFmt = String(s.pix_fmt ?? "");
+  const avgFrameRate = String(s.avg_frame_rate ?? s.r_frame_rate ?? "");
+  const fps = parseFrameRate(avgFrameRate);
   const duration = Number(parsed.format?.duration ?? 0);
-  const ok = width === 1920 && height === 1080 && codec === "h264" && pixFmt === "yuv420p" && duration >= 5;
-  return { width, height, codec, pixFmt, duration, ok };
+  const ok =
+    width === 1920 &&
+    height === 1080 &&
+    codec === "h264" &&
+    pixFmt === "yuv420p" &&
+    fps >= 29 &&
+    fps <= 31 &&
+    duration > 10;
+  return { width, height, codec, pixFmt, avgFrameRate, fps, duration, ok };
+}
+
+function scanResidualWebm(dir) {
+  const hits = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      hits.push(...scanResidualWebm(full));
+    } else if (entry.name.endsWith(".webm")) {
+      hits.push(full);
+    }
+  }
+  return hits;
 }
 
 function parseSummary(dirPath, slug) {
   const summaryPath = join(dirPath, "summary.md");
   const videoPath = join(dirPath, "demo.mp4");
   const stepsDir = join(dirPath, "steps");
-  if (!existsSync(summaryPath) || !existsSync(videoPath)) return null;
+  if (!existsSync(summaryPath) || !existsSync(videoPath)) {
+    throw new Error(`INCOMPLETE DEMO FOLDER (missing demo.mp4 or summary.md): ${dirPath}`);
+  }
 
   const raw = readFileSync(summaryPath, "utf8");
   const title = (raw.match(/^#\s+(.+)$/m)?.[1] || slug).trim();
   const promise = (raw.match(/-\s+\*\*Promesse cliente\*\*\s*:\s*(.+)$/m)?.[1] || "—").trim();
   const mode = (raw.match(/-\s+\*\*Mode de déploiement\*\*\s*:\s*(.+)$/m)?.[1] || "—").trim();
+  const gitSha = (raw.match(/-\s+\*\*SHA Git\*\*\s*:\s*`([^`]+)`/m)?.[1] || "—").trim();
+  const recordedAt = (raw.match(/-\s+\*\*Date d[’']enregistrement\*\*\s*:\s*`([^`]+)`/m)?.[1] || "—").trim();
+  const replayCmd = (raw.match(/-\s+\*\*Commande de rejeu\*\*\s*:\s*`([^`]+)`/m)?.[1] || `cd front && npx playwright test --config=playwright.demos.config.ts e2e/demos/${slug}.spec.ts`).trim();
   const videoSizeKb = Math.round(statSync(videoPath).size / 1024);
   const stepCount = existsSync(stepsDir)
     ? readdirSync(stepsDir).filter((f) => f.endsWith(".png")).length
@@ -78,15 +116,16 @@ function parseSummary(dirPath, slug) {
   const videoInfo = ffprobeVideo(videoPath);
   if (!videoInfo.ok) {
     throw new Error(
-      `FFPROBE GATE FAILED on ${videoPath}: ${videoInfo.width}x${videoInfo.height} ${videoInfo.codec} ${videoInfo.pixFmt} ${videoInfo.duration}s`,
+      `FFPROBE GATE FAILED on ${videoPath}: ${videoInfo.width}x${videoInfo.height} ${videoInfo.codec} ${videoInfo.pixFmt} ${videoInfo.avgFrameRate} ${videoInfo.duration}s`,
     );
   }
   const hasThumb = existsSync(join(dirPath, "thumbnail.png"));
   const hasChapters = existsSync(join(dirPath, "chapters.txt"));
   const hasYtDesc = existsSync(join(dirPath, "youtube-description.md"));
-  if (!hasThumb || !hasChapters || !hasYtDesc) {
+  const hasProbes = existsSync(join(dirPath, "backend-probes.json"));
+  if (!hasThumb || !hasChapters || !hasYtDesc || !hasProbes || stepCount === 0) {
     throw new Error(
-      `YOUTUBE KIT INCOMPLETE in ${dirPath}: thumb=${hasThumb} chapters=${hasChapters} desc=${hasYtDesc}`,
+      `YOUTUBE KIT INCOMPLETE in ${dirPath}: thumb=${hasThumb} chapters=${hasChapters} desc=${hasYtDesc} probes=${hasProbes} steps=${stepCount}`,
     );
   }
 
@@ -156,6 +195,9 @@ function parseSummary(dirPath, slug) {
     title,
     promise,
     mode,
+    gitSha,
+    recordedAt,
+    replayCmd,
     videoSizeKb,
     videoInfo,
     stepCount,
@@ -180,10 +222,24 @@ function main() {
   if (!existsSync(DEMO_ROOT)) {
     throw new Error(`Demo root directory not found: ${DEMO_ROOT}`);
   }
-  const entries = readdirSync(DEMO_ROOT, { withFileTypes: true })
-    .filter((d) => d.isDirectory())
+  const residualWebm = scanResidualWebm(DEMO_ROOT);
+  if (residualWebm.length > 0) {
+    throw new Error(`RESIDUAL WEBM GATE FAILED (${residualWebm.length} files): ${residualWebm.slice(0, 5).join(", ")}`);
+  }
+  const dirEntries = readdirSync(DEMO_ROOT, { withFileTypes: true }).filter((d) => d.isDirectory());
+  const timestampedParasites = dirEntries.filter((d) => /202\d-\d{2}-\d{2}T/.test(d.name));
+  if (timestampedParasites.length > 0) {
+    throw new Error(
+      `PARASITE TIMESTAMPED DIRS GATE FAILED: ${timestampedParasites.map((d) => d.name).join(", ")}`,
+    );
+  }
+  const entries = dirEntries
     .map((d) => parseSummary(join(DEMO_ROOT, d.name), d.name))
     .filter(Boolean);
+  const failedOracle = entries.filter((e) => !e.oraclePass);
+  if (failedOracle.length > 0) {
+    throw new Error(`ORACLE GATE FAILED on: ${failedOracle.map((e) => e.slug).join(", ")}`);
+  }
 
   const levels = entries
     .filter((e) => e.slug.startsWith("level-"))
@@ -195,14 +251,16 @@ function main() {
   const totalSteps = entries.reduce((sum, e) => sum + e.stepCount, 0);
   const totalMb = (entries.reduce((sum, e) => sum + e.videoSizeKb, 0) / 1024).toFixed(1);
   const totalSec = entries.reduce((sum, e) => sum + e.videoInfo.duration, 0);
+  const distinctShas = [...new Set(entries.map((e) => e.gitSha).filter((s) => s && s !== "—"))];
 
   const lines = [
     "# Bibliothèque de Démos Vidéo Full HD 1080p YouTube & Qualification — `ai-guard`",
     "",
     `- **Dernière mise à jour (UTC)** : \`${new Date().toISOString()}\``,
+    `- **SHA Git campagne** : ${distinctShas.length > 0 ? distinctShas.map((s) => `\`${s.slice(0, 12)}\``).join(", ") : "`—`"}`,
     `- **Catalogue** : **${levels.length} paliers progressifs** (Niveau 1 → Niveau 4 « Config de l’Enfer ») + **${features.length} démonstrations fonctionnelles** = **${entries.length} vidéos Full HD 1080p** (\`${totalMb} Mio\`, \`${Math.round(totalSec)} s\` cumulées, \`${totalSteps}\` captures PNG)`,
-    "- **Qualité YouTube vérifiée `ffprobe`** : **`1920×1080`**, H.264 High (`CRF 18`, `30 fps`, `yuv420p`, `+faststart`), vitesse humaine (`slowMo: 600ms`, pauses lisibles, curseur visuel), déjà authentifié (zéro écran de login), `0` erreur JS/CSP, `0` secret",
-    "- **Zéro-Triche & Honnêteté** : configurations clés saisies à la main à l'écran et/ou via assistant IA Opt-in (zéro pré-injection cachée, zéro mock backend)",
+    "- **Qualité YouTube vérifiée `ffprobe`** : **`1920×1080`**, H.264 High (`CRF 18`, `30 fps`, `yuv420p`, `+faststart`, durée `> 10 s`), vitesse humaine (`slowMo: 600ms`, pauses lisibles, curseur visuel), déjà authentifié (zéro écran de login), `0` erreur JS/CSP, `0` secret",
+    "- **Zéro-Triche & Honnêteté** : configurations clés saisies à la main à l'écran et/ou via assistant IA Opt-in (zéro pré-injection cachée, zéro mock backend, zéro vidéo recyclée)",
     "- **Pipeline reproductible en 1 commande** : `cd front && npm run demos:full`",
     ...(existsSync(join(DEMO_ROOT, "00-ai-guard-master-showcase-1080p.mp4"))
       ? [
@@ -230,38 +288,38 @@ function main() {
         ]
       : []),
     ...(existsSync(join(DEMO_ROOT, "showcase.html"))
-      ? ["- **Portail Studio Cinéma & Preuves Hors-Ligne v9 (Mandat 58)** : [showcase.html](./showcase.html) (lecteur 1080p + sous-titres WebVTT FR/EN, 5 Reels `xfade` dont Master `35 ch`, comparateur Avant/Après interactif 20 paires, Storyboard Filmstrip cliquable, téléchargement preuves, lightbox clavier, vitesse `0.75×..2×`, matrice `F01..F38 × B1..B6` & sondes Quadruple-Oracle)"]
+      ? ["- **Portail Studio Cinéma & Preuves Hors-Ligne v10 (Mandat 74)** : [showcase.html](./showcase.html) (lecteur 1080p + sous-titres WebVTT FR/EN, 5 Reels `xfade`, comparateur Avant/Après interactif, Storyboard Filmstrip cliquable, téléchargement preuves, lightbox clavier, vitesse `0.75×..2×`, matrice `F01..F39 × B1..B6` & sondes Quadruple-Oracle)"]
       : []),
-    "- **Matrices & Audits (v3 `B1..B6`)** : [functional-matrix.md](./functional-matrix.md) ([JSON](./functional-matrix.json)) · [ux-friction-log.md](./ux-friction-log.md) · [buttons-coverage.md](./buttons-coverage.md) · [deployments-matrix.md](./deployments-matrix.md) · [visual-ux-audit.md](./visual-ux-audit.md) · [resilience-report.md](./resilience-report.md)",
+    "- **8 Fichiers Maîtres & Audits (v3 `B1..B6`)** : [gaps-audit.md](./gaps-audit.md) · [functional-matrix.md](./functional-matrix.md) ([JSON](./functional-matrix.json)) · [buttons-coverage.md](./buttons-coverage.md) · [deployments-matrix.md](./deployments-matrix.md) · [resilience-report.md](./resilience-report.md) · [ux-friction-log.md](./ux-friction-log.md) · [visual-ux-audit.md](./visual-ux-audit.md)",
     "",
     "---",
     "",
     "## Parcours progressif de prise en main & montée en charge (4 paliers)",
     "",
-    "| Palier | Titre | Promesse démontrée | Format 1080p | Étapes | Quadruple-Oracle | Kit YouTube & Résumé |",
-    "|---|---|---|---|---:|---|---|",
+    "| Palier | Titre | Durée & `ffprobe` | SHA Git | Date (UTC) | Statut & Oracle | Kit YouTube & Rejeu |",
+    "|---|---|---|---|---|---|---|",
     ...levels.map(
       (e) =>
-        `| \`${e.slug}\` | **${e.title}** | ${e.promise} | \`1920×1080\` · ${Math.round(e.videoInfo.duration)}s | ${e.stepCount} PNG | ${e.oracle} | [demo.mp4](./${e.slug}/demo.mp4) (${e.videoSizeKb} Kio) · [thumb](./${e.slug}/thumbnail.png) · [chapitres](./${e.slug}/chapters.txt) · [SRT FR](./${e.slug}/subtitles.fr.srt) · [SRT EN](./${e.slug}/subtitles.en.srt) · [summary.md](./${e.slug}/summary.md) |`,
+        `| \`${e.slug}\` | **${e.title}** | \`${e.videoInfo.width}×${e.videoInfo.height} ${e.videoInfo.codec} ${e.videoInfo.pixFmt} ${Math.round(e.videoInfo.fps)}fps\` · ${e.videoInfo.duration.toFixed(1)}s | \`${e.gitSha.slice(0, 9)}\` | \`${e.recordedAt.slice(0, 19)}Z\` | ${e.oracle} | [demo.mp4](./${e.slug}/demo.mp4) (${e.videoSizeKb} Kio) · [thumb](./${e.slug}/thumbnail.png) · [chapitres](./${e.slug}/chapters.txt) · [SRT FR](./${e.slug}/subtitles.fr.srt) · [summary.md](./${e.slug}/summary.md) · \`${e.replayCmd}\` |`,
     ),
     "",
     "---",
     "",
     "## Catalogue complet des fonctionnalités & promesses clientes",
     "",
-    "| # | Démonstration | Promesse cliente | Format 1080p | Étapes | Quadruple-Oracle | Kit YouTube & Résumé |",
-    "|---|---|---|---|---:|---|---|",
+    "| # | Slug & Titre | Durée & `ffprobe` | SHA Git | Date (UTC) | Statut & Oracle | Kit YouTube & Rejeu |",
+    "|---|---|---|---|---|---|---|",
     ...features.map(
       (e, idx) =>
-        `| ${String(idx + 1).padStart(2, "0")} | **${e.title}** | ${e.promise} | \`1920×1080\` · ${Math.round(e.videoInfo.duration)}s | ${e.stepCount} PNG | ${e.oracle} | [demo.mp4](./${e.slug}/demo.mp4) (${e.videoSizeKb} Kio) · [thumb](./${e.slug}/thumbnail.png) · [chapitres](./${e.slug}/chapters.txt) · [SRT FR](./${e.slug}/subtitles.fr.srt) · [SRT EN](./${e.slug}/subtitles.en.srt) · [summary.md](./${e.slug}/summary.md) |`,
+        `| ${String(idx + 1).padStart(2, "0")} | \`${e.slug}\` — **${e.title}** | \`${e.videoInfo.width}×${e.videoInfo.height} ${e.videoInfo.codec} ${e.videoInfo.pixFmt} ${Math.round(e.videoInfo.fps)}fps\` · ${e.videoInfo.duration.toFixed(1)}s | \`${e.gitSha.slice(0, 9)}\` | \`${e.recordedAt.slice(0, 19)}Z\` | ${e.oracle} | [demo.mp4](./${e.slug}/demo.mp4) (${e.videoSizeKb} Kio) · [thumb](./${e.slug}/thumbnail.png) · [chapitres](./${e.slug}/chapters.txt) · [SRT FR](./${e.slug}/subtitles.fr.srt) · [summary.md](./${e.slug}/summary.md) · \`${e.replayCmd}\` |`,
     ),
     "",
     "---",
     "",
     "## Audit Zéro-Secret & `ffprobe` automatisés",
     "",
-    `- **Vidéos vérifiées \`ffprobe\`** : \`${entries.length}/${entries.length}\` conformes (\`1920×1080\`, \`h264\`, \`yuv420p\`, \`+faststart\`)`,
-    `- **Documents vérifiés Zéro-Secret** : \`${entries.length}\` lots complets (\`summary.md\`, \`backend-probes.json\`, \`chapters.txt\`, \`subtitles.fr.srt\`, \`subtitles.en.srt\`, \`youtube-description.md\`) + \`INDEX.md\` + matrices`,
+    `- **Vidéos vérifiées \`ffprobe\`** : \`${entries.length}/${entries.length}\` conformes (\`1920×1080\`, \`h264\`, \`yuv420p\`, \`30 fps\`, \`+faststart\`, durée \`> 10 s\`, \`0\` \`.webm\`, \`0\` dossier horodaté)`,
+    `- **Documents vérifiés Zéro-Secret** : \`${entries.length}\` lots complets (\`summary.md\`, \`backend-probes.json\`, \`chapters.txt\`, \`subtitles.fr.srt\`, \`subtitles.en.srt\`, \`youtube-description.md\`) + \`INDEX.md\` + \`gaps-audit.md\` + matrices`,
     "- **Résultat** : **PASS (`0` clé API, `0` mot de passe, `0` clé privée)**",
     "",
   ];
@@ -280,6 +338,7 @@ function main() {
     ...entries.map((e) => ({ path: e.ytDescPath, text: e.ytDescRaw })),
   ];
   for (const extraName of [
+    "gaps-audit.md",
     "buttons-coverage.md",
     "deployments-matrix.md",
     "visual-ux-audit.md",

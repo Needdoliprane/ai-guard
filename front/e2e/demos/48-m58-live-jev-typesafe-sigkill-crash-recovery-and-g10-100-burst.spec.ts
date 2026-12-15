@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { openLocalTokenDemoSession, startNativePersistentDemoStack } from "./helpers/demo-kit.ts";
+import { openLocalTokenDemoSession, resolveSharedRepoFile, startNativePersistentDemoStack } from "./helpers/demo-kit.ts";
 import { loginViaLocalToken } from "../helpers/live-stack.ts";
 
 test.describe("Demo 48 (M58 Wave 3) — Moteur Jev Réel (api.typesafe.ai), SIGKILL (kill -9) Crash-Recovery, Rafale G10 100+1 Live & Docker Bridge Refusal", () => {
@@ -234,7 +234,7 @@ test.describe("Demo 48 (M58 Wave 3) — Moteur Jev Réel (api.typesafe.ai), SIGK
         "Real TypeSafe Jev live E2E (api.typesafe.ai/v1/systemone, returned model recorded, 0 leak in Store15) + live Docker daemon bridge refusal PASS",
         () => {
           const jevTmpKey = join(stack.canonicalRoot, "jev-test.key");
-          const dotenv = readFileSync(join(repoRoot, ".env"), "utf8");
+          const dotenv = readFileSync(resolveSharedRepoFile(".env") ?? join(repoRoot, ".env"), "utf8");
           let jevVal = "";
           for (const line of dotenv.split(/\r?\n/)) {
             if (line.trim().startsWith("JEV_API_KEY=")) {

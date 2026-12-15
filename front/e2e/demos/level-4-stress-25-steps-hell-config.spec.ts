@@ -4,6 +4,7 @@ import https from "node:https";
 import { resolve } from "node:path";
 import {
   openLocalTokenDemoSession,
+  resolveSharedRepoFile,
   startNativePersistentDemoStack,
 } from "./helpers/demo-kit.ts";
 import { waitForJsonResponse } from "../helpers/live-stack.ts";
@@ -14,7 +15,7 @@ import { waitForJsonResponse } from "../helpers/live-stack.ts";
  * Never logs, prints, or returns the API key.
  */
 async function verifyRealAnthropicHaikuBounded(): Promise<{ ok: boolean; model: string; verdict: string }> {
-  const dotenvPath = resolve(process.cwd(), "..", ".env");
+  const dotenvPath = resolveSharedRepoFile(".env") ?? resolve(process.cwd(), "..", ".env");
   let apiKey = process.env.ANTHROPIC_API_KEY || "";
   if (!apiKey && existsSync(dotenvPath)) {
     for (const line of readFileSync(dotenvPath, "utf8").split(/\r?\n/)) {

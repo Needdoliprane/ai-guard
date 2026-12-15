@@ -58,46 +58,46 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #0b0b0b;
-  --bg-subtle: #121212;
-  --surface: #141414;
-  --surface-raised: #1b1b1b;
-  --surface-hover: #212121;
-  --ink: #f2f1e9;
-  --ink-secondary: #b9b8b0;
-  --ink-muted: #8b8a83;
-  --border: #262626;
-  --border-strong: #3a3a3a;
+  --bg: #151713;
+  --bg-subtle: #272b23;
+  --surface: #1c1f19;
+  --surface-raised: #20211e;
+  --surface-hover: #272b23;
+  --ink: #f2f4eb;
+  --ink-secondary: #cfd4c6;
+  --ink-muted: #b9bfaf;
+  --border: #393a34;
+  --border-strong: #53554b;
   --nav-bg: #111111;
   --nav-surface: #1d1d1d;
-  --nav-ink: #f2f1e9;
-  --nav-muted: #9b9a93;
+  --nav-ink: #f2f4eb;
+  --nav-muted: #b9bfaf;
   --nav-border: #242424;
   --accent: #e2f471;
-  --accent-hover: #ecfa8e;
-  --accent-ink: #141705;
-  --primary: #f2f1e9;
+  --accent-hover: #efffa1;
+  --accent-ink: #171b07;
+  --primary: #f2f4eb;
   --primary-hover: #ffffff;
   --primary-ink: #111111;
-  --focus-ring: #a6a6ff;
+  --focus-ring: #8a8aff;
 
   --emerald-bg: #052e20;
-  --emerald-ink: #6ee7b7;
+  --emerald-ink: #7ed7ae;
   --emerald-border: #065f46;
   --emerald-solid: #34d399;
 
   --rose-bg: #350b16;
-  --rose-ink: #fda4af;
+  --rose-ink: #ffa0ad;
   --rose-border: #881337;
   --rose-solid: #fb7185;
 
-  --amber-bg: #331e05;
-  --amber-ink: #fcd34d;
+  --amber-bg: #3b2906;
+  --amber-ink: #edc66b;
   --amber-border: #78350f;
   --amber-solid: #f59e0b;
 
-  --indigo-bg: #171b3d;
-  --indigo-ink: #a5b4fc;
+  --indigo-bg: #1e1b4b;
+  --indigo-ink: #c7d2fe;
   --indigo-border: #312e81;
   --indigo-solid: #818cf8;
 

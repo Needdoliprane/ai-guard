@@ -1,4 +1,5 @@
 import { expect, type Page, type Response, type Route, type TestInfo } from "@playwright/test";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -6,7 +7,17 @@ export const LIVE_BASE_URL = process.env.AI_GUARD_BASE_URL || "https://127.0.0.1
 
 function lookupQuickTestLocalAccount(username: string): string | null {
   try {
-    const quickTestPath = resolve(process.cwd(), "..", "QUICK_TEST.local.md");
+    let quickTestPath = resolve(process.cwd(), "..", "QUICK_TEST.local.md");
+    if (!existsSync(quickTestPath)) {
+      const commonDir = execFileSync("git", ["rev-parse", "--git-common-dir"], {
+        cwd: resolve(process.cwd(), ".."),
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      if (commonDir) {
+        quickTestPath = resolve(resolve(process.cwd(), ".."), commonDir, "..", "QUICK_TEST.local.md");
+      }
+    }
     if (!existsSync(quickTestPath)) return null;
     const raw = readFileSync(quickTestPath, "utf8");
     const header = "## 2. Comptes de test — Docker Compose Local";
