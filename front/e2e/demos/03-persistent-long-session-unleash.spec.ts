@@ -175,7 +175,10 @@ test.describe("Demo 03 — Session longue persistante & Workspace Unleash via pr
       await page.getByTestId("switch-context-administration").click();
       await page.getByTestId("nav-sessions").click();
       await expect(page.getByTestId(`pw-row-${wsId}`)).toBeVisible({ timeout: 15_000 });
-      await expect(page.getByTestId(`pw-open-ui-${wsId}`)).toHaveAttribute("href", `/ui-proxy/workspaces/${wsId}`);
+      await expect(page.getByTestId(`pw-open-ui-${wsId}`)).toHaveAttribute(
+        "href",
+        new RegExp(`^https?://localhost:\\d+/ui-proxy/workspaces/${wsId}$`),
+      );
       await page.getByTestId(`pw-inspect-${wsId}`).click();
       await expect(page.getByTestId("pw-inspection-drawer")).toBeVisible();
       await demo.pause(1300);

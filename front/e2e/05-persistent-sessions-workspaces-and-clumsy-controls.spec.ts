@@ -77,7 +77,10 @@ test.describe("Persistent Sessions, Mode 2 Unleash Workspaces & Clumsy-User Sess
       await expect(page.getByTestId(`pw-row-${wsId}`)).toBeVisible();
       const openUiLink = page.getByTestId(`pw-open-ui-${wsId}`);
       await expect(openUiLink).toBeVisible();
-      await expect(openUiLink).toHaveAttribute("href", `/ui-proxy/workspaces/${wsId}`);
+      await expect(openUiLink).toHaveAttribute(
+        "href",
+        new RegExp(`^https?://localhost:\\d+/ui-proxy/workspaces/${wsId}$`),
+      );
 
       // Open structured inspection drawer on Persistent Workspace
       await page.getByTestId(`pw-inspect-${wsId}`).click();
