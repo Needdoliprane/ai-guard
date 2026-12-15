@@ -127,8 +127,8 @@ export function PersistentSessionWizardModal({
       onLaunched(record);
     } catch (err) {
       const msg = err instanceof Error ? err.message : t("unavailable");
+      // UX-17: Surface modal errors inline via role="alert" inside <dialog> (never behind inert backdrop).
       setError(msg);
-      toast.error(msg);
     } finally {
       launchingRef.current = false;
       setLaunching(false);
@@ -370,7 +370,11 @@ export function PersistentSessionWizardModal({
             </div>
 
             {error ? (
-              <div role="alert" className="rounded-xl border border-[var(--rose-border)] bg-[var(--rose-bg)] px-3.5 py-2.5 text-xs text-[var(--rose-ink)]">
+              <div
+                role="alert"
+                data-testid="ps-wizard-inline-error"
+                className="rounded-xl border border-[var(--rose-border)] bg-[var(--rose-bg)] px-3.5 py-2.5 text-xs text-[var(--rose-ink)]"
+              >
                 {error}
               </div>
             ) : null}

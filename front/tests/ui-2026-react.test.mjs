@@ -338,3 +338,30 @@ test("UX-13/14/15: stale-while-revalidate SessionsView, context/locale-safe Toas
   assert.match(apiSrc, /#abortUnwindGraceMs\s*=\s*300/);
   assert.match(apiSrc, /#abortTimers/);
 });
+
+test("UX-16/17 (Modern Web Guidance): Top-Layer popover=manual Toast + focus restore & inline role=alert inside modal <dialog> wizards", () => {
+  const toastSrc = readFileSync(join(frontRoot, "src", "ui", "Toast.tsx"), "utf8");
+  assert.match(toastSrc, /popover="manual"/);
+  assert.match(toastSrc, /showPopover/);
+  assert.match(toastSrc, /priorFocusRef/);
+
+  const cssSrc = readFileSync(join(frontRoot, "src", "styles", "app.css"), "utf8");
+  assert.match(cssSrc, /\.ag-toast-region\[popover\]/);
+  assert.match(cssSrc, /:popover-open/);
+
+  const egressWiz = readFileSync(join(frontRoot, "src", "components", "EgressPolicyWizardModal.tsx"), "utf8");
+  assert.match(egressWiz, /data-testid="egress-wizard-inline-error"/);
+  assert.equal(
+    (egressWiz.match(/toast\.error\(/g) ?? []).length,
+    0,
+    "EgressPolicyWizardModal must report modal errors inline (never via toast behind inert <dialog> backdrop)",
+  );
+
+  const psWiz = readFileSync(join(frontRoot, "src", "components", "PersistentSessionWizardModal.tsx"), "utf8");
+  assert.match(psWiz, /data-testid="ps-wizard-inline-error"/);
+  assert.equal(
+    (psWiz.match(/toast\.error\(/g) ?? []).length,
+    0,
+    "PersistentSessionWizardModal must report launch errors inline inside <dialog>",
+  );
+});

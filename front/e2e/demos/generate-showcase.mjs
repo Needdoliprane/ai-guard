@@ -374,6 +374,30 @@ function writeOfflineShowcaseHtml(demos, reels) {
   const validReels = reels.filter(Boolean);
   const comparePairs = [
     {
+      id: "m58-audit-outage-503-vs-emergency-revoke-recovered",
+      title: "M58 V5 Panne d’Audit Live (503 + UX-17 Inline) ↔ Révocation d’Urgence (`audit: unavailable`) & Reprise",
+      beforeLabel: "Sous panne SQLite (BEGIN EXCLUSIVE) — Lancement bloqué 503 & alerte inline UX-17 dans <dialog>",
+      afterLabel: "Arrêt d’urgence réussi (0 Podman résiduel, audit=unavailable), Top-Layer UX-16 & reprise Store15 Obsidian",
+      beforeSrc: "53-m58-live-audit-outage-fail-closed-and-emergency-revocation-recovery/steps/02-m58-53-02-audit-outage-503-blocks-launch-inline-alert.png",
+      afterSrc: "53-m58-live-audit-outage-fail-closed-and-emergency-revocation-recovery/steps/03-m58-53-03-emergency-revoke-killed-podman-and-audit-recovered.png",
+    },
+    {
+      id: "m58-egress-active-vs-revoked-2sessions-http-relay",
+      title: "M58 V5 Relais `http-relay` Isolé & Révocation Egress 2 Sessions : Actif ↔ Refus par Défaut",
+      beforeLabel: "Session 2 — Politique Egress active (api.github.com, crates.io) & relais http-relay isolé",
+      afterLabel: "Session 2 après révocation — Retour immédiat au refus par défaut (0 destination active)",
+      beforeSrc: "54-m58-live-real-egress-connect-proxy-tcp-ssrf-bypass-and-revocation/steps/session2-egress-active.png",
+      afterSrc: "54-m58-live-real-egress-connect-proxy-tcp-ssrf-bypass-and-revocation/steps/session2-egress-revoked.png",
+    },
+    {
+      id: "m58-broker-retention-light-vs-en-obsidian-hardened",
+      title: "M58 V5 Broker IPC, Export Filtré, `audit-retention`/`audit-backup` & BUG-SIGKILL-03/04 : FR ↔ EN Obsidian",
+      beforeLabel: "Store15 & CLI rétention/backup vérifiés en mode Clair FR",
+      afterLabel: "Parité EN + Mode Sombre Obsidian — Tous les stores SQLite durcis 0600 atomique + O_NOFOLLOW",
+      beforeSrc: "55-m58-live-owned-broker-full3-workspace-export-and-audit-retention-backup/steps/02-m58-55-02-retention-backup-and-store15-integrity-verified.png",
+      afterSrc: "55-m58-live-owned-broker-full3-workspace-export-and-audit-retention-backup/steps/03-m58-55-03-en-obsidian-dark-hardening-complete.png",
+    },
+    {
       id: "m58-ed25519-sealed-vs-obsidian-journal",
       title: "M58 V4 Checkpoints Signés Ed25519 (Tamper Refusé) & Seatbelt macOS : Store15 ↔ Journal Obsidian",
       beforeLabel: "Store15 scellé Ed25519 (verify-audit PASS, falsification 1 car. & ré-hachage refusés)",
@@ -526,7 +550,7 @@ function writeOfflineShowcaseHtml(demos, reels) {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ai-guard — Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v8 (Mandat 58)</title>
+<title>ai-guard — Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v9 (Mandat 58)</title>
 <style>
   :root {
     --bg: #090b10; --surface: #111520; --surface-2: #171d2c; --border: #252f44;
@@ -607,7 +631,7 @@ function writeOfflineShowcaseHtml(demos, reels) {
   <div class="brand">
     <span class="pill">OVPT · ai-guard</span>
     <div>
-      <h1 style="font-size:17px">Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v8 (Mandat 58)</h1>
+      <h1 style="font-size:17px">Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v9 (Mandat 58)</h1>
       <div class="muted" style="font-size:12px">100 % hors-ligne · 5 Reels xfade · Comparateur Avant/Après (${comparePairs.length} paires) · Storyboard · WebVTT FR/EN · B1..B6 · Zéro mock · Zéro secret · v0.0.1</div>
     </div>
   </div>
@@ -1046,14 +1070,17 @@ function main() {
   const master = buildCinemaReel(demos, {
     key: "__master__",
     prefix: "00-ai-guard-master-showcase",
-    badge: "MASTER REEL 32ch",
-    title: "ai-guard — Master Product Showcase 2026 (32 Chapitres · Crossfade 1080p)",
+    badge: "MASTER REEL 35ch",
+    title: "ai-guard — Master Product Showcase 2026 (35 Chapitres · Crossfade 1080p)",
     description:
-      "Bande-annonce complète des 32 capacités phares d’ai-guard : Boucle Complète M58 Vagues 1 à 4 (Checkpoints signés Ed25519 & macOS Seatbelt local-pro, Isolation bi-tenant Astérive A vs Béryl B + stress 9 vues UX-13/14/15 0×429, Matrice Chaos 32-threads M55 + FD exhaustion + BUG-SIGKILL-02 atomique, Qualification physique G06 MySQL 8.4.13 TLS/mTLS, Jev réel jev-1.14.0 + crash SIGKILL + G10 100+1, Confinement Podman + WCAG 2.2 AA 9 vues, OIDC PKCE S256 live groups vs affectation + Deny-Wins JWT vivant, OpenAI Opt-In SSRF + Store15 1-octet tamper, Kill-Switch double proxy WS).",
-    thumb: "50-m58-live-ed25519-signed-checkpoints-tamper-and-macos-seatbelt-local-pro/thumbnail.png",
+      "Bande-annonce complète des 35 capacités phares d’ai-guard : Boucle Complète M58 Vagues 1 à 5 (Panne d’audit live 503 fail-closed + exception révocation d’urgence Podman audit:unavailable + Top-Layer popover=manual UX-16/17, Relais http-relay isolé + matrice CONNECT/Authority/Witness + révocation Egress 2 sessions, Broker IPC + export workspace filtré + audit-retention/audit-backup + BUG-SIGKILL-03/04 & BUG-SEC-BACKUP-01, Checkpoints Ed25519 & macOS Seatbelt, Isolation bi-tenant Astérive vs Béryl + stress 9 vues 0×429, Matrice Chaos 32-threads M55 + BUG-SIGKILL-02, Qualification G06 MySQL 8.4 TLS/mTLS, Jev réel + SIGKILL + G10 100+1, Podman noyau + WCAG 9 vues, OIDC PKCE S256 + Deny-Wins, OpenAI Opt-In + Store15 tamper, Kill-Switch double proxy WS).",
+    thumb: "53-m58-live-audit-outage-fail-closed-and-emergency-revocation-recovery/thumbnail.png",
     writeYoutubeDesc: true,
     segments: [
-      { slug: "50-m58-live-ed25519-signed-checkpoints-tamper-and-macos-seatbelt-local-pro", start: 1, dur: 8, label: "NOUVEAU M58 V4 — Checkpoints Signés Ed25519 (Tamper Refusé) & Seatbelt macOS (local-pro)", labelEn: "NEW M58 W4 — Live Ed25519 Signed Checkpoints (Tamper Refused) & macOS Seatbelt (local-pro)" },
+      { slug: "53-m58-live-audit-outage-fail-closed-and-emergency-revocation-recovery", start: 1, dur: 9, label: "NOUVEAU M58 V5 — Panne d’Audit Live (503), Révocation d’Urgence (audit:unavailable) & Top-Layer UX-16/17", labelEn: "NEW M58 W5 — Live Audit Outage (503), Emergency Revocation (audit:unavailable) & Top-Layer UX-16/17" },
+      { slug: "54-m58-live-real-egress-connect-proxy-tcp-ssrf-bypass-and-revocation", start: 1, dur: 8, label: "NOUVEAU M58 V5 — Relais HTTP Isolé (http-relay), Matrice CONNECT/Authority/Witness & Révocation 2 Sessions", labelEn: "NEW M58 W5 — Isolated http-relay, CONNECT/Authority/Witness Matrix & Dual-Session Egress Revocation" },
+      { slug: "55-m58-live-owned-broker-full3-workspace-export-and-audit-retention-backup", start: 1, dur: 8, label: "NOUVEAU M58 V5 — Broker IPC, Export Filtré, audit-retention/backup & BUG-SIGKILL-03/04 + BACKUP-01", labelEn: "NEW M58 W5 — Broker IPC, Filtered Export, audit-retention/backup & BUG-SIGKILL-03/04 + BACKUP-01" },
+      { slug: "50-m58-live-ed25519-signed-checkpoints-tamper-and-macos-seatbelt-local-pro", start: 1, dur: 8, label: "M58 V4 — Checkpoints Signés Ed25519 (Tamper Refusé) & Seatbelt macOS (local-pro)", labelEn: "M58 W4 — Live Ed25519 Signed Checkpoints (Tamper Refused) & macOS Seatbelt (local-pro)" },
       { slug: "51-m58-live-multi-tenant-a-vs-b-isolation-cross-tenant-403-and-ux13-14-15", start: 1, dur: 9, label: "NOUVEAU M58 V4 — Isolation Live Bi-Tenant (Astérive A vs Béryl B · 403) & Stress 9 Vues UX-13/14/15", labelEn: "NEW M58 W4 — Live Dual-Tenant Isolation (Astérive A vs Béryl B · 403) & 9-View Stress UX-13/14/15" },
       { slug: "52-m58-live-chaos-32thread-m55-adversarial-fd-exhaustion-and-aifm-atomic-open", start: 1, dur: 8, label: "NOUVEAU M58 V4 — Chaos 32-Threads M55 (500 SSRF / 200 JCS), FD Exhaustion & BUG-SIGKILL-02", labelEn: "NEW M58 W4 — 32-Thread Chaos M55 (500 SSRF / 200 JCS), FD Exhaustion & BUG-SIGKILL-02" },
       { slug: "47-m58-live-mysql84-tls-mtls-g06-qualification-and-owned-gateway", start: 1, dur: 8, label: "M58 V3 — Qualification Physique G06 MySQL 8.4.13 TLS/mTLS (4/4 Suites + 35 Tables) & UX-11", labelEn: "M58 W3 — Live G06 MySQL 8.4.13 TLS/mTLS Qualification (4/4 Suites + 35 Tables) & UX-11" },
@@ -1170,7 +1197,7 @@ function main() {
   const reels = [master, dataWorkspacesReel, teaser, security, incidentArch].filter(Boolean);
   writeOfflineShowcaseHtml(demos, reels);
   console.log(
-    `[generate-showcase] PASS — showcase.html v8 (${demos.length} demos) + ` +
+    `[generate-showcase] PASS — showcase.html v9 (${demos.length} demos) + ` +
       reels.map((r) => `${r.filename} (${r.durationSec}s, ${r.sizeKb} Kio, ${r.chapters.length} ch)`).join(" + "),
   );
 }
