@@ -38,6 +38,21 @@ coordinator**, and **single-writer warm-recovery** tiers, with zero unverified c
   `spec.holderIdentity` via CAS and removes `--ready-file` so the warm standby takes over on
   its next poll (~2 s). On hard crash (`SIGKILL`/node loss), the Lease expires in `<= 15 s`.
 
+- **Monotonic Lease fencing before every Pod mutation (`ASTRA-121`)**: lease expiry and renewal
+  deadlines are computed from the monotonic clock sampled **before** each Lease request. Both
+  the stateless loop and the durable `--state-dir` callbacks re-verify namespace authority,
+  shutdown state, and active monotonic lease ownership immediately before every Pod `POST` or
+  `DELETE`, proactively renewing during long cycles and stepping down to `standby` on expiry,
+  `409 Conflict`, or transition change. *Honest limit*: a local monotonic check cannot make a
+  Lease check and a remote Kubernetes API Pod write globally atomic; an in-flight `POST` whose
+  response is lost surfaces `EffectUncertain` and suspends further mutations until inventory is
+  reconciled under a valid lease.
+- **Durable `--state-dir` occupancy reconciliation (`ASTRA-125`)**: when `--state-dir` is enabled,
+  each reconciliation cycle fetches the live cluster warm-pool Pod UIDs (failing closed on
+  partial lists or duplicate UIDs), deduplicates them against SQLite active/pending allocations,
+  and caps replenishment by `max_ready.saturating_sub(occupied)` without adopting unverified
+  pre-restart Pods into the virgin queue.
+
 The controller clears the marker on startup. Both probes require a marker updated in the last 120 seconds. Lease observations keep standby replicas ready, and verified work refreshes the marker during long reconciliation cycles.
 
 ## 3. `gateway` Storage Modes & Honest Single-Owner Boundary

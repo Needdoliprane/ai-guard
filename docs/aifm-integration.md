@@ -85,7 +85,7 @@ All **35** endpoints below (**10** core `AIFM-023` + **8** `ADR 0011` suspend/re
 | 12 | `POST /mission-operations/{operation_id}/resume` | `mission_operator` | `ai-guard.mission-resume-request.v1` -> `ai-guard.mission-observation.v1` | `202`, `200` (replay), `400`, `403`, `404`, `409`, `503` |
 | 13 | `GET /warm-pool/status` | `read`, `mission_operator` | (none) -> `WarmPoolStatusSnapshotV1` | `200`, `400`, `403`, `503` |
 | 14 | `POST /warm-pool/virgin-pods` | `mission_operator` | `VirginPodCandidateV1` -> `{ pod_uid, state }` | `201`, `400`, `403`, `409`, `429`, `503` |
-| 15 | `POST /warm-pool/claim` | `mission_operator` | `AttemptBindingV1` -> `WarmPoolClaimReceiptV1` | `200`, `400`, `403`, `404`, `409`, `503` |
+| 15 | `POST /warm-pool/claim` | `mission_operator` | `AttemptBindingV1` (optional `data_workspace_id` + `X-AIGuard-Data-Workspace-Id`, required when `require_data_workspace = true`) -> `WarmPoolClaimReceiptV1` | `200`, `400`, `403`, `404`, `409`, `503` |
 | 16 | `POST /warm-pool/pods/{pod_uid}/terminate` | `mission_operator` | `WarmPoolTerminateRequestV1` -> `{ pod_uid, state, destroyed_confirmed }` | `200`, `400`, `403`, `404`, `409`, `503` |
 | 17 | `POST /egress/browser-evaluate` | `mission_operator` | `BrowserEgressEvaluateRequestV1` -> `BrowserEgressDecisionV1` | `200`, `400`, `403`, `503` |
 | 18 | `POST /egress/c12-evaluate` | `mission_operator` | `C12EgressEvaluateRequestV1` -> `BrowserEgressDecisionV1` | `200`, `400`, `403`, `503` |

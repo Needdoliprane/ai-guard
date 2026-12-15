@@ -33,9 +33,9 @@ use crate::{
             workspace_workload_name,
         },
         store::{
-            ActivatePolicyOutcome, AifmStore, AifmStoreError, MissionOperationRow,
-            PutPolicyRevisionOutcome, ReconciledMissionUpdate, RecordMutationOutcome,
-            ReserveMissionOutcome,
+            ActivatePolicyOutcome, AifmStore, AifmStoreError, BeginJobCreateOutcome,
+            MissionCreatePhaseV1, MissionOperationRow, PutPolicyRevisionOutcome,
+            ReconciledMissionUpdate, RecordMutationOutcome, ReserveMissionOutcome,
         },
         warm_pool::{
             AttemptBindingV1, PodClaimReceiptV1, PodUidV1, TerminationReasonV1,
@@ -3049,14 +3049,26 @@ impl AifmService {
             ));
         }
 
-        // 11-002: When an exact operation_id replay finds job_uid == None (prior
-        // CREATE transiently failed/timed out), probe K8s first:
+        // 11-002 + ASTRA-008: When an exact operation_id replay finds job_uid == None
+        // (prior CREATE transiently failed/timed out), NEVER re-emit CREATE if revoked,
+        // cancelled, or removed; otherwise probe K8s first:
         // - Ok(Some(job)): reconcile existing Job without creating a duplicate.
-        // - Ok(None) (404): Job was never created -> re-emit create_job!
+        // - Ok(None) (404): Job was never created -> re-emit create_job (guarded by
+        //   atomic `begin_job_create_dispatch`).
+        let replay_scope_revoked = existing.revoked_at.is_some()
+            || self.store.is_tenant_revoked(self.tenant_id)?
+            || self.store.is_mission_revoked(existing.mission_id)?
+            || existing.data_workspace_id.is_some_and(|dws_id| {
+                self.store
+                    .is_data_workspace_revoked(self.tenant_id, dws_id)
+                    .unwrap_or(true)
+            });
         if existing.job_uid.is_none()
             && !existing.terminal
             && !existing.cancel_requested
             && !existing.remove_requested
+            && !replay_scope_revoked
+            && existing.create_phase != MissionCreatePhaseV1::AbortedBeforeCreate
         {
             self.invalidate_k8s_read_cache(&existing.job_name);
             let observed = self
@@ -3243,29 +3255,27 @@ impl AifmService {
             worker_launch,
         };
 
-        // Pre-dispatch revocation/cancellation guard: abort without creating a K8s Job
-        // if a concurrent cancel/remove/kill-switch committed after reservation.
-        if self.store.is_tenant_revoked(self.tenant_id)?
-            || self.store.is_mission_revoked(reserved.mission_id)?
-            || reserved.data_workspace_id.is_some_and(|dws_id| {
-                self.store
-                    .is_data_workspace_revoked(self.tenant_id, dws_id)
-                    .unwrap_or(true)
-            })
-            || self
-                .store
-                .get_operation(self.installation_id, self.tenant_id, reserved.operation_id)?
-                .is_some_and(|current| {
-                    current.cancel_requested || current.remove_requested || current.terminal
-                })
-        {
-            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
-        }
+        // ASTRA-008: Atomic pre-dispatch arbitration under BEGIN IMMEDIATE (zero network
+        // I/O inside the transaction). If revocation/cancel/remove won first, finalize
+        // `AbortedBeforeCreate` without emitting CREATE; otherwise mark `InFlight` durably
+        // BEFORE sending CREATE so concurrent kill-switch/remove cannot free quota early.
+        let in_flight = match self.store.begin_job_create_dispatch(
+            reserved.operation_id,
+            self.installation_id,
+            self.tenant_id,
+            &identity.credential_id,
+            self.clock.now_unix(),
+        )? {
+            BeginJobCreateOutcome::AbortedBeforeCreate(_) => {
+                return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+            }
+            BeginJobCreateOutcome::Proceed(row) => row,
+        };
 
         match self.backend.create_job(&spec).await {
             Ok(observed_job) => {
-                let with_job = self.store.record_job_created(
-                    reserved.operation_id,
+                let mut with_job = self.store.record_job_created(
+                    in_flight.operation_id,
                     self.installation_id,
                     self.tenant_id,
                     &identity.credential_id,
@@ -3273,38 +3283,51 @@ impl AifmService {
                     &observed_job.resource_version,
                     self.clock.now_unix(),
                 )?;
-                // Post-create race guard: if a concurrent kill-switch or /cancel ran while
-                // `create_job` was in flight, immediately delete the newly created Job so no
-                // orphan Pod can survive for a revoked/cancelled mission.
+                // Post-create race guard: if a concurrent kill-switch (tenant, mission, or
+                // data workspace) or /cancel|/remove ran while `create_job` was in flight,
+                // immediately compensate by deleting the newly created Job by UID so no
+                // orphan Pod can survive. If compensation fails transiently, preserve
+                // `job_uid`, `cleanup_confirmed = false`, and `quota_held = true` in the
+                // pending kill-switch queue for restart reconciliation.
                 let raced_revoked = with_job.cancel_requested
                     || with_job.remove_requested
+                    || with_job.revoked_at.is_some()
                     || with_job.last_request_action == "suspend_for_approval"
                     || with_job.terminal
                     || self.store.is_mission_revoked(with_job.mission_id)?
-                    || self.store.is_tenant_revoked(self.tenant_id)?;
+                    || self.store.is_tenant_revoked(self.tenant_id)?
+                    || with_job.data_workspace_id.is_some_and(|dws_id| {
+                        self.store
+                            .is_data_workspace_revoked(self.tenant_id, dws_id)
+                            .unwrap_or(true)
+                    });
                 if raced_revoked {
                     self.invalidate_k8s_read_cache(&with_job.job_name);
                     if let Ok(DeleteJobOutcome::Deleted | DeleteJobOutcome::AlreadyAbsent) = self
                         .backend
                         .delete_job_with_uid(&with_job.job_name, &observed_job.job_uid)
                         .await
+                        && self
+                            .store
+                            .mark_delete_accepted(
+                                with_job.operation_id,
+                                self.installation_id,
+                                self.tenant_id,
+                                &identity.credential_id,
+                                self.clock.now_unix(),
+                            )
+                            .unwrap_or(false)
                     {
-                        let _ = self.store.mark_delete_accepted(
-                            with_job.operation_id,
-                            self.installation_id,
-                            self.tenant_id,
-                            &identity.credential_id,
-                            self.clock.now_unix(),
-                        );
+                        with_job.delete_accepted = true;
+                        let _ = self
+                            .reconcile(
+                                with_job,
+                                &identity.credential_id,
+                                MissionRequestPurpose::Mutation,
+                                false,
+                            )
+                            .await;
                     }
-                    let _ = self
-                        .reconcile(
-                            with_job,
-                            &identity.credential_id,
-                            MissionRequestPurpose::Mutation,
-                            false,
-                        )
-                        .await;
                     return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
                 }
                 let reconciled = self
@@ -3320,17 +3343,63 @@ impl AifmService {
             Err(KubernetesJobError::AlreadyExists) => {
                 let reconciled = self
                     .reconcile(
-                        reserved,
+                        in_flight,
                         &identity.credential_id,
                         MissionRequestPurpose::Mutation,
                         false,
                     )
                     .await?;
+                if let Some(mut current) = self.store.get_operation(
+                    self.installation_id,
+                    self.tenant_id,
+                    reserved.operation_id,
+                )? {
+                    let raced_revoked = current.cancel_requested
+                        || current.remove_requested
+                        || current.revoked_at.is_some()
+                        || current.terminal
+                        || self.store.is_mission_revoked(current.mission_id)?
+                        || self.store.is_tenant_revoked(self.tenant_id)?
+                        || current.data_workspace_id.is_some_and(|dws_id| {
+                            self.store
+                                .is_data_workspace_revoked(self.tenant_id, dws_id)
+                                .unwrap_or(true)
+                        });
+                    if raced_revoked && let Some(job_uid) = current.job_uid.clone() {
+                        self.invalidate_k8s_read_cache(&current.job_name);
+                        if let Ok(DeleteJobOutcome::Deleted | DeleteJobOutcome::AlreadyAbsent) =
+                            self.backend
+                                .delete_job_with_uid(&current.job_name, &job_uid)
+                                .await
+                            && self
+                                .store
+                                .mark_delete_accepted(
+                                    current.operation_id,
+                                    self.installation_id,
+                                    self.tenant_id,
+                                    &identity.credential_id,
+                                    self.clock.now_unix(),
+                                )
+                                .unwrap_or(false)
+                        {
+                            current.delete_accepted = true;
+                            let _ = self
+                                .reconcile(
+                                    current,
+                                    &identity.credential_id,
+                                    MissionRequestPurpose::Mutation,
+                                    false,
+                                )
+                                .await;
+                        }
+                        return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+                    }
+                }
                 Ok((StatusCode::ACCEPTED, reconciled))
             }
             Err(KubernetesJobError::SandboxNotQualified(_)) => {
                 self.fail_mission_before_create(
-                    &reserved,
+                    &in_flight,
                     &identity.credential_id,
                     "sandbox_not_qualified",
                 )?;
@@ -3338,7 +3407,7 @@ impl AifmService {
             }
             Err(KubernetesJobError::InvalidSpec(_)) => {
                 self.fail_mission_before_create(
-                    &reserved,
+                    &in_flight,
                     &identity.credential_id,
                     "invalid_job_spec",
                 )?;
@@ -3350,7 +3419,7 @@ impl AifmService {
                 // 11-002: Definitive K8s 4xx refusal during CREATE -> mark terminal
                 // `failed` and release held quota immediately so mission_id can be retried.
                 self.fail_mission_before_create(
-                    &reserved,
+                    &in_flight,
                     &identity.credential_id,
                     &format!("k8s_create_rejected_{status}"),
                 )?;
@@ -3361,10 +3430,24 @@ impl AifmService {
                 };
                 Err(AifmServiceError::new(code))
             }
+            Err(KubernetesJobError::Transport(KubernetesError::ApiRejected(_))) => {
+                // Explicit HTTP transient rejection (5xx/408/429) where Kubernetes rejected
+                // the CREATE request before admission: mark `ApiRejectedTransient` so an
+                // explicit operator `/remove` after confirmed 404 can still clear the row,
+                // while preserving retryable replay semantics.
+                let _ = self.store.mark_job_create_phase(
+                    in_flight.operation_id,
+                    self.installation_id,
+                    self.tenant_id,
+                    MissionCreatePhaseV1::ApiRejectedTransient,
+                    self.clock.now_unix(),
+                );
+                Err(AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))
+            }
             Err(_) => {
-                // Transient 5xx, 408, 429, lost CREATE response, or transport timeout:
-                // intention remains durably recorded with job_uid=None so exact
-                // operation_id replay either reconciles an existing Job or re-emits CREATE.
+                // Lost CREATE response or transport timeout: keep `create_phase = InFlight`
+                // and `quota_held = true` so neither kill-switch nor reconcile can declare
+                // absence until Kubernetes resolves or an operator reconciles.
                 Err(AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))
             }
         }
@@ -3377,6 +3460,13 @@ impl AifmService {
         reason: &str,
     ) -> std::result::Result<(), AifmServiceError> {
         let now = self.clock.now_unix();
+        self.store.mark_job_create_phase(
+            row.operation_id,
+            self.installation_id,
+            self.tenant_id,
+            MissionCreatePhaseV1::RejectedBeforeCreate,
+            now,
+        )?;
         self.store
             .apply_reconciled_observation(ReconciledMissionUpdate {
                 operation_id: row.operation_id,
@@ -4372,6 +4462,7 @@ impl AifmService {
         mission_ids.dedup();
         if let Some(wp) = self.warm_pool.get() {
             let now_ms = now.saturating_mul(1_000).max(1);
+            let _ = wp.terminate_pods_for_data_workspace(self.tenant_id, data_workspace_id, now_ms);
             for mid in &mission_ids {
                 let _ = wp.terminate_pods_for_mission(self.tenant_id, *mid, now_ms);
             }
@@ -4490,6 +4581,21 @@ impl AifmService {
             }
             self.invalidate_k8s_read_cache(&row.job_name);
             if row.job_uid.is_none() {
+                // ASTRA-008: If CREATE has never been dispatched yet (`NotSent`), atomically
+                // abort before send and release quota with zero Kubernetes calls.
+                if self
+                    .store
+                    .try_abort_unsent_operation_on_kill_switch(
+                        row.operation_id,
+                        self.installation_id,
+                        self.tenant_id,
+                        actor_id,
+                        self.clock.now_unix(),
+                    )?
+                    .is_some()
+                {
+                    continue;
+                }
                 match self
                     .backend
                     .get_job_for(MissionRequestPurpose::Mutation, &row.job_name)
@@ -4507,7 +4613,8 @@ impl AifmService {
                         )?;
                     }
                     Ok(None) => {
-                        // Explicit K8s 404 NotFound confirms no Job exists.
+                        // Explicit K8s 404 NotFound: only confirms absence if CREATE is NOT
+                        // currently in flight (`mark_delete_accepted` enforces this atomically).
                     }
                     Err(_) => {
                         // Never mark delete_accepted when K8s is unreachable!
@@ -4524,14 +4631,14 @@ impl AifmService {
                 {
                     Ok(DeleteJobOutcome::Deleted | DeleteJobOutcome::AlreadyAbsent) => {
                         report.deleted_job_names.push(row.job_name.clone());
-                        self.store.mark_delete_accepted(
+                        let accepted = self.store.mark_delete_accepted(
                             row.operation_id,
                             self.installation_id,
                             self.tenant_id,
                             actor_id,
                             self.clock.now_unix(),
                         )?;
-                        row.delete_accepted = true;
+                        row.delete_accepted = accepted;
                     }
                     Ok(DeleteJobOutcome::PreconditionConflict) => {
                         // Verify the original Job UID and all its owned Pods are actually gone
@@ -4557,14 +4664,14 @@ impl AifmService {
                             _ => false,
                         };
                         if orig_gone {
-                            self.store.mark_delete_accepted(
+                            let accepted = self.store.mark_delete_accepted(
                                 row.operation_id,
                                 self.installation_id,
                                 self.tenant_id,
                                 actor_id,
                                 self.clock.now_unix(),
                             )?;
-                            row.delete_accepted = true;
+                            row.delete_accepted = accepted;
                         } else {
                             report.cleanup_confirmed = false;
                             continue;
@@ -4576,13 +4683,19 @@ impl AifmService {
                     }
                 }
             } else {
-                self.store.mark_delete_accepted(
+                let accepted = self.store.mark_delete_accepted(
                     row.operation_id,
                     self.installation_id,
                     self.tenant_id,
                     actor_id,
                     self.clock.now_unix(),
                 )?;
+                if !accepted {
+                    // ASTRA-008: CREATE is still in flight / uncertain — keep quota held,
+                    // leave cleanup unconfirmed, and defer until CREATE resolves.
+                    report.cleanup_confirmed = false;
+                    continue;
+                }
                 row.delete_accepted = true;
             }
             match self
@@ -4667,9 +4780,20 @@ impl AifmService {
         if binding.tenant_id != self.tenant_id {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
+        if self.require_data_workspace() && binding.data_workspace_id.is_none() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
+        }
         let tenant_str = self.tenant_id.to_string();
         if self.store.is_tenant_revoked(self.tenant_id)?
             || self.store.is_mission_revoked(binding.mission_id)?
+            || binding.data_workspace_id.is_some_and(|dws_id| {
+                self.store
+                    .is_data_workspace_revoked(self.tenant_id, dws_id)
+                    .unwrap_or(true)
+                    || kill_switch
+                        .is_data_workspace_revoked(&tenant_str, dws_id)
+                        .is_some()
+            })
             || kill_switch.is_tenant_revoked(&tenant_str).is_some()
             || kill_switch
                 .is_mission_revoked(&tenant_str, binding.mission_id)
@@ -5396,6 +5520,11 @@ impl AifmService {
         let Some(job_uid) = row.job_uid.clone() else {
             if use_read_cache && !job_cache_hit {
                 self.store_k8s_read_cache(&row.job_name, now, observed_job.clone(), None);
+            }
+            // ASTRA-008: While CREATE is still in flight / uncertain with no observed UID,
+            // never finalize `Removed` or `Cancelled (resources_absent = true)` or release quota.
+            if row.create_phase == MissionCreatePhaseV1::InFlight {
+                return Ok(self.redact_observation(row.to_observation(now)));
             }
             // No Job exists in K8s.
             if row.remove_requested && row.delete_accepted {

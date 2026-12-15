@@ -1366,6 +1366,7 @@ fn m56_g10_100_durable_warm_pool_pods_and_cold_restart_persistence() {
         attempt_id: Uuid::new_v4(),
         generation: 1,
         mission_kind: agentsandbox::aifm::warm_pool::CloudMissionKindV1::WorkflowRun,
+        data_workspace_id: None,
     };
     let claimed = mgr
         .claim_virgin_pod(binding, 1_765_672_350_000, 1_765_672_350_100)

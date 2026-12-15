@@ -194,13 +194,44 @@ pub struct ObservedClusterPodV1 {
 /// 1. Validates config + fails closed on `RuntimeClass` (`gVisor`/`Kata`) & deny-all `NetworkPolicy`.
 /// 2. Evicts expired virgin Pods past `virgin_pod_ttl_ms` and triggers cluster deletion.
 /// 3. Destroys any Pods in `pending_destruction` (e.g. kill-switched or completed) and confirms destruction.
-/// 4. Replenishes the manager queue up to `min_ready`. Registration does not prove readiness.
+/// 4. Replenishes the manager queue up to `min_ready`, capped by `max_ready.saturating_sub(occupied)`
+///    where `occupied` deduplicates SQLite allocations and observed cluster Pods (`ASTRA-125`).
 pub fn reconcile_warm_pool_once<CreateFn, DeleteFn>(
     config: &WarmPoolControllerConfigV1,
     manager: &WarmPoolManager,
     runtime_class_present: bool,
     network_policy_verified: bool,
     now_ms: i64,
+    create_pod: CreateFn,
+    delete_pod: DeleteFn,
+) -> Result<ManagerReconcileReportV1, WarmPoolError>
+where
+    CreateFn: FnMut(&str, &Value) -> Result<ObservedClusterPodV1, WarmPoolError>,
+    DeleteFn: FnMut(&PodUidV1) -> Result<bool, WarmPoolError>,
+{
+    reconcile_warm_pool_once_with_inventory(
+        config,
+        manager,
+        runtime_class_present,
+        network_policy_verified,
+        now_ms,
+        None,
+        create_pod,
+        delete_pod,
+    )
+}
+
+/// ASTRA-125: Durable warm-pool reconciliation bounded by deduplicated cluster + SQLite
+/// occupancy so reopening `--state-dir` never exceeds `max_ready` while preserving an
+/// empty unverified `virgin_queue` on restart (`M56`).
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_warm_pool_once_with_inventory<CreateFn, DeleteFn>(
+    config: &WarmPoolControllerConfigV1,
+    manager: &WarmPoolManager,
+    runtime_class_present: bool,
+    network_policy_verified: bool,
+    now_ms: i64,
+    observed_cluster_pod_uids: Option<&std::collections::BTreeSet<PodUidV1>>,
     mut create_pod: CreateFn,
     mut delete_pod: DeleteFn,
 ) -> Result<ManagerReconcileReportV1, WarmPoolError>
@@ -223,9 +254,11 @@ where
     // 1. Evict expired virgin Pods and destroy them on the cluster.
     let expired = manager.recycle_expired_virgin_pods(now_ms)?;
     let mut expired_evicted = 0_usize;
+    let mut confirmed_deleted = std::collections::BTreeSet::new();
     for pod_uid in &expired {
         if delete_pod(pod_uid)? {
             manager.confirm_pod_destroyed(pod_uid, now_ms)?;
+            confirmed_deleted.insert(pod_uid.clone());
             expired_evicted += 1;
         }
     }
@@ -236,14 +269,27 @@ where
     for pod_uid in pending.iter().filter(|uid| !expired.contains(uid)) {
         if delete_pod(pod_uid)? {
             manager.confirm_pod_destroyed(pod_uid, now_ms)?;
+            confirmed_deleted.insert(pod_uid.clone());
             pending_destroyed += 1;
         }
     }
 
-    // 3. Replenish virgin Pods up to min_ready, bounded by max_ready.
+    // 3. Replenish virgin Pods up to min_ready, bounded by `max_ready - occupied`
+    //    where `occupied` is the deduplicated union of SQLite active/pending Pods and
+    //    observed cluster warm-pool Pods (excluding Pods confirmed absent in steps 1-2).
+    let mut occupied_uids = manager.active_or_pending_pod_uids()?;
+    if let Some(cluster_uids) = observed_cluster_pod_uids {
+        for uid in cluster_uids {
+            if !confirmed_deleted.contains(uid) {
+                occupied_uids.insert(uid.clone());
+            }
+        }
+    }
     let current_virgin = manager.virgin_pool_len()?;
-    let target = config.min_ready.min(config.max_ready);
-    let deficit = target.saturating_sub(current_virgin);
+    let deficit = config
+        .min_ready
+        .saturating_sub(current_virgin)
+        .min(config.max_ready.saturating_sub(occupied_uids.len()));
     let mut virgin_created = 0_usize;
     for _ in 0..deficit {
         let suffix = &Uuid::new_v4().simple().to_string()[..12];

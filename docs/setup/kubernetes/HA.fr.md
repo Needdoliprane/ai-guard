@@ -38,6 +38,23 @@ actif-passif par Lease** et **reprise à chaud mono-écrivain**, sans aucune pro
   `--ready-file` afin que le standby reprenne la main dès le sondage suivant (~2 s). En cas
   de crash brutal (`SIGKILL` ou perte de nœud), le Lease expire en **≤ 15 s**.
 
+- **Contrôle monotone du bail avant chaque mutation de Pod (`ASTRA-121`)** : les échéances
+  d'expiration et de renouvellement sont calculées à partir de l'horloge monotone relevée **avant**
+  chaque requête sur le `Lease`. La boucle sans état local comme les callbacks de la variante
+  durable `--state-dir` revérifient l'autorité du namespace, l'absence de demande d'arrêt et la
+  validité monotone du bail immédiatement avant chaque `POST` ou `DELETE` de Pod, renouvellent
+  proactivement pendant les cycles longs et basculent en veille (`standby`) dès qu'une
+  expiration, un `409 Conflict` ou un changement de transition survient. *Limite honnête* : le
+  contrôle local ne rend pas atomiques la lecture du `Lease` et l'écriture distante du Pod côté
+  API Kubernetes ; une création en vol dont la réponse est perdue retourne `EffectUncertain` et
+  suspend toute mutation supplémentaire jusqu'à réconciliation de l'inventaire sous un bail valide.
+- **Réconciliation d'occupation durable `--state-dir` (`ASTRA-125`)** : lorsque `--state-dir` est
+  activé, chaque cycle observe les UID réels des Pods warm-pool dans le namespace (fail-closed
+  sur liste partielle `metadata.continue` ou doublon d'UID), les déduplique avec les allocations
+  SQLite actives ou en attente et plafonne le réapprovisionnement par
+  `max_ready.saturating_sub(occupied)` sans réadmettre aveuglément un Pod antérieur dans la file
+  vierge.
+
 Le contrôleur efface le marqueur au démarrage. Les deux sondes exigent un marqueur actualisé dans les 120 dernières secondes. Les observations du bail maintiennent les réplicas passifs prêts. Les étapes de réconciliation vérifiées actualisent le marqueur pendant les cycles longs.
 
 ## 3. Modes de stockage `gateway` & Frontière honnête mono-propriétaire

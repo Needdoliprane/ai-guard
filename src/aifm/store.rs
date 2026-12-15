@@ -403,6 +403,58 @@ pub enum ActivatePolicyOutcome {
     },
 }
 
+/// Durable creation phase for an ephemeral mission Job (`ASTRA-008`).
+///
+/// Persisted atomically alongside `mission_operations` inside `BEGIN IMMEDIATE`
+/// transactions so a concurrent kill-switch or `/remove` never releases quota
+/// while a `create_job` call is in flight or has an uncertain outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissionCreatePhaseV1 {
+    /// Reservation committed; no Kubernetes Job CREATE has been dispatched yet.
+    NotSent,
+    /// Kubernetes Job CREATE is in flight or terminated with an uncertain transport outcome.
+    InFlight,
+    /// Kubernetes Job creation confirmed with an authoritative `job_uid`.
+    Created,
+    /// Kubernetes API explicitly returned a transient HTTP rejection (`408`/`429`/`5xx`).
+    ApiRejectedTransient,
+    /// Kubernetes or preflight definitively refused creation before any Job existed.
+    RejectedBeforeCreate,
+    /// Revocation or removal won the atomic race BEFORE any CREATE left the process.
+    AbortedBeforeCreate,
+}
+
+impl MissionCreatePhaseV1 {
+    const fn as_db(self) -> &'static str {
+        match self {
+            Self::NotSent => "create_not_sent",
+            Self::InFlight => "create_in_flight",
+            Self::Created => "create_confirmed",
+            Self::ApiRejectedTransient => "create_api_rejected_transient",
+            Self::RejectedBeforeCreate => "create_rejected_before_create",
+            Self::AbortedBeforeCreate => "create_aborted_before_send",
+        }
+    }
+
+    fn from_db(raw: &str) -> Option<Self> {
+        match raw {
+            "create_not_sent" => Some(Self::NotSent),
+            "create_in_flight" => Some(Self::InFlight),
+            "create_confirmed" => Some(Self::Created),
+            "create_api_rejected_transient" => Some(Self::ApiRejectedTransient),
+            "create_rejected_before_create" => Some(Self::RejectedBeforeCreate),
+            "create_aborted_before_send" => Some(Self::AbortedBeforeCreate),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum BeginJobCreateOutcome {
+    Proceed(MissionOperationRow),
+    AbortedBeforeCreate(MissionOperationRow),
+}
+
 #[derive(Clone, Debug)]
 pub struct MissionOperationRow {
     pub operation_id: Uuid,
@@ -447,6 +499,7 @@ pub struct MissionOperationRow {
     pub execution_mode: Option<String>,
     pub data_workspace_id: Option<Uuid>,
     pub data_workspace_slug: Option<String>,
+    pub create_phase: MissionCreatePhaseV1,
 }
 
 impl MissionOperationRow {
@@ -1653,9 +1706,12 @@ impl AifmStore {
         let existing =
             load_operation_tx(&tx, &operation_id.to_string())?.ok_or(AifmStoreError::NotFound)?;
         if existing.job_uid.as_deref() == Some(job_uid) {
+            upsert_create_phase_tx(&tx, operation_id, MissionCreatePhaseV1::Created, now_unix)?;
             tx.commit()
                 .map_err(|_| AifmStoreError::Unavailable("commit failed".into()))?;
-            return Ok(existing);
+            let mut unchanged = existing;
+            unchanged.create_phase = MissionCreatePhaseV1::Created;
+            return Ok(unchanged);
         }
         let audit_seq = append_audit_event_tx(
             &tx,
@@ -1689,12 +1745,287 @@ impl AifmStore {
             ],
         )
         .map_err(|_| AifmStoreError::Unavailable("update job_uid failed".into()))?;
+        upsert_create_phase_tx(&tx, operation_id, MissionCreatePhaseV1::Created, now_unix)?;
         let row =
             load_operation_tx(&tx, &operation_id.to_string())?.ok_or(AifmStoreError::NotFound)?;
         tx.commit()
             .map_err(|_| AifmStoreError::Unavailable("commit job observed failed".into()))?;
         self.record_audit_high_water(audit_seq);
         Ok(row)
+    }
+
+    /// ASTRA-008: Atomically arbitrate Kubernetes Job CREATE dispatch against concurrent
+    /// kill-switch, cancellation, or removal under `BEGIN IMMEDIATE` (zero network wait
+    /// inside the transaction).
+    ///
+    /// - If revocation/cancel/remove won BEFORE CREATE was sent, permanently records
+    ///   `AbortedBeforeCreate` and (for revocation/removal) finalizes `Removed` with quota
+    ///   released so zero CREATE ever leaves the process.
+    /// - Otherwise records `InFlight` durably before returning `Proceed` so concurrent
+    ///   kill-switch / removal / reconcile cannot release quota until CREATE resolves.
+    pub fn begin_job_create_dispatch(
+        &self,
+        operation_id: Uuid,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        actor_id: &str,
+        now_unix: i64,
+    ) -> Result<BeginJobCreateOutcome, AifmStoreError> {
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AifmStoreError::Unavailable("begin create dispatch tx failed".into()))?;
+        let existing =
+            load_operation_tx(&tx, &operation_id.to_string())?.ok_or(AifmStoreError::NotFound)?;
+        if existing.installation_id != installation_id || existing.tenant_id != tenant_id {
+            return Err(AifmStoreError::NotFound);
+        }
+
+        let scope_revoked = is_operation_scope_revoked_tx(&tx, &existing)?;
+        let blocked = scope_revoked
+            || existing.cancel_requested
+            || existing.remove_requested
+            || existing.revoked_at.is_some()
+            || existing.terminal
+            || existing.create_phase == MissionCreatePhaseV1::AbortedBeforeCreate;
+
+        if blocked {
+            let can_abort_unsent = existing.job_uid.is_none()
+                && !matches!(
+                    existing.create_phase,
+                    MissionCreatePhaseV1::InFlight | MissionCreatePhaseV1::Created
+                );
+            let mut high_water = 0_i64;
+            if can_abort_unsent {
+                upsert_create_phase_tx(
+                    &tx,
+                    operation_id,
+                    MissionCreatePhaseV1::AbortedBeforeCreate,
+                    now_unix,
+                )?;
+                if (existing.remove_requested || scope_revoked || existing.revoked_at.is_some())
+                    && !(existing.terminal
+                        && existing.cleanup_confirmed
+                        && existing.resources_absent
+                        && !existing.quota_held)
+                {
+                    let audit_seq = append_audit_event_tx(
+                        &tx,
+                        &self.redactor,
+                        installation_id,
+                        tenant_id,
+                        actor_id,
+                        "mission.removed",
+                        &json!({
+                            "operation_id": operation_id,
+                            "mission_id": existing.mission_id,
+                            "data_workspace_id": existing.data_workspace_id,
+                            "resources_absent": true,
+                            "aborted_before_create": true,
+                        }),
+                        now_unix,
+                    )
+                    .map_err(|_| {
+                        AifmStoreError::Unavailable(
+                            "append abort-before-create audit failed".into(),
+                        )
+                    })?;
+                    high_water = audit_seq;
+                    tx.execute(
+                        "UPDATE mission_operations
+                         SET state = 'removed',
+                             accepted = 0,
+                             remove_requested = 1,
+                             cancel_requested = 1,
+                             delete_accepted = 1,
+                             terminal = 1,
+                             terminal_reason = COALESCE(terminal_reason, 'aborted_before_create'),
+                             resources_absent = 1,
+                             cleanup_confirmed = 1,
+                             revocation_reason = COALESCE(revocation_reason, 'revoked_before_create'),
+                             revoked_at = COALESCE(revoked_at, ?1),
+                             quota_held = 0,
+                             observed_at = ?1,
+                             audit_seq = MAX(audit_seq, ?2)
+                         WHERE operation_id = ?3",
+                        params![now_unix, audit_seq, operation_id.to_string()],
+                    )
+                    .map_err(|_| {
+                        AifmStoreError::Unavailable("finalize abort-before-create failed".into())
+                    })?;
+                }
+            }
+            let updated = load_operation_tx(&tx, &operation_id.to_string())?
+                .ok_or(AifmStoreError::NotFound)?;
+            tx.commit().map_err(|_| {
+                AifmStoreError::Unavailable("commit abort-before-create failed".into())
+            })?;
+            if high_water > 0 {
+                self.record_audit_high_water(high_water);
+            }
+            return Ok(BeginJobCreateOutcome::AbortedBeforeCreate(updated));
+        }
+
+        let audit_seq = append_audit_event_tx(
+            &tx,
+            &self.redactor,
+            installation_id,
+            tenant_id,
+            actor_id,
+            "mission.job.create_in_flight",
+            &json!({
+                "operation_id": operation_id,
+                "mission_id": existing.mission_id,
+                "data_workspace_id": existing.data_workspace_id,
+                "job_name": existing.job_name,
+            }),
+            now_unix,
+        )
+        .map_err(|_| AifmStoreError::Unavailable("append create_in_flight audit failed".into()))?;
+        upsert_create_phase_tx(&tx, operation_id, MissionCreatePhaseV1::InFlight, now_unix)?;
+        tx.execute(
+            "UPDATE mission_operations
+             SET observed_at = ?1, audit_seq = MAX(audit_seq, ?2)
+             WHERE operation_id = ?3",
+            params![now_unix, audit_seq, operation_id.to_string()],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("touch create_in_flight row failed".into()))?;
+        let updated =
+            load_operation_tx(&tx, &operation_id.to_string())?.ok_or(AifmStoreError::NotFound)?;
+        tx.commit()
+            .map_err(|_| AifmStoreError::Unavailable("commit create_in_flight failed".into()))?;
+        self.record_audit_high_water(audit_seq);
+        Ok(BeginJobCreateOutcome::Proceed(updated))
+    }
+
+    /// ASTRA-008: Durably record a non-uncertain CREATE phase transition (`ApiRejectedTransient`
+    /// or `RejectedBeforeCreate`) when no `job_uid` was ever created.
+    pub fn mark_job_create_phase(
+        &self,
+        operation_id: Uuid,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        phase: MissionCreatePhaseV1,
+        now_unix: i64,
+    ) -> Result<(), AifmStoreError> {
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AifmStoreError::Unavailable("begin create_phase tx failed".into()))?;
+        let existing =
+            load_operation_tx(&tx, &operation_id.to_string())?.ok_or(AifmStoreError::NotFound)?;
+        if existing.installation_id != installation_id || existing.tenant_id != tenant_id {
+            return Err(AifmStoreError::NotFound);
+        }
+        // Never downgrade a confirmed Job UID back to a pre-create phase.
+        if existing.job_uid.is_none() {
+            upsert_create_phase_tx(&tx, operation_id, phase, now_unix)?;
+        }
+        tx.commit()
+            .map_err(|_| AifmStoreError::Unavailable("commit create_phase failed".into()))?;
+        Ok(())
+    }
+
+    /// ASTRA-008: During kill-switch, if an operation has NOT yet started sending CREATE
+    /// (`job_uid.is_none() && create_phase == NotSent`), atomically transition it to
+    /// `AbortedBeforeCreate` + `Removed` with quota released so zero CREATE can ever be sent.
+    ///
+    /// Returns `Ok(Some(row))` when finalized as never-sent, or `Ok(None)` when CREATE is
+    /// already `InFlight` or confirmed (caller MUST await resolution / delete by UID).
+    pub fn try_abort_unsent_operation_on_kill_switch(
+        &self,
+        operation_id: Uuid,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        actor_id: &str,
+        now_unix: i64,
+    ) -> Result<Option<MissionOperationRow>, AifmStoreError> {
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AifmStoreError::Unavailable("begin unsent abort tx failed".into()))?;
+        let existing =
+            load_operation_tx(&tx, &operation_id.to_string())?.ok_or(AifmStoreError::NotFound)?;
+        if existing.installation_id != installation_id || existing.tenant_id != tenant_id {
+            return Err(AifmStoreError::NotFound);
+        }
+        if existing.job_uid.is_some()
+            || matches!(
+                existing.create_phase,
+                MissionCreatePhaseV1::InFlight | MissionCreatePhaseV1::Created
+            )
+        {
+            tx.commit()
+                .map_err(|_| AifmStoreError::Unavailable("commit unsent check failed".into()))?;
+            return Ok(None);
+        }
+        if existing.terminal
+            && existing.cleanup_confirmed
+            && existing.resources_absent
+            && !existing.quota_held
+        {
+            tx.commit()
+                .map_err(|_| AifmStoreError::Unavailable("commit unsent noop failed".into()))?;
+            return Ok(Some(existing));
+        }
+        upsert_create_phase_tx(
+            &tx,
+            operation_id,
+            MissionCreatePhaseV1::AbortedBeforeCreate,
+            now_unix,
+        )?;
+        let audit_seq = append_audit_event_tx(
+            &tx,
+            &self.redactor,
+            installation_id,
+            tenant_id,
+            actor_id,
+            "mission.removed",
+            &json!({
+                "operation_id": operation_id,
+                "mission_id": existing.mission_id,
+                "data_workspace_id": existing.data_workspace_id,
+                "resources_absent": true,
+                "aborted_before_create": true,
+            }),
+            now_unix,
+        )
+        .map_err(|_| AifmStoreError::Unavailable("append unsent abort audit failed".into()))?;
+        tx.execute(
+            "UPDATE mission_operations
+             SET state = 'removed',
+                 accepted = 0,
+                 remove_requested = 1,
+                 cancel_requested = 1,
+                 delete_accepted = 1,
+                 terminal = 1,
+                 terminal_reason = COALESCE(terminal_reason, 'aborted_before_create'),
+                 resources_absent = 1,
+                 cleanup_confirmed = 1,
+                 revocation_reason = COALESCE(revocation_reason, 'kill_switch_before_create'),
+                 revoked_at = COALESCE(revoked_at, ?1),
+                 quota_held = 0,
+                 observed_at = ?1,
+                 audit_seq = MAX(audit_seq, ?2)
+             WHERE operation_id = ?3",
+            params![now_unix, audit_seq, operation_id.to_string()],
+        )
+        .map_err(|_| AifmStoreError::Unavailable("update unsent abort row failed".into()))?;
+        let updated =
+            load_operation_tx(&tx, &operation_id.to_string())?.ok_or(AifmStoreError::NotFound)?;
+        tx.commit()
+            .map_err(|_| AifmStoreError::Unavailable("commit unsent abort failed".into()))?;
+        self.record_audit_high_water(audit_seq);
+        Ok(Some(updated))
     }
 
     pub fn apply_reconciled_observation(
@@ -1738,30 +2069,49 @@ impl AifmStore {
             return Ok(previous);
         }
 
-        let mission_revoked: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM revoked_missions WHERE mission_id = ?1)
-                     OR EXISTS(SELECT 1 FROM revoked_tenants WHERE tenant_id = ?2)",
-                params![
-                    previous.mission_id.to_string(),
-                    previous.tenant_id.to_string()
-                ],
-                |row| row.get(0),
-            )
-            .map_err(|_| AifmStoreError::Unavailable("query revocation guard failed".into()))?;
+        let mission_revoked = is_operation_scope_revoked_tx(&tx, &previous)?;
 
         let concurrently_revoked = previous.cancel_requested
             || previous.remove_requested
             || previous.revoked_at.is_some()
             || mission_revoked;
+        // ASTRA-008: While CREATE is still in flight / uncertain with no observed `job_uid`,
+        // forbid finalizing `Removed` / `Cancelled` / `cleanup_confirmed` / `resources_absent`
+        // or releasing held quota under the same IMMEDIATE transaction.
+        let create_still_uncertain = previous.job_uid.is_none()
+            && update.job_uid.is_none()
+            && previous.create_phase == MissionCreatePhaseV1::InFlight;
+        let effective_resources_absent = if create_still_uncertain {
+            false
+        } else {
+            update.resources_absent
+        };
+        let effective_cleanup_confirmed = if create_still_uncertain {
+            false
+        } else {
+            update.cleanup_confirmed
+        };
         let effective_accepted = if concurrently_revoked || previous.terminal {
             false
         } else {
             update.accepted
         };
-        let effective_terminal = previous.terminal || update.terminal;
+        let effective_terminal = if create_still_uncertain {
+            previous.terminal
+        } else {
+            previous.terminal || update.terminal
+        };
         let effective_state = if previous.state == MissionOperationStateV1::Removed {
             MissionOperationStateV1::Removed
+        } else if create_still_uncertain
+            && matches!(
+                update.state,
+                MissionOperationStateV1::Removed
+                    | MissionOperationStateV1::Cancelled
+                    | MissionOperationStateV1::Failed
+            )
+        {
+            previous.state
         } else if previous.state == MissionOperationStateV1::Cancelled
             && update.state != MissionOperationStateV1::Removed
         {
@@ -1784,16 +2134,22 @@ impl AifmStore {
                 .map(|r| self.redactor.text(r))
         });
         let effective_terminal_reason = previous.terminal_reason.clone().or_else(|| {
-            update
-                .terminal_reason
-                .as_deref()
-                .map(|r| self.redactor.text(r))
+            if create_still_uncertain {
+                None
+            } else {
+                update
+                    .terminal_reason
+                    .as_deref()
+                    .map(|r| self.redactor.text(r))
+            }
         });
         let effective_quota_held = if !previous.quota_held {
             false
-        } else if !update.quota_held && !(update.resources_absent && update.cleanup_confirmed) {
-            // Invariant HYP-GRD-001: never release held quota without confirmed
-            // resource absence AND cleanup confirmation.
+        } else if create_still_uncertain
+            || (!update.quota_held && !(effective_resources_absent && effective_cleanup_confirmed))
+        {
+            // Invariant HYP-GRD-001 + ASTRA-008: never release held quota while CREATE is
+            // uncertain or without confirmed resource absence AND cleanup confirmation.
             true
         } else {
             update.quota_held
@@ -1870,8 +2226,8 @@ impl AifmStore {
                 identity_json,
                 i64::from(effective_terminal),
                 effective_terminal_reason,
-                i64::from(update.resources_absent),
-                i64::from(update.cleanup_confirmed),
+                i64::from(effective_resources_absent),
+                i64::from(effective_cleanup_confirmed),
                 effective_revocation_reason,
                 effective_revoked_at,
                 i64::from(effective_quota_held),
@@ -4849,6 +5205,12 @@ impl AifmStore {
         Ok(audit_seq)
     }
 
+    /// Mark Kubernetes deletion accepted under `BEGIN IMMEDIATE`.
+    ///
+    /// ASTRA-008: Returns `Ok(false)` (no-op) if `job_uid.is_none()` and `create_phase` is
+    /// still `InFlight`, preventing premature `Removed` / quota release while CREATE is
+    /// unresolved. If `job_uid.is_none()` and `create_phase == NotSent`, atomically marks
+    /// `AbortedBeforeCreate` so no concurrent CREATE can be dispatched afterwards.
     pub fn mark_delete_accepted(
         &self,
         operation_id: Uuid,
@@ -4856,7 +5218,7 @@ impl AifmStore {
         tenant_id: Uuid,
         actor_id: &str,
         now_unix: i64,
-    ) -> Result<(), AifmStoreError> {
+    ) -> Result<bool, AifmStoreError> {
         let mut conn = self
             .db
             .lock()
@@ -4864,6 +5226,25 @@ impl AifmStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| AifmStoreError::Unavailable("begin delete_accepted tx failed".into()))?;
+        let existing =
+            load_operation_tx(&tx, &operation_id.to_string())?.ok_or(AifmStoreError::NotFound)?;
+        if existing.installation_id != installation_id || existing.tenant_id != tenant_id {
+            return Err(AifmStoreError::NotFound);
+        }
+        if existing.job_uid.is_none() && existing.create_phase == MissionCreatePhaseV1::InFlight {
+            tx.commit().map_err(|_| {
+                AifmStoreError::Unavailable("commit delete_accepted defer failed".into())
+            })?;
+            return Ok(false);
+        }
+        if existing.job_uid.is_none() && existing.create_phase == MissionCreatePhaseV1::NotSent {
+            upsert_create_phase_tx(
+                &tx,
+                operation_id,
+                MissionCreatePhaseV1::AbortedBeforeCreate,
+                now_unix,
+            )?;
+        }
         let audit_seq = append_audit_event_tx(
             &tx,
             &self.redactor,
@@ -4871,7 +5252,11 @@ impl AifmStore {
             tenant_id,
             actor_id,
             "mission.delete.accepted",
-            &json!({ "operation_id": operation_id }),
+            &json!({
+                "operation_id": operation_id,
+                "mission_id": existing.mission_id,
+                "data_workspace_id": existing.data_workspace_id,
+            }),
             now_unix,
         )
         .map_err(|_| AifmStoreError::Unavailable("append delete accepted audit failed".into()))?;
@@ -4891,7 +5276,7 @@ impl AifmStore {
         tx.commit()
             .map_err(|_| AifmStoreError::Unavailable("commit delete_accepted failed".into()))?;
         self.record_audit_high_water(audit_seq);
-        Ok(())
+        Ok(true)
     }
 
     pub fn get_operation(
@@ -6648,6 +7033,7 @@ fn load_operation_conn(
             .transpose()?
             .or(request.mission.data_workspace_id);
     let data_workspace_slug = d.6.or_else(|| request.mission.data_workspace_slug.clone());
+    let create_phase = load_create_phase_conn(conn, operation_id, b.3.is_some())?;
 
     Ok(Some(MissionOperationRow {
         operation_id: parse_uuid(&a.0)?,
@@ -6692,7 +7078,83 @@ fn load_operation_conn(
         execution_mode: d.4,
         data_workspace_id,
         data_workspace_slug,
+        create_phase,
     }))
+}
+
+fn create_phase_key(operation_id: &str) -> String {
+    format!("create_phase:{operation_id}")
+}
+
+fn upsert_create_phase_tx(
+    tx: &Transaction<'_>,
+    operation_id: Uuid,
+    phase: MissionCreatePhaseV1,
+    now_unix: i64,
+) -> Result<(), AifmStoreError> {
+    let op_str = operation_id.to_string();
+    tx.execute(
+        "INSERT INTO mission_mutations (request_id, operation_id, action, request_sha256, recorded_at)
+         VALUES (?1, ?2, ?3, '', ?4)
+         ON CONFLICT(request_id) DO UPDATE SET action = excluded.action, recorded_at = excluded.recorded_at",
+        params![create_phase_key(&op_str), op_str, phase.as_db(), now_unix],
+    )
+    .map_err(|_| AifmStoreError::Unavailable("upsert create_phase failed".into()))?;
+    Ok(())
+}
+
+fn load_create_phase_conn(
+    conn: &Connection,
+    operation_id: &str,
+    has_job_uid: bool,
+) -> Result<MissionCreatePhaseV1, AifmStoreError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT action FROM mission_mutations WHERE request_id = ?1",
+            params![create_phase_key(operation_id)],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AifmStoreError::Unavailable("read create_phase failed".into()))?;
+    match raw.as_deref() {
+        Some(action) => MissionCreatePhaseV1::from_db(action)
+            .ok_or_else(|| AifmStoreError::Unavailable("corrupt create_phase in store".into())),
+        None => Ok(if has_job_uid {
+            MissionCreatePhaseV1::Created
+        } else {
+            MissionCreatePhaseV1::NotSent
+        }),
+    }
+}
+
+fn is_operation_scope_revoked_tx(
+    tx: &Transaction<'_>,
+    row: &MissionOperationRow,
+) -> Result<bool, AifmStoreError> {
+    let revoked_core: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM revoked_missions WHERE mission_id = ?1)
+                 OR EXISTS(SELECT 1 FROM revoked_tenants WHERE tenant_id = ?2)",
+            params![row.mission_id.to_string(), row.tenant_id.to_string()],
+            |r| r.get(0),
+        )
+        .map_err(|_| AifmStoreError::Unavailable("query revocation guard failed".into()))?;
+    if revoked_core {
+        return Ok(true);
+    }
+    if let Some(dws_id) = row.data_workspace_id {
+        let revoked_dws: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM revoked_data_workspaces WHERE tenant_id = ?1 AND data_workspace_id = ?2)",
+                params![row.tenant_id.to_string(), dws_id.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(|_| {
+                AifmStoreError::Unavailable("query data_workspace revocation guard failed".into())
+            })?;
+        return Ok(revoked_dws);
+    }
+    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]

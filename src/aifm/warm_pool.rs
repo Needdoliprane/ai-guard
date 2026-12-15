@@ -222,6 +222,9 @@ pub struct AttemptBindingV1 {
     pub attempt_id: Uuid,
     pub generation: u64,
     pub mission_kind: CloudMissionKindV1,
+    /// Optional business workspace UUID (`ovpt.workspaces.v1`, ASTRA-006).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_id: Option<Uuid>,
 }
 
 impl AttemptBindingV1 {
@@ -234,6 +237,11 @@ impl AttemptBindingV1 {
         }
         if self.attempt_id.is_nil() {
             return Err(WarmPoolError::InvalidBinding("attempt_id must be non-nil"));
+        }
+        if self.data_workspace_id.is_some_and(|id| id.is_nil()) {
+            return Err(WarmPoolError::InvalidBinding(
+                "data_workspace_id must be non-nil",
+            ));
         }
         if self.generation == 0 || self.generation > i64::MAX as u64 {
             return Err(WarmPoolError::InvalidBinding(
@@ -1017,6 +1025,7 @@ impl WarmPoolManager {
                  attempt_id TEXT NOT NULL,
                  generation INTEGER NOT NULL,
                  mission_kind TEXT NOT NULL,
+                 data_workspace_id TEXT,
                  bound_at_ms INTEGER NOT NULL,
                  admission_latency_ms INTEGER NOT NULL,
                  terminated_at_ms INTEGER,
@@ -1137,7 +1146,7 @@ impl WarmPoolManager {
                     "SELECT pod_uid, pod_name, namespace, runtime_class_name,
                             runtime_class_handler, cpu_millicores, memory_mib,
                             tenant_id, mission_id, attempt_id, generation,
-                            mission_kind, bound_at_ms, admission_latency_ms,
+                            mission_kind, data_workspace_id, bound_at_ms, admission_latency_ms,
                             terminated_at_ms, termination_reason, destroyed_confirmed
                      FROM cloud_pod_bindings_v1",
                 )
@@ -1147,46 +1156,56 @@ impl WarmPoolManager {
             let rows = stmt
                 .query_map([], |row| {
                     Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, i64>(6)?,
-                        row.get::<_, String>(7)?,
-                        row.get::<_, String>(8)?,
-                        row.get::<_, String>(9)?,
-                        row.get::<_, i64>(10)?,
-                        row.get::<_, String>(11)?,
-                        row.get::<_, i64>(12)?,
-                        row.get::<_, i64>(13)?,
-                        row.get::<_, Option<i64>>(14)?,
-                        row.get::<_, Option<String>>(15)?,
-                        row.get::<_, i64>(16)?,
+                        (
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, i64>(5)?,
+                            row.get::<_, i64>(6)?,
+                            row.get::<_, String>(7)?,
+                            row.get::<_, String>(8)?,
+                        ),
+                        (
+                            row.get::<_, String>(9)?,
+                            row.get::<_, i64>(10)?,
+                            row.get::<_, String>(11)?,
+                            row.get::<_, Option<String>>(12)?,
+                            row.get::<_, i64>(13)?,
+                            row.get::<_, i64>(14)?,
+                            row.get::<_, Option<i64>>(15)?,
+                            row.get::<_, Option<String>>(16)?,
+                            row.get::<_, i64>(17)?,
+                        ),
                     ))
                 })
                 .map_err(|_| WarmPoolError::DurableStoreFailure("failed to query durable rows"))?;
 
             for row_res in rows {
                 let (
-                    pod_uid_raw,
-                    pod_name,
-                    namespace,
-                    rc_name,
-                    rc_handler,
-                    cpu_raw,
-                    mem_raw,
-                    tenant_raw,
-                    mission_raw,
-                    attempt_raw,
-                    gen_raw,
-                    kind_raw,
-                    bound_at_ms,
-                    latency_raw,
-                    terminated_at_ms,
-                    term_reason_raw,
-                    destroyed_raw,
+                    (
+                        pod_uid_raw,
+                        pod_name,
+                        namespace,
+                        rc_name,
+                        rc_handler,
+                        cpu_raw,
+                        mem_raw,
+                        tenant_raw,
+                        mission_raw,
+                    ),
+                    (
+                        attempt_raw,
+                        gen_raw,
+                        kind_raw,
+                        dws_raw,
+                        bound_at_ms,
+                        latency_raw,
+                        terminated_at_ms,
+                        term_reason_raw,
+                        destroyed_raw,
+                    ),
                 ) = row_res
                     .map_err(|_| WarmPoolError::DurableStoreFailure("corrupt durable row"))?;
 
@@ -1215,12 +1234,18 @@ impl WarmPoolManager {
                 let mission_kind: CloudMissionKindV1 =
                     serde_json::from_str(&format!("\"{kind_raw}\""))
                         .map_err(|_| WarmPoolError::DurableStoreFailure("corrupt mission_kind"))?;
+                let data_workspace_id = dws_raw
+                    .as_deref()
+                    .map(Uuid::parse_str)
+                    .transpose()
+                    .map_err(|_| WarmPoolError::DurableStoreFailure("corrupt data_workspace_id"))?;
                 let binding = AttemptBindingV1 {
                     tenant_id,
                     mission_id,
                     attempt_id,
                     generation,
                     mission_kind,
+                    data_workspace_id,
                 };
                 binding
                     .validate()
@@ -2060,6 +2085,66 @@ impl WarmPoolManager {
         Ok(terminated)
     }
 
+    /// ASTRA-006: Immediately transition every live `Bound` warm-pool pod belonging to
+    /// `(tenant_id, data_workspace_id)` to `Terminated(RevokedKillSwitch)` without touching
+    /// sibling workspaces of the same tenant.
+    pub fn terminate_pods_for_data_workspace(
+        &self,
+        tenant_id: Uuid,
+        data_workspace_id: Uuid,
+        now_ms: i64,
+    ) -> Result<Vec<PodUidV1>, WarmPoolError> {
+        let target_uids: Vec<PodUidV1> = {
+            let guard = self.inner.lock().map_err(|_| WarmPoolError::LockPoisoned)?;
+            guard
+                .pods
+                .values()
+                .filter(|rec| {
+                    matches!(
+                        &rec.state,
+                        WarmPodStateV1::Bound { binding, .. }
+                            if binding.tenant_id == tenant_id
+                                && binding.data_workspace_id == Some(data_workspace_id)
+                    )
+                })
+                .map(|rec| rec.pod_uid.clone())
+                .collect()
+        };
+        let mut terminated = Vec::with_capacity(target_uids.len());
+        for uid in target_uids {
+            if self
+                .begin_pod_termination(&uid, TerminationReasonV1::RevokedKillSwitch, now_ms)
+                .is_ok()
+            {
+                terminated.push(uid);
+            }
+        }
+        Ok(terminated)
+    }
+
+    /// ASTRA-125: Return all tracked Pod UIDs occupying a slot (Virgin, Bound, or
+    /// Terminated awaiting destruction confirmation) so durable reconciliation deduplicates
+    /// cluster inventory against SQLite allocations.
+    pub fn active_or_pending_pod_uids(
+        &self,
+    ) -> Result<std::collections::BTreeSet<PodUidV1>, WarmPoolError> {
+        let guard = self.inner.lock().map_err(|_| WarmPoolError::LockPoisoned)?;
+        Ok(guard
+            .pods
+            .values()
+            .filter(|rec| {
+                !matches!(
+                    rec.state,
+                    WarmPodStateV1::Terminated {
+                        destroyed_confirmed: true,
+                        ..
+                    }
+                )
+            })
+            .map(|rec| rec.pod_uid.clone())
+            .collect())
+    }
+
     /// Immediately transition every live `Bound` warm-pool pod belonging to
     /// `tenant_id` to `Terminated(RevokedKillSwitch)` for destruction.
     pub fn terminate_pods_for_tenant(
@@ -2328,9 +2413,9 @@ fn persist_pod_binding_if_durable(
         "INSERT INTO cloud_pod_bindings_v1 (
             pod_uid, pod_name, namespace, runtime_class_name, runtime_class_handler,
             cpu_millicores, memory_mib, tenant_id, mission_id, attempt_id,
-            generation, mission_kind, bound_at_ms, admission_latency_ms,
+            generation, mission_kind, data_workspace_id, bound_at_ms, admission_latency_ms,
             terminated_at_ms, termination_reason, destroyed_confirmed
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
         params![
             receipt.pod_uid.as_str(),
             &receipt.pod_name,
@@ -2344,6 +2429,7 @@ fn persist_pod_binding_if_durable(
             receipt.binding.attempt_id.to_string(),
             i64::try_from(receipt.binding.generation).unwrap_or(i64::MAX),
             receipt.binding.mission_kind.as_str(),
+            receipt.binding.data_workspace_id.map(|id| id.to_string()),
             receipt.claimed_at_ms,
             i64::try_from(receipt.admission_latency_ms).unwrap_or(i64::MAX),
             term_ts,

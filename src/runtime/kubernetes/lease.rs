@@ -62,6 +62,56 @@ pub(crate) struct LeaseObservationV1 {
     pub resource_version: Option<String>,
 }
 
+/// Monotonic lease authority handle bound to an active acquisition/renewal (`ASTRA-121`).
+///
+/// Deadlines are computed from the monotonic timestamp sampled **before** the Lease HTTP
+/// request started so slow network RTTs never overstate remaining leadership time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LeaseAuthorityV1 {
+    pub config: LeaseElectionConfigV1,
+    pub valid_until_ms: i64,
+    pub renew_at_ms: i64,
+    pub lease_transitions: u64,
+    pub resource_version: Option<String>,
+    pub invalidated: bool,
+}
+
+impl LeaseAuthorityV1 {
+    pub(crate) fn from_observation(
+        config: LeaseElectionConfigV1,
+        obs: &LeaseObservationV1,
+        request_started_mono_ms: i64,
+        completed_mono_ms: i64,
+    ) -> Option<Self> {
+        if !obs.is_leader || obs.holder_identity.as_deref() != Some(config.holder_identity.as_str())
+        {
+            return None;
+        }
+        let duration_ms = (config.lease_duration_secs as i64).saturating_mul(1000);
+        let renew_ms = (config.lease_renew_secs as i64).saturating_mul(1000);
+        let valid_until_ms = request_started_mono_ms.saturating_add(duration_ms);
+        if completed_mono_ms >= valid_until_ms {
+            return None;
+        }
+        let renew_at_ms = request_started_mono_ms.saturating_add(renew_ms);
+        Some(Self {
+            config,
+            valid_until_ms,
+            renew_at_ms,
+            lease_transitions: obs.lease_transitions,
+            resource_version: obs.resource_version.clone(),
+            invalidated: false,
+        })
+    }
+
+    pub(crate) fn remaining_until_renew_ms(&self, now_mono_ms: i64) -> u64 {
+        if self.invalidated {
+            return 0;
+        }
+        u64::try_from(self.renew_at_ms.saturating_sub(now_mono_ms).max(0)).unwrap_or(0)
+    }
+}
+
 fn valid_holder_identity(raw: &str) -> bool {
     !raw.is_empty()
         && raw.len() <= MAX_HOLDER_IDENTITY_LEN
@@ -306,5 +356,56 @@ impl KubernetesRuntime {
             }
         });
         let _ = self.transport.put_json(&item_path, &release_body).await;
+    }
+
+    /// ASTRA-121: Verify active monotonic lease authority immediately before any Pod
+    /// mutation (`POST` or `DELETE`), proactively renewing when `now_mono_ms >= renew_at_ms`
+    /// and failing closed on expiration, `409 Conflict`, transition change, transport error,
+    /// or a late response arriving past the deadline.
+    pub(crate) async fn ensure_lease_authority_with_clock<F>(
+        &self,
+        authority: &mut LeaseAuthorityV1,
+        now_clock: &mut F,
+    ) -> Result<(), KubernetesError>
+    where
+        F: FnMut() -> (DateTime<Utc>, i64),
+    {
+        let (now_utc, start_mono_ms) = now_clock();
+        if authority.invalidated || start_mono_ms >= authority.valid_until_ms {
+            authority.invalidated = true;
+            return Err(KubernetesError::InvalidAuthority);
+        }
+        if start_mono_ms < authority.renew_at_ms {
+            return Ok(());
+        }
+        let obs = match self
+            .try_acquire_or_renew_lease(&authority.config, now_utc)
+            .await
+        {
+            Ok(obs) => obs,
+            Err(_) => {
+                authority.invalidated = true;
+                return Err(KubernetesError::InvalidAuthority);
+            }
+        };
+        let (_, completed_mono_ms) = now_clock();
+        if !obs.is_leader
+            || obs.holder_identity.as_deref() != Some(authority.config.holder_identity.as_str())
+            || obs.lease_transitions != authority.lease_transitions
+        {
+            authority.invalidated = true;
+            return Err(KubernetesError::InvalidAuthority);
+        }
+        let duration_ms = (authority.config.lease_duration_secs as i64).saturating_mul(1000);
+        let renew_ms = (authority.config.lease_renew_secs as i64).saturating_mul(1000);
+        let next_valid_until = start_mono_ms.saturating_add(duration_ms);
+        if completed_mono_ms >= next_valid_until {
+            authority.invalidated = true;
+            return Err(KubernetesError::InvalidAuthority);
+        }
+        authority.valid_until_ms = next_valid_until;
+        authority.renew_at_ms = start_mono_ms.saturating_add(renew_ms);
+        authority.resource_version = obs.resource_version;
+        Ok(())
     }
 }

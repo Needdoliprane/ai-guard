@@ -498,6 +498,10 @@ impl KubernetesRuntime {
         warm_pool::deletion_confirmed(observed_status, &expected, &observed)
             .map_err(|_| KubernetesError::InvalidResponse)
     }
+    pub(crate) async fn verify_namespace_authority(&self) -> KubernetesResult<()> {
+        self.verify_authority().await.map(|_| ())
+    }
+
     async fn verify_authority(&self) -> KubernetesResult<Namespace> {
         let cluster: Namespace = self.transport.get("/api/v1/namespaces/kube-system").await?;
         let namespace: Namespace = self

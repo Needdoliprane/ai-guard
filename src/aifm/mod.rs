@@ -54,7 +54,7 @@ pub use service::{
     IssueBrowserEgressPermitRequestV1, KillSwitchMissionReport, PersistentWorkspaceBackendConfigV1,
     SystemClock, WarmPoolTerminateRequestV1,
 };
-pub use store::{AifmStore, AifmStoreError};
+pub use store::{AifmStore, AifmStoreError, MissionCreatePhaseV1};
 pub use warm_pool::{
     AttemptBindingV1, CloudMissionKindV1, IsolationProfileV1, KernelIsolationKindV1,
     PodClaimReceiptV1, PodResourceAllocationV1, PodUidV1, QualifiedRuntimeClassV1,

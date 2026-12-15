@@ -155,6 +155,7 @@ fn astra_124_unconfirmed_deletion_keeps_quota_held_until_404_is_observed() {
         attempt_id: Uuid::new_v4(),
         generation: 1,
         mission_kind: CloudMissionKindV1::WorkflowRun,
+        data_workspace_id: None,
     };
     manager.claim_virgin_pod(binding, 2_000, 2_000).unwrap();
     manager
