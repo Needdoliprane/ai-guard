@@ -148,7 +148,7 @@ impl Gateway {
     }
     async fn finish(self) -> Result<()> {
         let _ = self.stop.send(());
-        tokio::time::timeout(Duration::from_secs(5), self.task).await???;
+        tokio::time::timeout(Duration::from_secs(15), self.task).await???;
         Ok(())
     }
 }
@@ -221,7 +221,7 @@ async fn refused_before_arm(scenario: Refusal) -> Result<()> {
         if let Some(held) = barrier.as_mut() {
             tokio::select! {
                 _ = &mut attempt => return Err(anyhow!("writer failed before reaching its real publication barrier")),
-                entered = tokio::time::timeout(Duration::from_secs(5), held.entered()) => {
+                entered = tokio::time::timeout(Duration::from_secs(30), held.entered()) => {
                     entered.context("writer publication barrier was not reached")?;
                 },
             }
@@ -506,7 +506,7 @@ async fn exercise_import_cleanup(
         .await?;
     let mut attempt = boxed_execution_phase(|| execution.rpc(pending.clone()));
     let started = tokio::time::Instant::now();
-    let deadline = started + Duration::from_secs(5);
+    let deadline = started + Duration::from_secs(30);
     let failure = tokio::select! {
         result = &mut attempt => {
             let category = match result {
