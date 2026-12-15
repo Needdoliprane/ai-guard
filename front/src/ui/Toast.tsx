@@ -17,6 +17,7 @@ interface ToastContextValue {
   success: (title: string, description?: string) => void;
   error: (title: string, description?: string) => void;
   info: (title: string, description?: string) => void;
+  clear: () => void;
 }
 
 const ToastContext = createContext<ToastContextValue | null>(null);
@@ -51,6 +52,14 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     [dismiss],
   );
 
+  const clear = useCallback(() => {
+    for (const timer of timers.current.values()) {
+      clearTimeout(timer);
+    }
+    timers.current.clear();
+    setItems([]);
+  }, []);
+
   const push = useCallback(
     (toast: Omit<ToastItem, "id">) => {
       const id = nextId.current++;
@@ -67,9 +76,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           // live region handles fallback
         }
       }
-      if (toast.tone !== "error") {
-        scheduleDismiss(id, 4500);
-      }
+      // UX-14: Auto-dismiss error toasts after 12s (paused on focus/hover per WCAG 2.2.1)
+      // while non-error toasts dismiss after 4.5s; context/locale switches also call clear().
+      scheduleDismiss(id, toast.tone === "error" ? 12000 : 4500);
     },
     [scheduleDismiss],
   );
@@ -80,8 +89,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       success: (title, description) => push({ tone: "success", title, description }),
       error: (title, description) => push({ tone: "error", title, description }),
       info: (title, description) => push({ tone: "info", title, description }),
+      clear,
     }),
-    [push],
+    [clear, push],
   );
 
   return (
@@ -120,8 +130,15 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                 const timer = timers.current.get(item.id);
                 if (timer) clearTimeout(timer);
               }}
+              onMouseEnter={() => {
+                const timer = timers.current.get(item.id);
+                if (timer) clearTimeout(timer);
+              }}
               onBlur={() => {
-                if (item.tone !== "error") scheduleDismiss(item.id, 3000);
+                scheduleDismiss(item.id, item.tone === "error" ? 6000 : 3000);
+              }}
+              onMouseLeave={() => {
+                scheduleDismiss(item.id, item.tone === "error" ? 6000 : 3000);
               }}
               className={cn(
                 "pointer-events-auto flex items-start gap-3 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-raised)] p-3.5 shadow-[var(--shadow-md)]",

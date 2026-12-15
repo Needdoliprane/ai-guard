@@ -133,6 +133,13 @@ export class HumanApiClient {
   // most 2 concurrent non-streaming client requests guarantees 0 × 429 even during Overview
   // mount + rapid period switches without weakening backend DoS protection.
   static readonly #maxConcurrentRequests = 2;
+  // UX-15: Backend `Lane::Read` (cap 4) never cancels a running SQLite `spawn_blocking`
+  // task immediately on client disconnect (`src/api/store_io.rs:1`). Holding an aborted
+  // request's client slot for an adaptive unwind grace (bounded 300ms..4000ms based on
+  // observed completed GET latency minus elapsed fetch time) prevents rapid tab switches
+  // from piling fresh reads onto unwinding server slots and causing spurious HTTP 429s.
+  static readonly #abortUnwindGraceMs = 300;
+  static readonly #maxAbortUnwindGraceMs = 4000;
   #token: string;
   #fetcher: typeof fetch;
   #handlers: Handlers;
@@ -148,6 +155,8 @@ export class HumanApiClient {
   #operatorReadAllowed = false;
   #inFlightRequests = 0;
   #requestWaiters: { wake: () => void }[] = [];
+  #abortTimers = new Set<ReturnType<typeof setTimeout>>();
+  #observedReadMs = 0;
   constructor(token: string, handlers: Handlers, fetcher: typeof fetch = fetch) {
     this.#token = token; this.#handlers = handlers; this.#fetcher = fetcher;
   }
@@ -158,6 +167,8 @@ export class HumanApiClient {
   allowReadAfterOperatorAction() { if (this.#readBudgetStopped) this.#operatorReadAllowed = true; }
   close() {
     this.#token = ""; this.#identity = null;
+    for (const timer of this.#abortTimers) clearTimeout(timer);
+    this.#abortTimers.clear();
     this.clearContext(); this.#lifetime.abort(); clearTimeout(this.#credentialExpiry);
   }
   clearContext() {
@@ -318,10 +329,9 @@ export class HumanApiClient {
       this.#operatorReadAllowed = false; snapshot.operatorRetry = true;
     }
     const hasNonEmptyBody = body !== undefined && body.length > 0;
-    const signals = [this.#lifetime.signal, this.#scope.signal];
-    if (signal) signals.push(signal);
-    if (!stream) signals.push(AbortSignal.timeout(15000));
-    const combinedSignal = AbortSignal.any(signals);
+    const baseSignals = [this.#lifetime.signal, this.#scope.signal];
+    if (signal) baseSignals.push(signal);
+    const queueSignal = AbortSignal.any(baseSignals);
     const fetcher = this.#fetcher;
     let response: Response;
     if (!stream) {
@@ -329,8 +339,12 @@ export class HumanApiClient {
       if (this.#inFlightRequests < HumanApiClient.#maxConcurrentRequests) {
         this.#inFlightRequests += 1;
       } else {
-        await this.#waitForRequestSlot(combinedSignal, snapshot, body !== undefined);
+        await this.#waitForRequestSlot(queueSignal, snapshot, body !== undefined || path === "/api/v1/human/capabilities");
       }
+      // Start the 15s network timeout AFTER acquiring a slot so queueing behind heavy reads never starves a request.
+      const combinedSignal = AbortSignal.any([...baseSignals, AbortSignal.timeout(15000)]);
+      let abortedDuringFetch = false;
+      const fetchStartedAt = Date.now();
       try {
         this.#assert(snapshot);
         if (this.#readBudgetStopped && body === undefined && !snapshot.operatorRetry) {
@@ -341,15 +355,36 @@ export class HumanApiClient {
         if (snapshot.context) headers["X-AiGuard-Context"] = snapshot.context.id;
         response = await fetcher(path, { method: body === undefined ? "GET" : "POST", headers, ...(hasNonEmptyBody ? { body } : {}),
           credentials: "omit", cache: "no-store", redirect: "error", signal: combinedSignal });
+        if (body === undefined && response.ok) {
+          const elapsed = Math.max(0, Date.now() - fetchStartedAt);
+          this.#observedReadMs = this.#observedReadMs === 0
+            ? elapsed
+            : Math.round(this.#observedReadMs * 0.5 + elapsed * 0.5);
+        }
+      } catch (err) {
+        if (combinedSignal.aborted) abortedDuringFetch = true;
+        throw err;
       } finally {
-        this.#releaseRequestSlot();
+        if (abortedDuringFetch && !this.#lifetime.signal.aborted) {
+          const expectedTotalMs = Math.max(HumanApiClient.#abortUnwindGraceMs, Math.round(this.#observedReadMs * 1.15));
+          const remainingMs = Math.max(HumanApiClient.#abortUnwindGraceMs, expectedTotalMs - Math.max(0, Date.now() - fetchStartedAt));
+          const graceMs = Math.min(HumanApiClient.#maxAbortUnwindGraceMs, remainingMs);
+          const timer = setTimeout(() => {
+            this.#abortTimers.delete(timer);
+            this.#releaseRequestSlot();
+          }, graceMs);
+          (timer as { unref?: () => void }).unref?.();
+          this.#abortTimers.add(timer);
+        } else {
+          this.#releaseRequestSlot();
+        }
       }
     } else {
       const headers: Record<string, string> = { Authorization: `Bearer ${this.#token}`, Accept: "text/event-stream",
         ...(hasNonEmptyBody ? { "Content-Type": "application/json" } : {}) };
       if (snapshot.context) headers["X-AiGuard-Context"] = snapshot.context.id;
       response = await fetcher(path, { method: body === undefined ? "GET" : "POST", headers, ...(hasNonEmptyBody ? { body } : {}),
-        credentials: "omit", cache: "no-store", redirect: "error", signal: combinedSignal });
+        credentials: "omit", cache: "no-store", redirect: "error", signal: queueSignal });
     }
     if (!this.#token || this.#lifetime.signal.aborted) {
       void response.body?.cancel().catch(() => {}); throw new HumanSuperseded();

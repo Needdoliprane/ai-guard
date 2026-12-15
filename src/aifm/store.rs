@@ -559,7 +559,7 @@ impl AifmStore {
             !installation_id.is_nil() && !tenant_id.is_nil(),
             "AIFM store requires non-nil installation_id and tenant_id"
         );
-        let db_path = prepare_private_db_path(state_dir)?;
+        let db_path = inspect_private_db_path(state_dir)?;
         // CDX-GUARD-022: Before opening read-write or setting `PRAGMA journal_mode = WAL`
         // (which mutates SQLite header bytes on disk), verify any existing non-empty DB
         // read-only so legacy `user_version = 1` or unknown schemas are refused fail-closed
@@ -580,6 +580,128 @@ impl AifmStore {
                 );
             }
             drop(ro);
+        } else {
+            // BUG-SIGKILL-02: Never write `PRAGMA journal_mode = WAL` (which stamps a
+            // 4096-byte `user_version = 0` header on disk) directly onto `aifm_control.sqlite`
+            // before strict policy validation and full genesis initialization commit.
+            // Stage in a hidden private `0600` file, checkpoint back to DELETE mode, fsync,
+            // and atomically rename into place so a rejected bootstrap policy or mid-init
+            // SIGKILL can never brick subsequent boots.
+            crate::policy::Policy::parse_strict_aifm(initial_policy_json.as_bytes()).map_err(
+                |reason| {
+                    anyhow::anyhow!(
+                        "initial Mode 2 policy violates strict AIFM parser/privilege ceiling: {reason}"
+                    )
+                },
+            )?;
+            let parent_dir = db_path
+                .parent()
+                .context("AIFM companion SQLite path missing parent directory")?;
+            let tmp_name = format!(
+                ".tmp-init-{}-{}.sqlite",
+                std::process::id(),
+                Uuid::new_v4().simple()
+            );
+            let tmp_path = create_private_staging_file(parent_dir, &tmp_name)?;
+            let stage_result: Result<()> = (|| {
+                let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+                let mut stage_conn = Connection::open_with_flags(&tmp_path, flags)
+                    .context("open staged AIFM companion SQLite store")?;
+                stage_conn
+                    .busy_timeout(Duration::from_secs(5))
+                    .context("configure staged AIFM SQLite busy timeout")?;
+                stage_conn
+                    .execute_batch(
+                        "PRAGMA trusted_schema = OFF;
+                         PRAGMA journal_mode = WAL;
+                         PRAGMA synchronous = FULL;
+                         PRAGMA foreign_keys = ON;",
+                    )
+                    .context("configure staged AIFM SQLite pragmas")?;
+                let tx = stage_conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .context("begin staged AIFM store init transaction")?;
+                for schema in [
+                    POLICY_SCHEMA,
+                    MISSION_OPERATIONS_SCHEMA,
+                    HISTORY_SCHEMA,
+                    PERSISTENT_WORKSPACES_SCHEMA,
+                ] {
+                    tx.execute_batch(schema)
+                        .context("initialize staged AIFM companion SQLite schema")?;
+                }
+                tx.execute(
+                    "INSERT INTO aifm_meta (
+                        singleton, schema_version, installation_id, tenant_id,
+                        active_policy_revision, active_policy_generation,
+                        active_policy_sha256, active_policy_json,
+                        active_policy_source, activated_at,
+                        audit_head_seq, audit_head_hash
+                    ) VALUES (1, ?1, ?2, ?3, 1, 1, ?4, ?5, ?6, ?7, 0, ?8)",
+                    params![
+                        AIFM_SCHEMA_VERSION,
+                        installation_id.to_string(),
+                        tenant_id.to_string(),
+                        initial_policy_sha256,
+                        initial_policy_json,
+                        initial_policy_source,
+                        now_unix,
+                        GENESIS_HASH,
+                    ],
+                )
+                .context("seed staged AIFM metadata row")?;
+                tx.execute(
+                    "INSERT INTO policy_revisions (
+                        installation_id, revision, operation_id, content_sha256,
+                        content_json, profile, administrator_id, stored_at
+                    ) VALUES (?1, 1, ?2, ?3, ?4, 'bootstrap', ?5, ?6)",
+                    params![
+                        installation_id.to_string(),
+                        Uuid::new_v4().to_string(),
+                        initial_policy_sha256,
+                        initial_policy_json,
+                        installation_id.to_string(),
+                        now_unix,
+                    ],
+                )
+                .context("seed staged initial AIFM policy revision")?;
+                let _ = append_audit_event_tx(
+                    &tx,
+                    &redactor,
+                    installation_id,
+                    tenant_id,
+                    "system",
+                    "installation.initialized",
+                    &json!({
+                        "policy_generation": 1,
+                        "policy_revision": 1,
+                        "content_sha256": initial_policy_sha256,
+                        "source": initial_policy_source,
+                    }),
+                    now_unix,
+                )?;
+                tx.pragma_update(None, "user_version", AIFM_SCHEMA_VERSION)
+                    .context("set staged AIFM SQLite user_version")?;
+                tx.commit()
+                    .context("commit staged AIFM store init transaction")?;
+                stage_conn
+                    .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+                    .context("checkpoint staged AIFM SQLite store before atomic publish")?;
+                drop(stage_conn);
+                if let Ok(file) = std::fs::File::open(&tmp_path) {
+                    let _ = file.sync_all();
+                }
+                std::fs::rename(&tmp_path, &db_path)
+                    .context("atomically publish initialized AIFM companion SQLite store")?;
+                sync_private_state_dir(parent_dir)?;
+                Ok(())
+            })();
+            if let Err(err) = stage_result {
+                let _ = std::fs::remove_file(&tmp_path);
+                let _ = std::fs::remove_file(format!("{}-wal", tmp_path.display()));
+                let _ = std::fs::remove_file(format!("{}-shm", tmp_path.display()));
+                return Err(err);
+            }
         }
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let mut conn = Connection::open_with_flags(&db_path, flags)
@@ -601,77 +723,6 @@ impl AifmStore {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .context("read AIFM SQLite user_version")?;
         let initial_audit_head_seq: i64 = match user_version {
-            0 => {
-                crate::policy::Policy::parse_strict_aifm(initial_policy_json.as_bytes()).map_err(
-                    |reason| {
-                        anyhow::anyhow!(
-                            "initial Mode 2 policy violates strict AIFM parser/privilege ceiling: {reason}"
-                        )
-                    },
-                )?;
-                for schema in [
-                    POLICY_SCHEMA,
-                    MISSION_OPERATIONS_SCHEMA,
-                    HISTORY_SCHEMA,
-                    PERSISTENT_WORKSPACES_SCHEMA,
-                ] {
-                    tx.execute_batch(schema)
-                        .context("initialize AIFM companion SQLite schema")?;
-                }
-                tx.execute(
-                    "INSERT INTO aifm_meta (
-                        singleton, schema_version, installation_id, tenant_id,
-                        active_policy_revision, active_policy_generation,
-                        active_policy_sha256, active_policy_json,
-                        active_policy_source, activated_at,
-                        audit_head_seq, audit_head_hash
-                    ) VALUES (1, ?1, ?2, ?3, 1, 1, ?4, ?5, ?6, ?7, 0, ?8)",
-                    params![
-                        AIFM_SCHEMA_VERSION,
-                        installation_id.to_string(),
-                        tenant_id.to_string(),
-                        initial_policy_sha256,
-                        initial_policy_json,
-                        initial_policy_source,
-                        now_unix,
-                        GENESIS_HASH,
-                    ],
-                )
-                .context("seed AIFM metadata row")?;
-                tx.execute(
-                    "INSERT INTO policy_revisions (
-                        installation_id, revision, operation_id, content_sha256,
-                        content_json, profile, administrator_id, stored_at
-                    ) VALUES (?1, 1, ?2, ?3, ?4, 'bootstrap', ?5, ?6)",
-                    params![
-                        installation_id.to_string(),
-                        Uuid::new_v4().to_string(),
-                        initial_policy_sha256,
-                        initial_policy_json,
-                        installation_id.to_string(),
-                        now_unix,
-                    ],
-                )
-                .context("seed initial AIFM policy revision")?;
-                let seq = append_audit_event_tx(
-                    &tx,
-                    &redactor,
-                    installation_id,
-                    tenant_id,
-                    "system",
-                    "installation.initialized",
-                    &json!({
-                        "policy_generation": 1,
-                        "policy_revision": 1,
-                        "content_sha256": initial_policy_sha256,
-                        "source": initial_policy_source,
-                    }),
-                    now_unix,
-                )?;
-                tx.pragma_update(None, "user_version", AIFM_SCHEMA_VERSION)
-                    .context("set AIFM SQLite user_version")?;
-                seq
-            }
             AIFM_SCHEMA_VERSION => {
                 let (stored_inst, stored_tenant): (String, String) = tx
                     .query_row(
@@ -6293,32 +6344,52 @@ fn load_persistent_workspace_conn(
 }
 
 #[cfg(unix)]
-fn prepare_private_db_path(state_dir: &Path) -> Result<PathBuf> {
+fn inspect_private_db_path(state_dir: &Path) -> Result<PathBuf> {
     let abs = control_fs::absolute_path(state_dir).context("AIFM state_dir must be canonical")?;
     let dir = control_fs::Directory::open_or_create(&abs)
         .context("open or create private AIFM state directory (0700)")?;
-    let entry_name = OsStr::new(AIFM_DB_FILENAME);
-    if dir.private_entry(entry_name)?.is_none() {
-        let created = dir
-            .create_private_entry(entry_name)
-            .context("create private AIFM companion SQLite file (0600)")?;
-        drop(created);
-        dir.sync().context("sync private AIFM state directory")?;
-    }
+    // Enforce single-link private `0600` checks if the DB already exists without creating an empty file yet.
+    let _ = dir.private_entry(OsStr::new(AIFM_DB_FILENAME))?;
     Ok(dir.path().join(AIFM_DB_FILENAME))
 }
 
 #[cfg(not(unix))]
-fn prepare_private_db_path(state_dir: &Path) -> Result<PathBuf> {
+fn inspect_private_db_path(state_dir: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(state_dir)?;
-    let path = state_dir.join(AIFM_DB_FILENAME);
-    if !path.exists() {
-        let _ = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&path)?;
-    }
+    Ok(state_dir.join(AIFM_DB_FILENAME))
+}
+
+#[cfg(unix)]
+fn create_private_staging_file(parent_dir: &Path, name: &str) -> Result<PathBuf> {
+    let dir = control_fs::Directory::open_or_create(parent_dir)
+        .context("open private AIFM state directory for staging")?;
+    let created = dir
+        .create_private_entry(OsStr::new(name))
+        .context("create private staged AIFM SQLite file (0600)")?;
+    drop(created);
+    Ok(dir.path().join(name))
+}
+
+#[cfg(not(unix))]
+fn create_private_staging_file(parent_dir: &Path, name: &str) -> Result<PathBuf> {
+    let path = parent_dir.join(name);
+    let _ = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)?;
     Ok(path)
+}
+
+#[cfg(unix)]
+fn sync_private_state_dir(parent_dir: &Path) -> Result<()> {
+    let dir = control_fs::Directory::open_or_create(parent_dir)
+        .context("reopen private AIFM state directory for sync")?;
+    dir.sync().context("sync private AIFM state directory")
+}
+
+#[cfg(not(unix))]
+fn sync_private_state_dir(_parent_dir: &Path) -> Result<()> {
+    Ok(())
 }
 
 fn load_operation_tx(
@@ -6703,4 +6774,113 @@ fn verify_audit_chain_conn(conn: &Connection) -> Result<u64> {
     }
 
     Ok(count)
+}
+
+#[cfg(test)]
+mod atomic_open_tests {
+    use super::*;
+    use crate::policy::Policy;
+
+    fn valid_aifm_policy_json() -> String {
+        let json = serde_json::to_string(&Policy::default_aifm()).unwrap();
+        Policy::parse_strict_aifm(json.as_bytes()).expect("valid strict aifm policy");
+        json
+    }
+
+    #[test]
+    fn aifm_store_open_rejected_initial_policy_never_bricks_subsequent_valid_open() {
+        let dir = tempfile::Builder::new()
+            .prefix("aifm-atomic-open-")
+            .tempdir()
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let inst = Uuid::new_v4();
+        let tenant = Uuid::new_v4();
+        let redactor = Redactor::new(Vec::new());
+
+        // 1. First boot with a policy rejected by strict AIFM validation MUST fail...
+        let invalid_policy = r#"{"allowed_argv":[["/bin/sh","-c","id"]],"denied_executables":[]}"#;
+        let err = AifmStore::open(
+            dir.path(),
+            inst,
+            tenant,
+            invalid_policy,
+            &"a".repeat(64),
+            "bootstrap-invalid",
+            1_700_000_000,
+            redactor.clone(),
+        )
+        .expect_err("strict AIFM parser must reject default_action=allow");
+        assert!(
+            err.to_string().contains("strict AIFM"),
+            "unexpected error: {err}"
+        );
+
+        // 2. ...WITHOUT leaving a 4096-byte user_version=0 SQLite file that permanently bricks
+        //    subsequent boots with a valid policy (BUG-SIGKILL-02).
+        let valid_policy = valid_aifm_policy_json();
+        let store = AifmStore::open(
+            dir.path(),
+            inst,
+            tenant,
+            &valid_policy,
+            &"b".repeat(64),
+            "bootstrap-valid",
+            1_700_000_010,
+            redactor,
+        )
+        .expect("subsequent valid AifmStore::open must succeed cleanly after failed first boot");
+        assert_eq!(store.verify_audit_chain().unwrap(), 1);
+    }
+
+    #[test]
+    fn aifm_store_open_refuses_preexisting_legacy_user_version_without_modifying_bytes() {
+        let dir = tempfile::Builder::new()
+            .prefix("aifm-legacy-ro-")
+            .tempdir()
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let db_path = dir.path().join(AIFM_DB_FILENAME);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.pragma_update(None, "user_version", 1i64).unwrap();
+            conn.execute("CREATE TABLE legacy_marker (id INTEGER PRIMARY KEY)", [])
+                .unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let before = std::fs::read(&db_path).unwrap();
+
+        let err = AifmStore::open(
+            dir.path(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            &valid_aifm_policy_json(),
+            &"c".repeat(64),
+            "bootstrap-valid",
+            1_700_000_020,
+            Redactor::new(Vec::new()),
+        )
+        .expect_err("legacy user_version=1 must be rejected fail-closed");
+        assert!(
+            err.to_string().contains("schema version 1"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&db_path).unwrap(),
+            before,
+            "CDX-GUARD-022: legacy DB bytes must remain untouched on disk"
+        );
+    }
 }

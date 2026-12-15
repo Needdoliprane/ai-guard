@@ -110,6 +110,10 @@ function WorkspaceApp() {
     localeRef.current = locale;
   }, [locale]);
   const toast = useToast();
+  // UX-14: Never carry stale toasts across locale switches (prevents French alerts stuck on English views).
+  useEffect(() => {
+    toast.clear();
+  }, [locale, toast]);
 
   // Theme with system-preference change listener per Modern Web Guidance
   const [dark, setDark] = useState<boolean>(() =>
@@ -194,6 +198,7 @@ function WorkspaceApp() {
   }, [identity]);
 
   const teardownSession = useCallback((notice?: string, tone: "error" | "info" = "error") => {
+    toast.clear();
     capsAbortRef.current?.abort();
     apiRef.current?.close();
     apiRef.current = null;
@@ -208,7 +213,7 @@ function WorkspaceApp() {
     setEgressAutoDraft(null);
     setSessionAutoWizard(false);
     if (notice) setLoginNotice({ text: notice, tone });
-  }, []);
+  }, [toast]);
 
   // Ensure SSE streams & OIDC timers close cleanly when unloading the page
   useEffect(() => {
@@ -238,8 +243,14 @@ function WorkspaceApp() {
       })
       .catch((err) => {
         if (controller.signal.aborted || err instanceof HumanSuperseded) return;
-        // Graceful fallback if endpoint is absent on older backend build (never invent fake true flags).
-        setRuntimeCaps(null);
+        // Preserve already-verified runtime capabilities across transient 429/5xx/timeout hiccups;
+        // clear only if the endpoint explicitly reports absence/4xx refusal or contract mismatch.
+        const isTransient =
+          (err instanceof HumanApiError && (err.status === 429 || err.status >= 500)) ||
+          (err instanceof DOMException && err.name === "TimeoutError");
+        if (!isTransient) {
+          setRuntimeCaps(null);
+        }
       });
     return () => controller.abort();
   }, [context, refreshSignal]);
@@ -353,6 +364,7 @@ function WorkspaceApp() {
   }, []);
 
   const handleSignOut = async () => {
+    toast.clear();
     const oidc = oidcRef.current;
     oidcRef.current = null;
     capsAbortRef.current?.abort();
@@ -402,6 +414,7 @@ function WorkspaceApp() {
     if (!api) return;
     try {
       const selected = api.selectContext(next.id);
+      toast.clear();
       setContext(selected);
       navigateView(can(selected, "summary_read") ? "overview" : "sessions", true);
     } catch (err) {

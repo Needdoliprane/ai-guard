@@ -374,6 +374,30 @@ function writeOfflineShowcaseHtml(demos, reels) {
   const validReels = reels.filter(Boolean);
   const comparePairs = [
     {
+      id: "m58-ed25519-sealed-vs-obsidian-journal",
+      title: "M58 V4 Checkpoints Signés Ed25519 (Tamper Refusé) & Seatbelt macOS : Store15 ↔ Journal Obsidian",
+      beforeLabel: "Store15 scellé Ed25519 (verify-audit PASS, falsification 1 car. & ré-hachage refusés)",
+      afterLabel: "Journal après F5 dur (Obsidian Dark) & confinement noyau macOS Seatbelt (13/13 PASS)",
+      beforeSrc: "50-m58-live-ed25519-signed-checkpoints-tamper-and-macos-seatbelt-local-pro/steps/02-m58-50-02-ed25519-checkpoints-verified-and-integrity-clean.png",
+      afterSrc: "50-m58-live-ed25519-signed-checkpoints-tamper-and-macos-seatbelt-local-pro/steps/03-m58-50-03-journal-ed25519-sealed-and-seatbelt-pass.png",
+    },
+    {
+      id: "m58-dual-tenant-asterive-vs-beryl-isolation",
+      title: "M58 V4 Isolation Live Bi-Tenant : Astérive Systèmes (A) ↔ Béryl Conseil (B · 0 Fuite)",
+      beforeLabel: "Session 1 (Astérive A) — Règle exclusive api.asterive.example:443 publiée",
+      afterLabel: "Session 2 (Béryl B · OIDC PKCE) — 0 règle Astérive visible & replay cross-tenant 403/404",
+      beforeSrc: "51-m58-live-multi-tenant-a-vs-b-isolation-cross-tenant-403-and-ux13-14-15/steps/01-m58-51-01-tenant-a-asterive-egress-published.png",
+      afterSrc: "51-m58-live-multi-tenant-a-vs-b-isolation-cross-tenant-403-and-ux13-14-15/steps/session2-tenant-b-beryl-zero-asterive-leak.png",
+    },
+    {
+      id: "m58-chaos-32thread-baseline-vs-post-torture-dark",
+      title: "M58 V4 Chaos 32-Threads M55, FD Exhaustion & BUG-SIGKILL-02 : Avant ↔ Après F5 Obsidian",
+      beforeLabel: "Ligne de base Store15 avant matrice Chaos M55 (500 SSRF / 200 JCS) & BUG-SIGKILL-02",
+      afterLabel: "Intégrité Store15 intacte après 37+ tests adversariaux lourds, F5 dur & doctor fail-closed",
+      beforeSrc: "52-m58-live-chaos-32thread-m55-adversarial-fd-exhaustion-and-aifm-atomic-open/steps/01-m58-52-01-store15-baseline-before-chaos-torture.png",
+      afterSrc: "52-m58-live-chaos-32thread-m55-adversarial-fd-exhaustion-and-aifm-atomic-open/steps/03-m58-52-03-obsidian-dark-integrity-intact-after-full-battery.png",
+    },
+    {
       id: "m58-sigkill-fail-closed-vs-recovered-store15",
       title: "M58 V3 Crash SIGKILL (BUG-SIGKILL-01 Corrigé) → Reprise Store15 & Pod Lié Durable",
       beforeLabel: "Pendant SIGKILL (kill -9) — Bandeau vert purgé immédiatement (CDX-GUARD-020)",
@@ -502,7 +526,7 @@ function writeOfflineShowcaseHtml(demos, reels) {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ai-guard — Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v7 (Mandat 58)</title>
+<title>ai-guard — Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v8 (Mandat 58)</title>
 <style>
   :root {
     --bg: #090b10; --surface: #111520; --surface-2: #171d2c; --border: #252f44;
@@ -583,7 +607,7 @@ function writeOfflineShowcaseHtml(demos, reels) {
   <div class="brand">
     <span class="pill">OVPT · ai-guard</span>
     <div>
-      <h1 style="font-size:17px">Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v7 (Mandat 58)</h1>
+      <h1 style="font-size:17px">Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v8 (Mandat 58)</h1>
       <div class="muted" style="font-size:12px">100 % hors-ligne · 5 Reels xfade · Comparateur Avant/Après (${comparePairs.length} paires) · Storyboard · WebVTT FR/EN · B1..B6 · Zéro mock · Zéro secret · v0.0.1</div>
     </div>
   </div>
@@ -1022,14 +1046,17 @@ function main() {
   const master = buildCinemaReel(demos, {
     key: "__master__",
     prefix: "00-ai-guard-master-showcase",
-    badge: "MASTER REEL 29ch",
-    title: "ai-guard — Master Product Showcase 2026 (29 Chapitres · Crossfade 1080p)",
+    badge: "MASTER REEL 32ch",
+    title: "ai-guard — Master Product Showcase 2026 (32 Chapitres · Crossfade 1080p)",
     description:
-      "Bande-annonce complète des 29 capacités phares d’ai-guard : Boucle Complète M58 Vagues 1, 2 & 3 (Qualification physique G06 MySQL 8.4 TLS/mTLS 4/4 + 35 tables, Moteur Jev réel TypeSafe + crash SIGKILL + rafale G10 100+1 + refus Docker bridge, Confinement noyau Podman ro/net-none + audit WCAG 2.2 AA 9 vues, OIDC PKCE S256 live groups vs affectation + 0 fuite Finance C + Deny-Wins JWT vivant, OpenAI Opt-In SSRF + 18 CONNECT / 40 Authority + Store15 1-octet tamper, Egress 16 règles manuel, Éphémères 6 étapes & Ateliers RH/R&D, Kill-Switch double session Proxy WS B coupé / D vivant).",
-    thumb: "48-m58-live-jev-typesafe-sigkill-crash-recovery-and-g10-100-burst/thumbnail.png",
+      "Bande-annonce complète des 32 capacités phares d’ai-guard : Boucle Complète M58 Vagues 1 à 4 (Checkpoints signés Ed25519 & macOS Seatbelt local-pro, Isolation bi-tenant Astérive A vs Béryl B + stress 9 vues UX-13/14/15 0×429, Matrice Chaos 32-threads M55 + FD exhaustion + BUG-SIGKILL-02 atomique, Qualification physique G06 MySQL 8.4.13 TLS/mTLS, Jev réel jev-1.14.0 + crash SIGKILL + G10 100+1, Confinement Podman + WCAG 2.2 AA 9 vues, OIDC PKCE S256 live groups vs affectation + Deny-Wins JWT vivant, OpenAI Opt-In SSRF + Store15 1-octet tamper, Kill-Switch double proxy WS).",
+    thumb: "50-m58-live-ed25519-signed-checkpoints-tamper-and-macos-seatbelt-local-pro/thumbnail.png",
     writeYoutubeDesc: true,
     segments: [
-      { slug: "47-m58-live-mysql84-tls-mtls-g06-qualification-and-owned-gateway", start: 1, dur: 8, label: "NOUVEAU M58 V3 — Qualification Physique G06 MySQL 8.4 TLS/mTLS (4/4 Suites + 35 Tables) & UX-11", labelEn: "NEW M58 W3 — Live G06 MySQL 8.4 TLS/mTLS Qualification (4/4 Suites + 35 Tables) & UX-11" },
+      { slug: "50-m58-live-ed25519-signed-checkpoints-tamper-and-macos-seatbelt-local-pro", start: 1, dur: 8, label: "NOUVEAU M58 V4 — Checkpoints Signés Ed25519 (Tamper Refusé) & Seatbelt macOS (local-pro)", labelEn: "NEW M58 W4 — Live Ed25519 Signed Checkpoints (Tamper Refused) & macOS Seatbelt (local-pro)" },
+      { slug: "51-m58-live-multi-tenant-a-vs-b-isolation-cross-tenant-403-and-ux13-14-15", start: 1, dur: 9, label: "NOUVEAU M58 V4 — Isolation Live Bi-Tenant (Astérive A vs Béryl B · 403) & Stress 9 Vues UX-13/14/15", labelEn: "NEW M58 W4 — Live Dual-Tenant Isolation (Astérive A vs Béryl B · 403) & 9-View Stress UX-13/14/15" },
+      { slug: "52-m58-live-chaos-32thread-m55-adversarial-fd-exhaustion-and-aifm-atomic-open", start: 1, dur: 8, label: "NOUVEAU M58 V4 — Chaos 32-Threads M55 (500 SSRF / 200 JCS), FD Exhaustion & BUG-SIGKILL-02", labelEn: "NEW M58 W4 — 32-Thread Chaos M55 (500 SSRF / 200 JCS), FD Exhaustion & BUG-SIGKILL-02" },
+      { slug: "47-m58-live-mysql84-tls-mtls-g06-qualification-and-owned-gateway", start: 1, dur: 8, label: "M58 V3 — Qualification Physique G06 MySQL 8.4.13 TLS/mTLS (4/4 Suites + 35 Tables) & UX-11", labelEn: "M58 W3 — Live G06 MySQL 8.4.13 TLS/mTLS Qualification (4/4 Suites + 35 Tables) & UX-11" },
       { slug: "48-m58-live-jev-typesafe-sigkill-crash-recovery-and-g10-100-burst", start: 1, dur: 9, label: "NOUVEAU M58 V3 — Jev Réel (TypeSafe), Crash Brutal SIGKILL, Rafale G10 100+1 & Refus Docker Bridge", labelEn: "NEW M58 W3 — Real TypeSafe Jev, Live SIGKILL Recovery, G10 100+1 Burst & Docker Bridge Refusal" },
       { slug: "49-m58-live-podman-confinement-network-none-ro-rootfs-and-9view-a11y", start: 1, dur: 9, label: "NOUVEAU M58 V3 — Confinement Noyau Podman (ro / --network none) & Audit WCAG 2.2 AA 9/9 Vues", labelEn: "NEW M58 W3 — Real Podman Kernel Confinement (ro / --network none) & 9-View WCAG 2.2 AA Audit" },
       { slug: "45-m58-live-oidc-pkce-groups-vs-affectation-and-deny-wins", start: 2, dur: 9, label: "M58 V2 — OIDC PKCE S256 Live (affectation sans groups), 0 Fuite C & Deny-Wins", labelEn: "M58 W2 — Live OIDC PKCE S256 (affectation w/o groups), 0 Leak C & Deny-Wins" },
@@ -1143,7 +1170,7 @@ function main() {
   const reels = [master, dataWorkspacesReel, teaser, security, incidentArch].filter(Boolean);
   writeOfflineShowcaseHtml(demos, reels);
   console.log(
-    `[generate-showcase] PASS — showcase.html v7 (${demos.length} demos) + ` +
+    `[generate-showcase] PASS — showcase.html v8 (${demos.length} demos) + ` +
       reels.map((r) => `${r.filename} (${r.durationSec}s, ${r.sizeKb} Kio, ${r.chapters.length} ch)`).join(" + "),
   );
 }
