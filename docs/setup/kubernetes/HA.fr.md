@@ -66,6 +66,11 @@ Le contrôleur efface le marqueur au démarrage. Les deux sondes exigent un marq
   - En déploiement **multi-tenant**, partitionner des ensembles disjoints de tenants sur des
     Déploiements `gateway` distincts derrière les façades stateless HA `ingress` et `dashboard`
     (`replicas: 2`).
+- **Plafonds de débit et d'équité par réplica (`OPUS-164`)** : les plafonds d'équité/concurrence
+  d'`ingress` (`StreamFairness`, `MAX_CONCURRENT`, `MAX_UPLOADS*`, `MAX_SSE_EXCHANGES`,
+  `MAX_STREAMS_PER_KEY`) et le limiteur L7 de `gateway` (`l7_rate_limit_middleware`) sont locaux
+  en mémoire par Pod. Avec `replicas: N` (ex. `replicas: 2` sur `ingress` QA), le plafond agrégé
+  effectif est `limite × N` (aucun compteur partagé externe n'est requis).
 
 ## 4. Commandes de qualification
 

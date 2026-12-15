@@ -19,7 +19,9 @@
 //!   cryptographically to `(tenant_id, owner_principal_id, workspace_id, generation)`.
 
 use crate::egress::browser_profile::verify_worker_zero_llm_secrets;
-use crate::runtime::kubernetes::runtime_class::network_policy_has_wildcard_egress;
+use crate::runtime::kubernetes::runtime_class::{
+    network_policy_has_public_ip_block, network_policy_has_wildcard_egress,
+};
 use hmac::{Hmac, Mac};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -1068,44 +1070,79 @@ pub fn build_kubernetes_workspace_network_policy(
 }
 
 /// Kubernetes NetworkPolicies are a union: refuse the start when another policy that may
-/// select the workspace Pod opens wildcard egress (fail-closed, like CDX-GUARD-007 for Jobs).
+/// select the workspace Pod opens wildcard egress or a public `ipBlock` (fail-closed,
+/// matching CDX-GUARD-007 / OPUS-032).
 fn verify_workspace_network_policies(pod: &Value, policies: &Value) -> Result<(), String> {
+    let pod_ns = pod["metadata"]["namespace"].as_str();
     let label = |key: &str| pod["metadata"]["labels"][key].as_str();
     let items = policies["items"]
         .as_array()
         .ok_or("NetworkPolicy list unavailable (fail-closed)")?;
     for policy in items {
+        if let (Some(expected_ns), Some(item_ns)) =
+            (pod_ns, policy["metadata"]["namespace"].as_str())
+            && item_ns != expected_ns
+        {
+            continue;
+        }
         let selector = &policy["spec"]["podSelector"];
-        // `matchLabels: {k: v}` is the requirement `{key: k, operator: In, values: [v]}`.
-        let from_labels = selector["matchLabels"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(key, value)| json!({ "key": key, "operator": "In", "values": [value] }));
-        let from_exprs = selector["matchExpressions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .cloned();
-        let selected = from_labels.chain(from_exprs).all(|expr| {
-            let value = label(expr["key"].as_str().unwrap_or_default());
-            let listed = value.is_some_and(|v| {
-                expr["values"]
+        let selected = if !selector.is_object() {
+            // Malformed selector fails closed as potentially matching.
+            true
+        } else {
+            let labels_malformed = selector
+                .get("matchLabels")
+                .is_some_and(|v| !v.is_null() && !v.is_object())
+                || selector
+                    .get("matchLabels")
+                    .and_then(Value::as_object)
+                    .is_some_and(|map| map.values().any(|v| !v.is_string()));
+            let exprs_malformed = selector
+                .get("matchExpressions")
+                .is_some_and(|v| !v.is_null() && !v.is_array());
+            if labels_malformed || exprs_malformed {
+                true
+            } else {
+                // `matchLabels: {k: v}` is the requirement `{key: k, operator: In, values: [v]}`.
+                let from_labels = selector["matchLabels"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(key, value)| json!({ "key": key, "operator": "In", "values": [value] }));
+                let from_exprs = selector["matchExpressions"]
                     .as_array()
-                    .is_some_and(|vs| vs.iter().any(|x| x == v))
-            });
-            match expr["operator"].as_str() {
-                Some("In") => listed,
-                Some("NotIn") => !listed,
-                Some("Exists") => value.is_some(),
-                Some("DoesNotExist") => value.is_none(),
-                _ => true,
+                    .into_iter()
+                    .flatten()
+                    .cloned();
+                from_labels.chain(from_exprs).all(|expr| {
+                    let Some(key) = expr["key"].as_str() else {
+                        return true;
+                    };
+                    let value = label(key);
+                    match expr["operator"].as_str() {
+                        Some("In") => match expr["values"].as_array() {
+                            Some(vs) => value.is_some_and(|v| vs.iter().any(|x| x == v)),
+                            None => true,
+                        },
+                        Some("NotIn") => match expr["values"].as_array() {
+                            Some(vs) => !value.is_some_and(|v| vs.iter().any(|x| x == v)),
+                            None => true,
+                        },
+                        Some("Exists") => value.is_some(),
+                        Some("DoesNotExist") => value.is_none(),
+                        _ => true,
+                    }
+                })
             }
-        });
-        if selected && network_policy_has_wildcard_egress(policy.pointer("/spec/egress")) {
+        };
+        let egress = policy.pointer("/spec/egress");
+        if selected
+            && (network_policy_has_wildcard_egress(egress)
+                || network_policy_has_public_ip_block(egress))
+        {
             let name = policy["metadata"]["name"].as_str().unwrap_or("?");
             return Err(format!(
-                "NetworkPolicy '{name}' may select the workspace Pod with wildcard egress (fail-closed)"
+                "NetworkPolicy '{name}' may select the workspace Pod with wildcard or public ipBlock egress (fail-closed)"
             ));
         }
     }
@@ -2240,5 +2277,67 @@ mod proxy_key_rotation_tests {
         let without =
             build_zero_secret_worker_env(&record, None).expect("worker env without origin");
         assert!(!without.contains_key("UNLEASH_WEB_PUBLIC_ORIGIN"));
+    }
+
+    #[test]
+    fn opus_032_workspace_network_policy_verifier_fails_closed_on_malformed_and_public_ip_block() {
+        let pod = json!({
+            "metadata": {
+                "namespace": "ai-guard",
+                "labels": {
+                    "app.kubernetes.io/component": "persistent-workspace",
+                    "ai-guard.ovpt.io/workspace-id": "ws-1"
+                }
+            }
+        });
+        // Public /24 ipBlock selecting the workspace Pod must be refused fail-closed.
+        let public_ip = json!({
+            "items": [{
+                "metadata": { "name": "allow-public-24", "namespace": "ai-guard" },
+                "spec": {
+                    "podSelector": {},
+                    "egress": [{ "to": [{ "ipBlock": { "cidr": "198.51.100.0/24" } }] }]
+                }
+            }]
+        });
+        assert!(verify_workspace_network_policies(&pod, &public_ip).is_err());
+
+        // Malformed matchLabels value (non-string) must fail closed, never silently skip.
+        let malformed_labels = json!({
+            "items": [{
+                "metadata": { "name": "malformed-labels", "namespace": "ai-guard" },
+                "spec": {
+                    "podSelector": { "matchLabels": { "role": 42 } },
+                    "egress": [{}]
+                }
+            }]
+        });
+        assert!(verify_workspace_network_policies(&pod, &malformed_labels).is_err());
+
+        // Malformed matchExpressions values (non-array) must fail closed.
+        let malformed_expr = json!({
+            "items": [{
+                "metadata": { "name": "malformed-expr", "namespace": "ai-guard" },
+                "spec": {
+                    "podSelector": {
+                        "matchExpressions": [{ "key": "role", "operator": "In", "values": "bad" }]
+                    },
+                    "egress": [{}]
+                }
+            }]
+        });
+        assert!(verify_workspace_network_policies(&pod, &malformed_expr).is_err());
+
+        // Foreign namespace wildcard policy does not affect this Pod's namespace.
+        let foreign_ns = json!({
+            "items": [{
+                "metadata": { "name": "other-ns-open", "namespace": "other-ns" },
+                "spec": {
+                    "podSelector": {},
+                    "egress": [{}]
+                }
+            }]
+        });
+        assert!(verify_workspace_network_policies(&pod, &foreign_ns).is_ok());
     }
 }

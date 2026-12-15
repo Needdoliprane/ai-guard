@@ -1502,10 +1502,23 @@ fn owned_oidc_allowlist_excludes_methods_and_reads_closed_by_contract() {
         "/human/identity",
         "/human/admin/configuration",
         "/human/export",
+        "/human/ephemeral-sandboxes",
+        "/human/persistent-workspaces",
     ] {
         assert!(
             routes.contains(&(axum::http::Method::GET, documented_read)),
             "missing documented OIDC read: GET {documented_read}"
+        );
+    }
+    for opus_029_post in [
+        "/human/ephemeral-sandboxes/{operation_id}/kill",
+        "/human/persistent-workspaces/{workspace_id}/pause",
+        "/human/persistent-workspaces/{workspace_id}/kill",
+        "/human/data-workspaces/{data_workspace_id}/kill-switch",
+    ] {
+        assert!(
+            routes.contains(&(axum::http::Method::POST, opus_029_post)),
+            "OPUS-029: missing documented OIDC control route: POST {opus_029_post}"
         );
     }
     for (method, path) in routes {

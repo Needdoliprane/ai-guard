@@ -315,7 +315,9 @@ export function SessionsView({
       workspacesEnabled && typeof api.listPersistentWorkspaces === "function"
         ? api.listPersistentWorkspaces(controller.signal)
         : Promise.resolve([]),
-      workspacesEnabled && typeof api.listEphemeralSandboxes === "function"
+      workspacesEnabled &&
+      context.mode === "administration" &&
+      typeof api.listEphemeralSandboxes === "function"
         ? api.listEphemeralSandboxes(controller.signal)
         : Promise.resolve(null),
     ]);

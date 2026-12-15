@@ -6021,6 +6021,38 @@ impl AifmStore {
         })
     }
 
+    /// OPUS-114: Autonomous retention sweep purging expired UI tickets and sessions
+    /// (and their stored `owner_display_name` PII) beyond `UI_ACCESS_PURGE_GRACE_SECS`,
+    /// independent of future `ui-ticket` issuance so idle or killed installations never
+    /// retain expired access rows indefinitely.
+    pub fn sweep_expired_ui_access(&self, now_unix: i64) -> Result<(u64, u64), AifmStoreError> {
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| AifmStoreError::Unavailable("begin ui access sweep tx failed".into()))?;
+        let cutoff = now_unix.saturating_sub(UI_ACCESS_PURGE_GRACE_SECS);
+        let tickets = tx
+            .execute(
+                "DELETE FROM persistent_workspace_ui_tickets WHERE expires_at <= ?1",
+                params![cutoff],
+            )
+            .map_err(|_| AifmStoreError::Unavailable("sweep expired ui tickets failed".into()))?
+            as u64;
+        let sessions = tx
+            .execute(
+                "DELETE FROM persistent_workspace_ui_sessions WHERE expires_at <= ?1",
+                params![cutoff],
+            )
+            .map_err(|_| AifmStoreError::Unavailable("sweep expired ui sessions failed".into()))?
+            as u64;
+        tx.commit()
+            .map_err(|_| AifmStoreError::Unavailable("commit ui access sweep tx failed".into()))?;
+        Ok((tickets, sessions))
+    }
+
     /// Accepted UI proxy traffic keeps the workspace awake: AIFM compares `last_active_at`
     /// with `idle_sleep_secs`, so one write per `min(60, idle_sleep_secs / 2)` seconds
     /// keeps it below the threshold.
@@ -6240,7 +6272,7 @@ impl AifmStore {
             .map_err(|_| AifmStoreError::Unavailable("purge checkpoints on kill failed".into()))?;
         tx.execute(
             "UPDATE persistent_workspaces
-             SET latest_checkpoint_sha256 = NULL, latest_checkpoint_bytes = NULL
+             SET latest_checkpoint_sha256 = NULL, latest_checkpoint_bytes = NULL, storage_bytes_used = 0
              WHERE workspace_id = ?1 AND installation_id = ?2 AND tenant_id = ?3",
             params![&ws_str, installation_id.to_string(), tenant_id.to_string()],
         )
@@ -6249,6 +6281,7 @@ impl AifmStore {
         })?;
         record.latest_checkpoint_sha256 = None;
         record.latest_checkpoint_bytes = None;
+        record.storage_bytes_used = 0;
         // A retry can still remove the volume. Keep the original stop receipt intact.
         if record.state != PersistentWorkspaceStateV1::Killed {
             record.generation = record.generation.saturating_add(1);

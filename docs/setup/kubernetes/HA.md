@@ -66,6 +66,12 @@ The controller clears the marker on startup. Both probes require a marker update
     fast warm recovery (~3–5 s without RWO attach/detach) backed by HA MySQL.
   - For **multi-tenant** active-active scaling, shard disjoint tenant sets across separate
     gateway Deployments behind the `replicas: 2` stateless `ingress` and `dashboard` facades.
+- **Per-replica rate-limit & fairness ceilings (`OPUS-164`)**: `ingress` concurrency/fairness
+  caps (`StreamFairness`, `MAX_CONCURRENT`, `MAX_UPLOADS*`, `MAX_SSE_EXCHANGES`,
+  `MAX_STREAMS_PER_KEY`) and `gateway` L7 rate limits (`l7_rate_limit_middleware`) are
+  process-local in memory. In `replicas: N` profiles (e.g. `replicas: 2` on QA `ingress`),
+  the effective aggregate ceiling across the service scales as `limit × N` (no shared external
+  counter store is assumed).
 
 ## 4. Verification Commands
 

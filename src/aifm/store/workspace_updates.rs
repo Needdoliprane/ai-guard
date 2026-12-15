@@ -5,7 +5,10 @@ pub(super) const CHECKPOINT: &str = "UPDATE persistent_workspaces
         SELECT sha256, size_bytes FROM persistent_workspace_checkpoints
         WHERE workspace_id = ?3 AND installation_id = ?4 AND tenant_id = ?5
         ORDER BY created_at DESC, audit_seq DESC LIMIT 1
-    ), storage_bytes_used = MAX(storage_bytes_used, ?1), updated_at = MAX(updated_at, ?2)
+    ), storage_bytes_used = COALESCE((
+        SELECT SUM(size_bytes) FROM persistent_workspace_checkpoints
+        WHERE workspace_id = ?3 AND installation_id = ?4 AND tenant_id = ?5
+    ), ?1), updated_at = MAX(updated_at, ?2)
     WHERE workspace_id = ?3 AND installation_id = ?4 AND tenant_id = ?5";
 
 #[test]
@@ -21,10 +24,10 @@ fn latest_checkpoint_follows_capture_time_then_audit_order() {
             workspace_id, installation_id, tenant_id, sha256, size_bytes, created_at, audit_seq);",
     )
     .unwrap();
-    for (seq, at, size, hash, latest, bytes) in [
-        (1, 200, 9, "first", "first", 9),
-        (2, 100, 8, "late", "first", 9),
-        (3, 200, 6, "same-second", "same-second", 6),
+    for (seq, at, size, hash, latest, bytes, total) in [
+        (1, 200, 9, "first", "first", 9, 9),
+        (2, 100, 8, "late", "first", 9, 17),
+        (3, 200, 6, "same-second", "same-second", 6, 23),
     ] {
         db.execute(
             "INSERT INTO persistent_workspace_checkpoints VALUES ('w','i','t',?1,?2,?3,?4)",
@@ -41,7 +44,7 @@ fn latest_checkpoint_follows_capture_time_then_audit_order() {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .unwrap();
-        assert_eq!(summary, (latest.to_owned(), bytes, 9, 200));
+        assert_eq!(summary, (latest.to_owned(), bytes, total, 200));
     }
 }
 

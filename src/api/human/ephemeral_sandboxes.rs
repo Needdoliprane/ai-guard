@@ -97,13 +97,21 @@ async fn resolve_caller(
             selected_context(&state, &proof, &headers_owned)?
         };
         let principal_id = canonical_human_principal_id(scope.principal())?;
-        let can_stop = scope.mode() == ContextModeV1::Administration
-            && scope.has_capability(HumanCapabilityV1::StopSession);
-        if require_stop && !can_stop {
+        let is_admin = scope.mode() == ContextModeV1::Administration;
+        if require_stop {
+            if !is_admin || !scope.has_capability(HumanCapabilityV1::StopSession) {
+                return Err(failure(
+                    StatusCode::FORBIDDEN,
+                    "permission_denied",
+                    "This context does not hold permission to stop ephemeral sandboxes.",
+                    "review_permissions",
+                ));
+            }
+        } else if !is_admin || !scope.has_capability(HumanCapabilityV1::ReadTenantMetadata) {
             return Err(failure(
                 StatusCode::FORBIDDEN,
                 "permission_denied",
-                "This context does not hold permission to stop ephemeral sandboxes.",
+                "This context does not hold permission to inspect tenant ephemeral sandboxes.",
                 "review_permissions",
             ));
         }

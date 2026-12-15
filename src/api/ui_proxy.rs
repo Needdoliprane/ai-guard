@@ -43,6 +43,7 @@ use ring::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -685,13 +686,32 @@ async fn proxy_workspace_inner(
     };
     let remaining = service.ui_session_remaining(verified.expires_at);
     let endpoint = verified.internal_ui_endpoint.clone();
+    let activity_session = verified.clone();
     let end = lifetime::session_end(remaining, async move {
         wait_for_session_revocation(&mut ws_rev_rx, &mut ks_rx, &verified).await
     });
     let mut response = if is_ws_upgrade {
-        proxy_websocket(&endpoint, signed_headers, rest, request, end).await
+        proxy_websocket(
+            &endpoint,
+            signed_headers,
+            rest,
+            request,
+            end,
+            Arc::clone(&service),
+            activity_session,
+        )
+        .await
     } else {
-        proxy_http_or_sse(&endpoint, signed_headers, rest, request, end).await
+        proxy_http_or_sse(
+            &endpoint,
+            signed_headers,
+            rest,
+            request,
+            end,
+            Arc::clone(&service),
+            activity_session,
+        )
+        .await
     };
     response.extensions_mut().insert(log_meta);
     response
@@ -739,6 +759,8 @@ async fn proxy_http_or_sse(
     rest: &str,
     request: Request,
     end: lifetime::SessionEnd,
+    service: Arc<crate::aifm::AifmService>,
+    activity_session: VerifiedUiProxySessionV1,
 ) -> Response {
     let target_path = build_upstream_target_path(rest, request.uri().query());
     let base = endpoint.trim_end_matches('/');
@@ -830,6 +852,7 @@ async fn proxy_http_or_sse(
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(16);
     let mut upstream_stream = upstream_resp.bytes_stream();
     let upstream_end = end.clone();
+    let mut last_touch_unix = service.now_unix();
     tokio::spawn(async move {
         loop {
             let chunk = tokio::select! {
@@ -841,6 +864,13 @@ async fn proxy_http_or_sse(
             };
             match chunk {
                 Some(Ok(bytes)) => {
+                    if !bytes.is_empty() {
+                        let now = service.now_unix();
+                        if now != last_touch_unix {
+                            last_touch_unix = now;
+                            service.touch_persistent_workspace_activity_now(&activity_session);
+                        }
+                    }
                     let sent = tokio::select! {
                         biased;
                         _ = upstream_end.clone() => false,
@@ -871,6 +901,8 @@ async fn proxy_websocket(
     rest: &str,
     request: Request,
     end: lifetime::SessionEnd,
+    service: Arc<crate::aifm::AifmService>,
+    activity_session: VerifiedUiProxySessionV1,
 ) -> Response {
     let Some(client_ws_key) = request
         .headers()
@@ -967,6 +999,7 @@ async fn proxy_websocket(
             code: CloseCode::Policy,
             reason: "workspace_revoked".into(),
         }));
+        let mut last_touch_unix = service.now_unix();
         loop {
             tokio::select! {
                 biased;
@@ -979,6 +1012,14 @@ async fn proxy_websocket(
                     match msg {
                         Some(Ok(m)) => {
                             let is_close = matches!(m, WsMessage::Close(_));
+                            let is_activity = matches!(m, WsMessage::Text(_) | WsMessage::Binary(_));
+                            if is_activity {
+                                let now = service.now_unix();
+                                if now != last_touch_unix {
+                                    last_touch_unix = now;
+                                    service.touch_persistent_workspace_activity_now(&activity_session);
+                                }
+                            }
                             let ok = tokio::select! {
                                 biased;
                                 _ = end.clone() => {
@@ -1004,6 +1045,14 @@ async fn proxy_websocket(
                     match msg {
                         Some(Ok(m)) => {
                             let is_close = matches!(m, WsMessage::Close(_));
+                            let is_activity = matches!(m, WsMessage::Text(_) | WsMessage::Binary(_));
+                            if is_activity {
+                                let now = service.now_unix();
+                                if now != last_touch_unix {
+                                    last_touch_unix = now;
+                                    service.touch_persistent_workspace_activity_now(&activity_session);
+                                }
+                            }
                             let ok = tokio::select! {
                                 biased;
                                 _ = end.clone() => {

@@ -3621,3 +3621,114 @@ async fn opus_195_planted_session_cookie_does_not_hide_the_owner_session() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[tokio::test]
+async fn opus_035_036_114_ws_traffic_storage_accounting_and_autonomous_sweep() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let (ws_id, _, ticket) = provision_workspace(&gw, &client).await;
+    let cookie = open_workspace_ui(&client, &base, &ws_id, &ticket).await;
+    let workspace_id = Uuid::parse_str(&ws_id).unwrap();
+
+    // 1. OPUS-035: active WebSocket frames advance last_active_at even without new HTTP requests.
+    let (ws_status, ws_opt) = dial_proxy_websocket(
+        gw.addr,
+        &format!("/ui-proxy/workspaces/{ws_id}/ws/events"),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(ws_status, 101);
+    let mut ws_stream = ws_opt.expect("WS upgrade through UI proxy");
+    gw.clock.advance(120);
+    ws_stream
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            "active-terminal-keystroke".into(),
+        ))
+        .await
+        .unwrap();
+    let echoed = tokio::time::timeout(Duration::from_secs(5), ws_stream.next())
+        .await
+        .expect("echo frame timeout")
+        .expect("echo frame present")
+        .expect("echo frame ok");
+    assert!(matches!(
+        echoed,
+        tokio_tungstenite::tungstenite::Message::Text(_)
+    ));
+    let active_after_ws = gw
+        .service
+        .store()
+        .get_persistent_workspace(gw.installation_id, gw.tenant_id, workspace_id)
+        .unwrap()
+        .unwrap()
+        .last_active_at;
+    assert_eq!(
+        active_after_ws,
+        BASE_NOW + 120,
+        "OPUS-035: active WebSocket traffic must advance last_active_at"
+    );
+    let _ = ws_stream.close(None).await;
+
+    // 2. OPUS-036: storage_bytes_used reflects the exact sum of retained checkpoints and resets to 0 on kill.
+    let ckpt_url = format!(
+        "{base}/api/v1/installations/{}/persistent-workspaces/{ws_id}/checkpoint",
+        gw.installation_id
+    );
+    let mut sum_bytes = 0u64;
+    for i in 0..3 {
+        gw.clock.advance(1);
+        let resp = client
+            .post(&ckpt_url)
+            .bearer_auth(AIFM_OP_TOKEN)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "checkpoint {i}");
+        let body: Value = resp.json().await.unwrap();
+        sum_bytes += body["size_bytes"].as_u64().unwrap();
+    }
+    let rec_after_ckpts = gw
+        .service
+        .store()
+        .get_persistent_workspace(gw.installation_id, gw.tenant_id, workspace_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rec_after_ckpts.storage_bytes_used, sum_bytes,
+        "OPUS-036: storage_bytes_used must reflect total retained checkpoint bytes"
+    );
+
+    // 3. OPUS-114: autonomous sweep_expired_ui_access purges expired tickets/sessions without a new ticket call.
+    gw.clock.advance(8 * 3600 + 3600 + 5);
+    let (purged_tickets, purged_sessions) = gw
+        .service
+        .store()
+        .sweep_expired_ui_access(gw.clock.now_unix())
+        .unwrap();
+    assert!(purged_tickets >= 1 && purged_sessions >= 1);
+
+    // Kill resets storage_bytes_used to 0 alongside checkpoint purge.
+    let kill_resp = client
+        .post(format!(
+            "{base}/api/v1/installations/{}/persistent-workspaces/{ws_id}/kill",
+            gw.installation_id
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({ "remove_volume": true, "reason": "m75_test" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kill_resp.status(), StatusCode::OK);
+    let rec_killed = gw
+        .service
+        .store()
+        .get_persistent_workspace(gw.installation_id, gw.tenant_id, workspace_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec_killed.storage_bytes_used, 0);
+}

@@ -1031,9 +1031,10 @@ impl AifmService {
                     active_meta.revision
                 );
                 if initial_sha != active_meta.content_sha256 {
-                    eprintln!(
-                        "AIFM-023 Mode 2 startup notice: --policy file is seed-only and superseded by durable API revision {} (generation {}, sha256={}).",
-                        active_meta.revision, active_meta.generation, active_meta.content_sha256
+                    crate::observability::gateway_warn_with(
+                        "aifm.policy.seed_superseded",
+                        Some(&options.tenant_id.to_string()),
+                        None,
                     );
                 }
             }
@@ -1084,6 +1085,9 @@ impl AifmService {
         };
         let policy_handle =
             LivePolicyHandle::new_managed(snapshot, options.policy_freshness_window_seconds);
+
+        // OPUS-114: Opportunistically purge expired UI tickets/sessions on startup.
+        let _ = store.sweep_expired_ui_access(now);
 
         let service = Arc::new(Self {
             tenant_id: options.tenant_id,
@@ -1676,6 +1680,10 @@ impl AifmService {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&ckpt_dir, std::fs::Permissions::from_mode(0o700));
         }
+        // OPUS-036: Refuse checkpoint capture fail-closed if the gateway volume lacks headroom
+        // for a 64 MiB archive plus a 64 MiB SQLite WAL reserve.
+        ensure_checkpoint_disk_headroom(&ckpt_dir, MIN_CHECKPOINT_DISK_FREE_BYTES)
+            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
         let now = self.clock.now_unix();
         let (checkpoint_id, archive) = workspace_checkpoint_target(workspace_id, now);
         let out_path = ckpt_dir.join(archive);
@@ -1881,6 +1889,12 @@ impl AifmService {
         Ok(session)
     }
 
+    /// OPUS-035: Best-effort throttled activity touch during active WebSocket/SSE streams.
+    pub fn touch_persistent_workspace_activity_now(&self, session: &VerifiedUiProxySessionV1) {
+        let now = self.clock.now_unix();
+        let _ = self.store.touch_persistent_workspace_activity(session, now);
+    }
+
     pub fn kill_persistent_workspace(
         &self,
         identity: &AifmMachineIdentity,
@@ -1985,6 +1999,7 @@ impl AifmService {
             }
         }
         let ui_sessions_revoked = revoked_pre.saturating_add(revoked_post);
+        let _ = self.store.sweep_expired_ui_access(now);
         Ok(PersistentWorkspaceDeleteResponseV1 {
             schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
             workspace_id,
@@ -4440,6 +4455,7 @@ impl AifmService {
         &self,
         actor_id: &str,
     ) -> std::result::Result<KillSwitchMissionReport, AifmServiceError> {
+        let _ = self.store.sweep_expired_ui_access(self.clock.now_unix());
         let pending = self
             .store
             .list_pending_kill_switch_operations(self.installation_id, self.tenant_id)?;
@@ -5977,6 +5993,41 @@ fn workspace_ui_revoked(ks: &KillSwitchCoordinator, tenant: &str, owner: &str, w
         .any(|record| kill_switch_revokes_workspace_ui(record, tenant, owner, ws))
 }
 
+/// OPUS-036: Minimum free space required on the gateway state volume before starting a
+/// checkpoint capture (64 MiB max archive + 64 MiB safety margin for SQLite WAL).
+const MIN_CHECKPOINT_DISK_FREE_BYTES: u64 = 128 * 1024 * 1024;
+
+#[cfg(unix)]
+fn available_disk_bytes(path: &Path) -> std::io::Result<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL byte")
+    })?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let avail = u128::from(stat.f_bavail).saturating_mul(u128::from(stat.f_frsize));
+    Ok(u64::try_from(avail).unwrap_or(u64::MAX))
+}
+
+#[cfg(not(unix))]
+fn available_disk_bytes(_path: &Path) -> std::io::Result<u64> {
+    Ok(u64::MAX)
+}
+
+fn ensure_checkpoint_disk_headroom(path: &Path, required_bytes: u64) -> std::io::Result<()> {
+    let available = available_disk_bytes(path)?;
+    if available < required_bytes {
+        return Err(std::io::Error::other(
+            "insufficient free disk headroom for workspace checkpoint",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod warm_pool_error_mapping_tests {
     use super::*;
@@ -5990,5 +6041,15 @@ mod warm_pool_error_mapping_tests {
         let bound = map_warm_pool_error(WarmPoolError::AttemptAlreadyBound);
         assert_eq!(bound.code, AifmErrorCodeV1::Conflict);
         assert_eq!(bound.status_code(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn opus_036_checkpoint_disk_headroom_fails_closed_when_required_exceeds_free() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(ensure_checkpoint_disk_headroom(dir.path(), 1).is_ok());
+        assert!(
+            ensure_checkpoint_disk_headroom(dir.path(), u64::MAX).is_err(),
+            "OPUS-036: checkpoint preflight must fail closed when disk headroom is insufficient"
+        );
     }
 }
