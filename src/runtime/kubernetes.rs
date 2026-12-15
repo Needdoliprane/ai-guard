@@ -461,13 +461,14 @@ impl KubernetesRuntime {
             .ok_or(KubernetesError::InvalidResponse)?;
         Ok((name.to_owned(), uid.to_owned()))
     }
-    /// CDX-GUARD-011: Delete one warm-pool Pod by exact `(pod_name, pod_uid)` precondition.
+    /// CDX-GUARD-011 / ASTRA-124: Delete one warm-pool Pod by exact `(pod_name, pod_uid)`
+    /// precondition and confirm cluster absence (404) before returning `Ok(true)`.
     pub async fn delete_warm_pool_pod_by_uid(
         &self,
         namespace: &str,
         pod_name: &str,
         pod_uid: &str,
-    ) -> KubernetesResult<()> {
+    ) -> KubernetesResult<bool> {
         if !valid_dns_label(namespace)
             || namespace != self.binding.namespace
             || !valid_dns_label(pod_name)
@@ -484,11 +485,18 @@ impl KubernetesRuntime {
             "preconditions": { "uid": pod_uid }
         });
         let status = self.transport.delete_json_with_body(&path, &body).await?;
-        if matches!(status, 200 | 202 | 404) {
-            Ok(())
-        } else {
-            Err(KubernetesError::ApiRejected(status))
+        if !matches!(status, 200 | 202 | 404) {
+            return Err(KubernetesError::ApiRejected(status));
         }
+        let (observed_status, observed) = self
+            .transport
+            .get_json(&path, MissionRequestPurpose::Observation)
+            .await?;
+        let expected = serde_json::json!({
+            "metadata": {"uid": pod_uid, "namespace": namespace, "name": pod_name},
+        });
+        warm_pool::deletion_confirmed(observed_status, &expected, &observed)
+            .map_err(|_| KubernetesError::InvalidResponse)
     }
     async fn verify_authority(&self) -> KubernetesResult<Namespace> {
         let cluster: Namespace = self.transport.get("/api/v1/namespaces/kube-system").await?;

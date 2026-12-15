@@ -38,6 +38,8 @@ actif-passif par Lease** et **reprise à chaud mono-écrivain**, sans aucune pro
   `--ready-file` afin que le standby reprenne la main dès le sondage suivant (~2 s). En cas
   de crash brutal (`SIGKILL` ou perte de nœud), le Lease expire en **≤ 15 s**.
 
+Le contrôleur efface le marqueur au démarrage. Les deux sondes exigent un marqueur actualisé dans les 120 dernières secondes. Les observations du bail maintiennent les réplicas passifs prêts. Les étapes de réconciliation vérifiées actualisent le marqueur pendant les cycles longs.
+
 ## 3. Modes de stockage `gateway` & Frontière honnête mono-propriétaire
 
 ### Mode A — Profil léger SQLite RWO (`HA-Warm-Recovery`, défaut Homelab QA)

@@ -1480,7 +1480,10 @@ function verifyProxySignatureFromHeaders(wsKeyDir: string, headers: IncomingHttp
       const keyHex = readFileSync(keyPath, "utf8").trim();
       const keyBytes = Buffer.from(keyHex, "hex");
       const mac = crypto.createHmac("sha256", keyBytes);
-      mac.update(Buffer.from("aiguard.ui_proxy.identity.v1\0", "utf8"));
+      const domain = dataWorkspaceId
+        ? "aiguard.ui_proxy.identity.v2\0"
+        : "aiguard.ui_proxy.identity.v1\0";
+      mac.update(Buffer.from(domain, "utf8"));
       mac.update(`${tenantId}\n${ownerPrincipal}\n${ownerDisplayName}\n${workspaceId}\n${generation}\n${authTs}`);
       if (dataWorkspaceId) mac.update(`\n${dataWorkspaceId}`);
       const expected = Buffer.from(mac.digest("hex"), "hex");

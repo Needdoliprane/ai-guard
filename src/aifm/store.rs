@@ -1667,6 +1667,7 @@ impl AifmStore {
             &json!({
                 "operation_id": operation_id,
                 "mission_id": existing.mission_id,
+                "data_workspace_id": existing.data_workspace_id,
                 "job_name": existing.job_name,
                 "job_uid": job_uid,
                 "resource_version": resource_version,
@@ -1808,6 +1809,12 @@ impl AifmStore {
             })?;
 
         let audit_seq = if let Some(kind) = &update.audit_kind {
+            let mut payload = update.audit_payload.clone();
+            if let (Some(dws_id), Some(map)) = (previous.data_workspace_id, payload.as_object_mut())
+            {
+                map.entry("data_workspace_id")
+                    .or_insert_with(|| json!(dws_id));
+            }
             Some(
                 append_audit_event_tx(
                     &tx,
@@ -1816,7 +1823,7 @@ impl AifmStore {
                     update.tenant_id,
                     &update.actor_id,
                     kind,
-                    &update.audit_payload,
+                    &payload,
                     update.now_unix,
                 )
                 .map_err(|_| AifmStoreError::Unavailable("append reconcile audit failed".into()))?,
@@ -5262,6 +5269,7 @@ impl AifmStore {
             "persistent_workspace.started",
             &json!({
                 "workspace_id": workspace_id,
+                "data_workspace_id": record.data_workspace_id,
                 "generation": record.generation,
                 "state": record.state.as_str(),
             }),
@@ -5345,6 +5353,7 @@ impl AifmStore {
             "persistent_workspace.paused",
             &json!({
                 "workspace_id": workspace_id,
+                "data_workspace_id": record.data_workspace_id,
                 "generation": record.generation,
                 "reason": reason,
                 "ui_sessions_revoked": revoked_sessions,
@@ -5431,6 +5440,7 @@ impl AifmStore {
             "persistent_workspace.checkpointed",
             &json!({
                 "workspace_id": workspace_id,
+                "data_workspace_id": record.data_workspace_id,
                 "checkpoint_id": checkpoint_id,
                 "sha256": sha256,
                 "size_bytes": size_bytes,
@@ -6079,6 +6089,7 @@ impl AifmStore {
             "persistent_workspace.start_requested",
             &json!({
                 "workspace_id": workspace_id,
+                "data_workspace_id": record.data_workspace_id,
                 "generation": record.generation,
                 "workload_name": record.workload_name,
             }),
@@ -6163,6 +6174,7 @@ impl AifmStore {
             "persistent_workspace.kill_requested",
             &json!({
                 "workspace_id": workspace_id,
+                "data_workspace_id": record.data_workspace_id,
                 "generation": next_gen,
                 "reason": reason,
                 "ui_sessions_revoked": revoked_sessions,
@@ -6255,6 +6267,7 @@ impl AifmStore {
             "persistent_workspace.killed",
             &json!({
                 "workspace_id": workspace_id,
+                "data_workspace_id": record.data_workspace_id,
                 "generation": record.generation,
                 "reason": reason,
                 "remove_volume": remove_volume,

@@ -45,6 +45,7 @@ pub const DEFAULT_UI_TICKET_TTL_SECS: u64 = 60;
 pub const DEFAULT_UI_SESSION_TTL_SECS: u64 = 8 * 3600;
 pub const MAX_WORKSPACE_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 pub const PROXY_IDENTITY_HMAC_DOMAIN: &[u8] = b"aiguard.ui_proxy.identity.v1\0";
+const PROXY_IDENTITY_HMAC_DOMAIN_V2: &[u8] = b"aiguard.ui_proxy.identity.v2\0";
 pub const PROXY_TICKET_BINDING_HMAC_DOMAIN: &[u8] = b"aiguard.ui_proxy.ticket_binding.v1\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -543,8 +544,8 @@ pub fn sign_proxy_identity_headers(
 }
 
 /// Scoped variant binding optional `data_workspace_id` (`X-AIGuard-Data-Workspace-Id`)
-/// cryptographically into `x-aiguard-auth-sig`. When `data_workspace_id` is `None`,
-/// produces byte-for-byte identical output to `sign_proxy_identity_headers`.
+/// into `x-aiguard-auth-sig` using the canonical v2 domain for linked workspaces.
+/// Without a data workspace, uses the v1 representation.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_proxy_identity_headers_scoped(
     hmac_key: &[u8],
@@ -558,7 +559,12 @@ pub fn sign_proxy_identity_headers_scoped(
 ) -> Result<String, &'static str> {
     type HmacSha256 = Hmac<Sha256>;
     let mut mac = HmacSha256::new_from_slice(hmac_key).map_err(|_| "invalid_hmac_key")?;
-    mac.update(PROXY_IDENTITY_HMAC_DOMAIN);
+    let domain = if data_workspace_id.is_some() {
+        PROXY_IDENTITY_HMAC_DOMAIN_V2
+    } else {
+        PROXY_IDENTITY_HMAC_DOMAIN
+    };
+    mac.update(domain);
     mac.update(tenant_id.to_string().as_bytes());
     mac.update(b"\n");
     mac.update(owner_principal_id.as_bytes());
@@ -1283,6 +1289,7 @@ impl fmt::Display for PersistentWorkspaceBackendError {
 
 impl std::error::Error for PersistentWorkspaceBackendError {}
 
+// Checkpoint producers pipe only archive bytes. Diagnostics must not block their exit.
 fn finish_checkpoint(
     child: &mut std::process::Child,
     path: &Path,
@@ -1587,7 +1594,7 @@ impl PersistentWorkspaceBackend for DockerPersistentWorkspaceBackend {
                 ".",
             ])
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|e| {
                 PersistentWorkspaceBackendError::new(
@@ -1932,7 +1939,7 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
                 ".",
             ])
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|e| {
                 PersistentWorkspaceBackendError::new(

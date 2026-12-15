@@ -206,7 +206,7 @@ pub fn reconcile_warm_pool_once<CreateFn, DeleteFn>(
 ) -> Result<ManagerReconcileReportV1, WarmPoolError>
 where
     CreateFn: FnMut(&str, &Value) -> Result<ObservedClusterPodV1, WarmPoolError>,
-    DeleteFn: FnMut(&PodUidV1) -> Result<(), WarmPoolError>,
+    DeleteFn: FnMut(&PodUidV1) -> Result<bool, WarmPoolError>,
 {
     let qualified_rc = config.validate()?;
     if !runtime_class_present {
@@ -224,18 +224,20 @@ where
     let expired = manager.recycle_expired_virgin_pods(now_ms)?;
     let mut expired_evicted = 0_usize;
     for pod_uid in &expired {
-        delete_pod(pod_uid)?;
-        manager.confirm_pod_destroyed(pod_uid, now_ms)?;
-        expired_evicted += 1;
+        if delete_pod(pod_uid)? {
+            manager.confirm_pod_destroyed(pod_uid, now_ms)?;
+            expired_evicted += 1;
+        }
     }
 
     // 2. Drain any pending-destruction Pods (e.g. kill-switched or terminated).
     let pending = manager.pending_destruction_pods()?;
     let mut pending_destroyed = 0_usize;
-    for pod_uid in &pending {
-        delete_pod(pod_uid)?;
-        manager.confirm_pod_destroyed(pod_uid, now_ms)?;
-        pending_destroyed += 1;
+    for pod_uid in pending.iter().filter(|uid| !expired.contains(uid)) {
+        if delete_pod(pod_uid)? {
+            manager.confirm_pod_destroyed(pod_uid, now_ms)?;
+            pending_destroyed += 1;
+        }
     }
 
     // 3. Replenish virgin Pods up to min_ready, bounded by max_ready.
@@ -369,7 +371,7 @@ mod tests {
             },
             |uid| {
                 deleted.push(uid.clone());
-                Ok(())
+                Ok(true)
             },
         )
         .unwrap();
@@ -393,7 +395,7 @@ mod tests {
             },
             |uid| {
                 deleted.push(uid.clone());
-                Ok(())
+                Ok(true)
             },
         )
         .unwrap();

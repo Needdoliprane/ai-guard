@@ -50,7 +50,8 @@ jobs:
           umask 077
           receipt="$RUNNER_TEMP/lane-check-receipt.txt"
           scratch="$(mktemp -d "$RUNNER_TEMP/lane.XXXXXXXX")"
-          export TMPDIR="$(mktemp -d /tmp/aig.XXXXXX)"
+          TMPDIR="$(mktemp -d "${RUNNER_TEMP:?}/a.XXXXXX")" || exit 1
+          export TMPDIR
           chmod 700 "$TMPDIR"
           trap 'rm -rf "$TMPDIR"' EXIT
           printf 'source_commit=%s\nsource_tree=%s\nref=%s\n' \

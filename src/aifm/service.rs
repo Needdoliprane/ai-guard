@@ -2259,15 +2259,7 @@ impl AifmService {
             .iter()
             .map(|r| self.ephemeral_sandbox_view_from_row(r))
             .collect();
-        let active_count = items
-            .iter()
-            .filter(|i| {
-                matches!(
-                    i.display_status.as_str(),
-                    "PROVISIONING" | "RUNNING" | "RESUMING" | "DESTROYING"
-                )
-            })
-            .count();
+        let active_count = items.iter().filter(|item| item.is_active()).count();
         let awaiting_approval_count = items
             .iter()
             .filter(|i| i.display_status == "AWAITING_APPROVAL")

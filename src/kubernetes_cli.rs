@@ -272,25 +272,29 @@ pub async fn execute(args: KubernetesArgs) -> Result<(), KubernetesCliError> {
     }
 }
 
-async fn wait_controller_shutdown() -> Result<(), KubernetesCliError> {
+fn controller_shutdown()
+-> Result<impl std::future::Future<Output = Result<(), KubernetesCliError>>, KubernetesCliError> {
     #[cfg(unix)]
     {
-        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .map_err(|_| KubernetesCliError::OutputUnavailable)?;
-        tokio::select! {
-            ctrl_c = tokio::signal::ctrl_c() => {
-                ctrl_c.map_err(|_| KubernetesCliError::OutputUnavailable)?;
-                Ok(())
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt =
+            signal(SignalKind::interrupt()).map_err(|_| KubernetesCliError::OutputUnavailable)?;
+        let mut terminate =
+            signal(SignalKind::terminate()).map_err(|_| KubernetesCliError::OutputUnavailable)?;
+        Ok(async move {
+            tokio::select! {
+                _ = interrupt.recv() => Ok(()),
+                _ = terminate.recv() => Ok(()),
             }
-            _ = sigterm.recv() => Ok(()),
-        }
+        })
     }
     #[cfg(not(unix))]
     {
-        tokio::signal::ctrl_c()
-            .await
-            .map_err(|_| KubernetesCliError::OutputUnavailable)?;
-        Ok(())
+        Ok(async {
+            tokio::signal::ctrl_c()
+                .await
+                .map_err(|_| KubernetesCliError::OutputUnavailable)
+        })
     }
 }
 
@@ -318,6 +322,18 @@ fn clear_ready_file(path: Option<&Path>) {
 }
 
 async fn warm_pool_controller(args: WarmPoolControllerArgs) -> Result<(), KubernetesCliError> {
+    let listener = if args.watch {
+        Some(controller_shutdown()?)
+    } else {
+        None
+    };
+    let shutdown = async {
+        match listener {
+            Some(listener) => listener.await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(shutdown);
     let config_file = PrivateFile::open(&args.config_file, MAX_AUTHORITY_BYTES)
         .map_err(|_| KubernetesCliError::InvalidAuthority)?;
     let value = crate::json::decode_unique(config_file.bytes(), 16)
@@ -344,6 +360,7 @@ async fn warm_pool_controller(args: WarmPoolControllerArgs) -> Result<(), Kubern
         validate_ready_file(path)?;
     }
     let ready_file = args.ready_file.as_deref();
+    clear_ready_file(ready_file);
     let LoadedConnection {
         source,
         runtime,
@@ -387,17 +404,22 @@ async fn warm_pool_controller(args: WarmPoolControllerArgs) -> Result<(), Kubern
                         "leader": obs.holder_identity,
                         "lease_transitions": obs.lease_transitions,
                     });
-                    write_inspection_report(&standby, &source, &redactor)?;
+                    write_inspection_report(
+                        &warm_pool_report_value(&standby, args.watch, "info")?,
+                        &source,
+                        &redactor,
+                    )?;
                     if !args.watch {
                         clear_ready_file(ready_file);
                         return Ok(());
                     }
                     tokio::select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(lease.standby_poll_secs())) => continue,
-                        res = wait_controller_shutdown() => {
+                        biased;
+                        res = &mut shutdown => {
                             clear_ready_file(ready_file);
                             return res;
                         }
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(lease.standby_poll_secs())) => continue,
                     }
                 }
             }
@@ -443,7 +465,7 @@ async fn warm_pool_controller(args: WarmPoolControllerArgs) -> Result<(), Kubern
                     },
                     |pod_uid| {
                         let Some(pod_name) = manager.pod_name_for_uid(pod_uid)? else {
-                            return Ok(());
+                            return Ok(false);
                         };
                         handle
                             .block_on(runtime.delete_warm_pool_pod_by_uid(
@@ -461,7 +483,11 @@ async fn warm_pool_controller(args: WarmPoolControllerArgs) -> Result<(), Kubern
             })
             .map_err(|_| KubernetesCliError::ReconciliationUnavailable)?;
             touch_ready_file(ready_file);
-            write_inspection_report(&reconcile, &source, &redactor)?;
+            write_inspection_report(
+                &warm_pool_report_value(&reconcile, args.watch, "info")?,
+                &source,
+                &redactor,
+            )?;
             if !args.watch {
                 clear_ready_file(ready_file);
                 if let Some(lease) = lease_cfg.as_ref() {
@@ -474,14 +500,15 @@ async fn warm_pool_controller(args: WarmPoolControllerArgs) -> Result<(), Kubern
                 .map(|lease| config.reconcile_interval_secs.min(lease.lease_renew_secs))
                 .unwrap_or(config.reconcile_interval_secs);
             tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)) => {}
-                res = wait_controller_shutdown() => {
+                biased;
+                res = &mut shutdown => {
                     clear_ready_file(ready_file);
                     if let Some(lease) = lease_cfg.as_ref() {
                         runtime.release_lease_best_effort(lease).await;
                     }
                     return res;
                 }
+                _ = tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)) => {}
             }
         }
     }
@@ -511,17 +538,22 @@ async fn warm_pool_controller(args: WarmPoolControllerArgs) -> Result<(), Kubern
                     "lease_transitions": obs.lease_transitions,
                     "watch": args.watch,
                 });
-                write_inspection_report(&standby, &source, &redactor)?;
+                write_inspection_report(
+                    &warm_pool_report_value(&standby, args.watch, "info")?,
+                    &source,
+                    &redactor,
+                )?;
                 if !args.watch {
                     clear_ready_file(ready_file);
                     return Ok(());
                 }
                 tokio::select! {
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(lease.standby_poll_secs())) => continue,
-                    res = wait_controller_shutdown() => {
+                    biased;
+                    res = &mut shutdown => {
                         clear_ready_file(ready_file);
                         return res;
                     }
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(lease.standby_poll_secs())) => continue,
                 }
             }
             lease_obs = Some(obs);
@@ -549,7 +581,11 @@ async fn warm_pool_controller(args: WarmPoolControllerArgs) -> Result<(), Kubern
             report["lease_transitions"] = serde_json::json!(obs.lease_transitions);
         }
         if let Err(failure) = qualification {
-            write_inspection_report(&report, &source, &redactor)?;
+            write_inspection_report(
+                &warm_pool_report_value(&report, args.watch, "warn")?,
+                &source,
+                &redactor,
+            )?;
             clear_ready_file(ready_file);
             if let Some(lease) = lease_cfg.as_ref() {
                 runtime.release_lease_best_effort(lease).await;
@@ -568,6 +604,7 @@ async fn warm_pool_controller(args: WarmPoolControllerArgs) -> Result<(), Kubern
                 &config,
                 args.check_only,
                 chrono::Utc::now().timestamp_millis(),
+                || touch_ready_file(ready_file),
             )
             .await;
         match reconciliation {
@@ -584,7 +621,11 @@ async fn warm_pool_controller(args: WarmPoolControllerArgs) -> Result<(), Kubern
                     error,
                     WarmPoolReconciliationError::EffectUncertain
                 ));
-                write_inspection_report(&report, &source, &redactor)?;
+                write_inspection_report(
+                    &warm_pool_report_value(&report, args.watch, "warn")?,
+                    &source,
+                    &redactor,
+                )?;
                 clear_ready_file(ready_file);
                 if let Some(lease) = lease_cfg.as_ref() {
                     runtime.release_lease_best_effort(lease).await;
@@ -603,7 +644,11 @@ async fn warm_pool_controller(args: WarmPoolControllerArgs) -> Result<(), Kubern
             }
         }
         touch_ready_file(ready_file);
-        write_inspection_report(&report, &source, &redactor)?;
+        write_inspection_report(
+            &warm_pool_report_value(&report, args.watch, "info")?,
+            &source,
+            &redactor,
+        )?;
         if !args.watch {
             clear_ready_file(ready_file);
             if let Some(lease) = lease_cfg.as_ref() {
@@ -616,14 +661,15 @@ async fn warm_pool_controller(args: WarmPoolControllerArgs) -> Result<(), Kubern
             .map(|lease| config.reconcile_interval_secs.min(lease.lease_renew_secs))
             .unwrap_or(config.reconcile_interval_secs);
         tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)) => {}
-            res = wait_controller_shutdown() => {
+            biased;
+            res = &mut shutdown => {
                 clear_ready_file(ready_file);
                 if let Some(lease) = lease_cfg.as_ref() {
                     runtime.release_lease_best_effort(lease).await;
                 }
                 return res;
             }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(sleep_secs)) => {}
         }
     }
 }
@@ -789,6 +835,31 @@ async fn inspect_workspace(args: WorkspaceInspectionArgs) -> Result<(), Kubernet
         claim,
     };
     write_inspection_report(&report, &source, &redactor)
+}
+
+fn warm_pool_report_value(
+    report: &impl Serialize,
+    watch: bool,
+    level: &str,
+) -> Result<serde_json::Value, KubernetesCliError> {
+    let mut value =
+        serde_json::to_value(report).map_err(|_| KubernetesCliError::OutputUnavailable)?;
+    if watch {
+        let fields = value
+            .as_object_mut()
+            .ok_or(KubernetesCliError::OutputUnavailable)?;
+        fields.insert(
+            "timestamp".into(),
+            serde_json::json!(crate::observability::now_rfc3339_utc()),
+        );
+        fields.insert("level".into(), serde_json::json!(level));
+        fields.insert(
+            "service".into(),
+            serde_json::json!("ai-guard-warm-pool-controller"),
+        );
+        fields.insert("message".into(), serde_json::json!("warm_pool.reconcile"));
+    }
+    Ok(value)
 }
 
 fn write_inspection_report(
@@ -1031,5 +1102,42 @@ mod held_create_recovery_tests {
         );
         assert!(fixture.store().integrity().unwrap().valid);
         server.stop().await;
+    }
+
+    #[test]
+    fn astra_127_warm_pool_report_value_emits_canonical_ndjson_only_in_watch_mode() {
+        let base = serde_json::json!({
+            "version": 1,
+            "virgin_created": 2
+        });
+        let once = warm_pool_report_value(&base, false, "info").unwrap();
+        assert!(once.get("timestamp").is_none());
+        assert!(once.get("service").is_none());
+        assert_eq!(once["virgin_created"], 2);
+
+        let watched = warm_pool_report_value(&base, true, "warn").unwrap();
+        assert_eq!(watched["service"], "ai-guard-warm-pool-controller");
+        assert_eq!(watched["level"], "warn");
+        assert_eq!(watched["message"], "warm_pool.reconcile");
+        assert!(
+            watched["timestamp"]
+                .as_str()
+                .is_some_and(|ts| chrono::DateTime::parse_from_rfc3339(ts).is_ok()),
+            "watch mode must inject RFC3339 UTC timestamp"
+        );
+        assert_eq!(watched["virgin_created"], 2);
+    }
+
+    #[test]
+    fn astra_123_ready_marker_is_cleared_and_refreshed() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("warm-pool-controller.ready");
+        touch_ready_file(Some(&marker));
+        assert!(marker.is_file());
+        clear_ready_file(Some(&marker));
+        assert!(!marker.exists());
+        // Clearing an already-absent marker is an idempotent no-op.
+        clear_ready_file(Some(&marker));
+        assert!(!marker.exists());
     }
 }

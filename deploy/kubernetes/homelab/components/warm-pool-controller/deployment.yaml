@@ -117,13 +117,25 @@ spec:
                 command: ["/bin/sh", "-c", "sleep 5"]
           readinessProbe:
             exec:
-              command: ["test", "-f", "/tmp/warm-pool-controller.ready"]
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  last=$(stat -c %Y /tmp/warm-pool-controller.ready) || exit 1
+                  age=$(( $(date +%s) - last ))
+                  [ "$age" -ge 0 ] && [ "$age" -le 120 ]
             initialDelaySeconds: 2
             periodSeconds: 5
             timeoutSeconds: 3
           livenessProbe:
             exec:
-              command: ["test", "-f", "/tmp/warm-pool-controller.ready"]
+              command:
+                - /bin/sh
+                - -ec
+                - |
+                  last=$(stat -c %Y /tmp/warm-pool-controller.ready) || exit 1
+                  age=$(( $(date +%s) - last ))
+                  [ "$age" -ge 0 ] && [ "$age" -le 120 ]
             initialDelaySeconds: 10
             periodSeconds: 10
             timeoutSeconds: 3

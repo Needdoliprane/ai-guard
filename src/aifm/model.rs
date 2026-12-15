@@ -742,6 +742,15 @@ pub struct EphemeralSandboxViewV1 {
     pub data_workspace_slug: Option<String>,
 }
 
+impl EphemeralSandboxViewV1 {
+    pub(crate) fn is_active(&self) -> bool {
+        matches!(
+            self.display_status.as_str(),
+            "PROVISIONING" | "RUNNING" | "RESUMING" | "DESTROYING"
+        )
+    }
+}
+
 /// Optional concurrency/sandbox quota override for one `(tenant_id, data_workspace_id)`
 /// (strictly bounded by the global tenant quota).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

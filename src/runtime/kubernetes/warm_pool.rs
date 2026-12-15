@@ -24,6 +24,7 @@ impl KubernetesRuntime {
         config: &WarmPoolControllerConfigV1,
         check_only: bool,
         now_ms: i64,
+        mut mark_progress: impl FnMut(),
     ) -> Result<ReconcileReportV1, WarmPoolReconciliationError> {
         if config.namespace != self.binding.namespace || now_ms <= 0 {
             return Err(KubernetesError::InvalidAuthority.into());
@@ -58,6 +59,7 @@ impl KubernetesRuntime {
             .get_json(&path, MissionRequestPurpose::Observation)
             .await?;
         let pods = list_items(&listed, "v1", "PodList")?;
+        mark_progress();
         let mut occupied = 0;
         let mut seen = std::collections::BTreeSet::new();
         let mut report = ReconcileReportV1 {
@@ -107,7 +109,9 @@ impl KubernetesRuntime {
             );
             if expired || terminal {
                 if !check_only {
-                    if !self.delete_warm_pool_pod(&path, pod).await? {
+                    let confirmed = self.delete_warm_pool_pod(&path, pod).await?;
+                    mark_progress();
+                    if !confirmed {
                         continue;
                     }
                     occupied -= 1;
@@ -158,6 +162,7 @@ impl KubernetesRuntime {
                 {
                     return Err(WarmPoolReconciliationError::EffectUncertain);
                 }
+                mark_progress();
                 report.virgin_created += 1;
                 report.virgin_pods_ready += usize::from(pod_ready(&observed));
             }
@@ -191,7 +196,7 @@ impl KubernetesRuntime {
     }
 }
 
-fn deletion_confirmed(
+pub(super) fn deletion_confirmed(
     status: u16,
     pod: &Value,
     observed: &Value,

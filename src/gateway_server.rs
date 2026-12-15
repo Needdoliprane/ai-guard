@@ -449,7 +449,15 @@ fn http_owner_bounded_inner(
             }
         };
         if tokio::time::timeout(HTTP_GRACE_PERIOD, graceful).await.is_err() {
-            eprintln!("Délai de drainage HTTP de 5 secondes atteint ; arrêt des connexions gateway.");
+            crate::observability::log_service_event(
+                crate::observability::SERVICE_GATEWAY,
+                "warn",
+                "service.drain_timeout",
+                &[(
+                    "drain_timeout_s",
+                    serde_json::json!(HTTP_GRACE_PERIOD.as_secs()),
+                )],
+            );
             connections.abort_all();
             // Abort is a request; await every owned task to prove its I/O and
             // stream bodies have actually been dropped before returning.

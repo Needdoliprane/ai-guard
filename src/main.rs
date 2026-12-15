@@ -650,6 +650,7 @@ fn shutdown_signal() -> Result<impl Future<Output = ()> + Send + 'static> {
 /// This helper belongs to the binary: after it returns, main exits and Tokio's
 /// runtime teardown terminates any connection tasks still holding stream bodies.
 async fn serve_http(
+    service: &'static str,
     listener: tokio::net::TcpListener,
     router: axum::Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -668,7 +669,7 @@ async fn serve_http(
                 result?;
             } else {
                 agentsandbox::observability::log_service_event(
-                    agentsandbox::observability::SERVICE_GATEWAY,
+                    service,
                     "warn",
                     "service.drain_timeout",
                     &[("drain_timeout_s", serde_json::json!(5))],
@@ -1328,6 +1329,7 @@ async fn run(matches: clap::ArgMatches) -> Result<()> {
                 ],
             );
             serve_http(
+                agentsandbox::observability::SERVICE_DASHBOARD,
                 listener,
                 router,
                 shutdown,
@@ -1483,6 +1485,7 @@ async fn run(matches: clap::ArgMatches) -> Result<()> {
                 )],
             );
             serve_http(
+                agentsandbox::observability::SERVICE_HTTP_RELAY,
                 listener,
                 router,
                 shutdown,

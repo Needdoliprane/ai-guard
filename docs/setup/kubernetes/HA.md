@@ -38,6 +38,8 @@ coordinator**, and **single-writer warm-recovery** tiers, with zero unverified c
   `spec.holderIdentity` via CAS and removes `--ready-file` so the warm standby takes over on
   its next poll (~2 s). On hard crash (`SIGKILL`/node loss), the Lease expires in `<= 15 s`.
 
+The controller clears the marker on startup. Both probes require a marker updated in the last 120 seconds. Lease observations keep standby replicas ready, and verified work refreshes the marker during long reconciliation cycles.
+
 ## 3. `gateway` Storage Modes & Honest Single-Owner Boundary
 
 ### Mode A — Lightweight SQLite RWO (`HA-Warm-Recovery`, Homelab QA Default)

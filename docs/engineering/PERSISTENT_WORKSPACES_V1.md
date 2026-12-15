@@ -165,6 +165,8 @@ Where `key` is the 32-byte key mounted read-only (`0400`) at `/run/secrets/ui-pr
   || ts_unix
 ```
 
+For a workspace linked to a business workspace, AI-Guard also injects `x-aiguard-data-workspace-id`. The canonical message uses the domain `aiguard.ui_proxy.identity.v2\0` and appends `\n` followed by the canonical data workspace UUID after `ts_unix`. Unlinked workspaces use the v1 message above.
+
 `unleash-web` MUST verify `x-aiguard-auth-sig` in constant time, reject timestamps older than ±60 s, and attribute all actions to `(x-aiguard-tenant-id, x-aiguard-owner-principal)`.
 
 ### 3.3 Environment Injected Into Confined Worker (Zero-Secret)

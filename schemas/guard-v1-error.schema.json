@@ -29,6 +29,7 @@
             "REVISION_CONFLICT",
             "APPROVAL_STATE_CONFLICT",
             "PAYLOAD_TOO_LARGE",
+            "REQUEST_TIMEOUT",
             "UNSUPPORTED_MEDIA_TYPE",
             "RATE_LIMITED",
             "INTERNAL_ERROR",
