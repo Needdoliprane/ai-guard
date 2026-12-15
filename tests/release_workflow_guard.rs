@@ -1146,6 +1146,17 @@ fn publish_oci_control_isolates_docker_scout_cache_and_docker_config_per_run() {
         wf.contains("docker image rm -f \"${{ steps.meta.outputs.image_ref }}\""),
         "publish-control-amd64 must clean up local scan image with if: always()"
     );
+
+    // CDX-GUARD-015 requires `push-by-digest=true` (untagged candidate verified
+    // before tagging), which Buildx only implements in the `docker-container`
+    // driver (unsupported on the NAS `docker` driver). Keep `ci-gate` on
+    // `CI_RUNS_ON` NAS runners and run the main/v*-only publish job on `ubuntu-24.04`.
+    assert!(
+        job_lines
+            .iter()
+            .any(|line| line.trim() == "runs-on: ubuntu-24.04"),
+        "publish-control-amd64 must run on ubuntu-24.04 so docker-container supports push-by-digest=true"
+    );
 }
 
 #[test]
