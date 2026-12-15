@@ -319,3 +319,37 @@ dialog::backdrop {
   content-visibility: auto;
   contain-intrinsic-size: auto none auto 38px;
 }
+
+/* UX-16: Native Top Layer manual popover toast viewport (Modern Web Guidance) */
+.ag-toast-region[popover] {
+  position: fixed;
+  inset: auto 1rem 1rem auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overflow: visible;
+  max-width: min(380px, calc(100vw - 2rem));
+  width: 100%;
+  pointer-events: none;
+}
+
+.ag-toast-region[popover]:popover-open {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+@supports not selector(:popover-open) {
+  .ag-toast-region {
+    position: fixed;
+    inset: auto 1rem 1rem auto;
+    z-index: 50;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    max-width: min(380px, calc(100vw - 2rem));
+    width: 100%;
+    pointer-events: none;
+  }
+}

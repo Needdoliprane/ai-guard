@@ -107,19 +107,138 @@ struct PendingRevocationDebt {
 const MAX_PENDING_REVOCATION_DEBT_PER_TENANT: usize = 1024;
 const REVOCATION_DEBT_SPOOL_FILE: &str = "guard_v1_revocation_debt.sqlite";
 
-fn open_revocation_debt_spool(dir: &std::path::Path) -> anyhow::Result<rusqlite::Connection> {
-    let path = dir.join(REVOCATION_DEBT_SPOOL_FILE);
-    let conn = rusqlite::Connection::open(&path)?;
+fn inspect_private_spool_path(path: &std::path::Path) -> anyhow::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(anyhow::anyhow!(
+            "inspect private spool `{}` failed: {err}",
+            path.display()
+        )),
+        Ok(meta) => {
+            anyhow::ensure!(
+                !meta.file_type().is_symlink() && meta.file_type().is_file(),
+                "revocation debt spool `{}` must be a regular file (not a symlink)",
+                path.display()
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                anyhow::ensure!(
+                    meta.nlink() == 1,
+                    "revocation debt spool `{}` must not be hardlinked",
+                    path.display()
+                );
+                let mode = meta.permissions().mode() & 0o777;
+                anyhow::ensure!(
+                    mode & 0o077 == 0,
+                    "revocation debt spool `{}` must not be group/world accessible (mode {:o})",
+                    path.display(),
+                    mode
+                );
+            }
+            Ok(true)
+        }
+    }
+}
+
+fn verify_private_spool_sidecars(db_path: &std::path::Path) -> anyhow::Result<()> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = db_path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        let sidecar_path = std::path::PathBuf::from(sidecar);
+        let _ = inspect_private_spool_path(&sidecar_path)?;
+    }
+    Ok(())
+}
+
+fn tighten_spool_sidecars(db_path: &std::path::Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = db_path.as_os_str().to_owned();
+            sidecar.push(suffix);
+            let sidecar_path = std::path::PathBuf::from(sidecar);
+            if let Ok(meta) = std::fs::symlink_metadata(&sidecar_path)
+                && !meta.file_type().is_symlink()
+                && meta.file_type().is_file()
+            {
+                let _ =
+                    std::fs::set_permissions(&sidecar_path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
     }
+}
+
+fn open_revocation_debt_spool(dir: &std::path::Path) -> anyhow::Result<rusqlite::Connection> {
+    let canonical_dir = std::fs::canonicalize(dir)?;
+    let path = canonical_dir.join(REVOCATION_DEBT_SPOOL_FILE);
+    let existed = inspect_private_spool_path(&path)?;
+    verify_private_spool_sidecars(&path)?;
+
+    let rw_nofollow =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+
+    if !existed {
+        // BUG-SIGKILL-03: Stage first-boot SQLite creation in a hidden private 0600 file,
+        // fold WAL into a single self-contained file, fsync, and publish atomically via rename.
+        let tmp_path = canonical_dir.join(format!(
+            ".tmp-init-guard-spool-{}-{}.sqlite",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let stage_res: anyhow::Result<()> = (|| {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create_new(true).read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            drop(opts.open(&tmp_path)?);
+            {
+                let stage_conn = rusqlite::Connection::open_with_flags(&tmp_path, rw_nofollow)?;
+                stage_conn.busy_timeout(Duration::from_secs(2))?;
+                stage_conn.execute_batch(
+                    "PRAGMA trusted_schema = OFF;
+                     PRAGMA journal_mode = WAL;
+                     PRAGMA synchronous = FULL;
+                     CREATE TABLE IF NOT EXISTS pending_revocation_debt (
+                         tenant_id TEXT NOT NULL,
+                         revocation_id TEXT NOT NULL,
+                         request_json TEXT NOT NULL,
+                         request_hash TEXT NOT NULL,
+                         revoked_at_ms INTEGER NOT NULL,
+                         PRIMARY KEY (tenant_id, revocation_id)
+                     );
+                     PRAGMA wal_checkpoint(TRUNCATE);
+                     PRAGMA journal_mode = DELETE;",
+                )?;
+            }
+            std::fs::File::open(&tmp_path)?.sync_all()?;
+            std::fs::rename(&tmp_path, &path)?;
+            if let Ok(dir_file) = std::fs::File::open(&canonical_dir) {
+                let _ = dir_file.sync_all();
+            }
+            Ok(())
+        })();
+        if let Err(err) = stage_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let mut sidecar = tmp_path.as_os_str().to_owned();
+                sidecar.push(suffix);
+                let _ = std::fs::remove_file(std::path::PathBuf::from(sidecar));
+            }
+            return Err(err);
+        }
+    }
+
+    let conn = rusqlite::Connection::open_with_flags(&path, rw_nofollow)?;
     conn.busy_timeout(Duration::from_secs(2))?;
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA trusted_schema = OFF;
+         PRAGMA journal_mode = WAL;
          PRAGMA synchronous = FULL;
-         PRAGMA trusted_schema = OFF;
          CREATE TABLE IF NOT EXISTS pending_revocation_debt (
              tenant_id TEXT NOT NULL,
              revocation_id TEXT NOT NULL,
@@ -129,6 +248,7 @@ fn open_revocation_debt_spool(dir: &std::path::Path) -> anyhow::Result<rusqlite:
              PRIMARY KEY (tenant_id, revocation_id)
          );",
     )?;
+    tighten_spool_sidecars(&path);
     Ok(conn)
 }
 
@@ -4190,6 +4310,56 @@ mod historical_receipt_tests {
                     assert_eq!(error.error.request_id.as_deref(), Some("req-old"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn revocation_debt_spool_rejects_symlink_and_enforces_0600_atomic_open() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            // 1. Pre-existing symlink at guard_v1_revocation_debt.sqlite MUST be rejected fail-closed
+            //    without mutating or chmodding the target!
+            let victim = dir.path().join("victim.txt");
+            std::fs::write(&victim, "untouched").unwrap();
+            std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let spool_path = dir.path().join(REVOCATION_DEBT_SPOOL_FILE);
+            symlink(&victim, &spool_path).unwrap();
+            let err = open_revocation_debt_spool(dir.path())
+                .expect_err("BUG-SIGKILL-03: symlinked revocation debt spool MUST fail closed");
+            assert!(
+                err.to_string().to_lowercase().contains("symlink"),
+                "expected symlink refusal, got: {err:#}"
+            );
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+            assert_eq!(
+                std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+                0o644,
+                "symlink target permissions must never be modified"
+            );
+            std::fs::remove_file(&spool_path).unwrap();
+
+            // 2. Fresh atomic open must produce 0600 regular file and survive aborted .tmp-init-* debris.
+            let stale_tmp = dir.path().join(".tmp-init-aborted.sqlite");
+            std::fs::write(&stale_tmp, b"partial").unwrap();
+            let conn = open_revocation_debt_spool(dir.path()).unwrap();
+            drop(conn);
+            let mode = std::fs::symlink_metadata(&spool_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "fresh revocation debt spool must be 0600");
+
+            // 3. Overly permissive 0644 existing spool must be rejected fail-closed on reopen.
+            std::fs::set_permissions(&spool_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                open_revocation_debt_spool(dir.path()).is_err(),
+                "BUG-SIGKILL-03: world/group-readable revocation debt spool MUST be rejected"
+            );
         }
     }
 }

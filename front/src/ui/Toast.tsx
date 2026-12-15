@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { CheckCircle2, AlertTriangle, Info, X, XCircle } from "lucide-react";
 import { cn } from "./cn.ts";
 import { useI18n } from "../i18n/index.tsx";
@@ -27,15 +27,49 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const [announcement, setAnnouncement] = useState("");
   const nextId = useRef(1);
   const timers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
+  const regionRef = useRef<HTMLDivElement | null>(null);
+  const closeBtnRefs = useRef(new Map<number, HTMLButtonElement | null>());
+  const priorFocusRef = useRef<HTMLElement | null>(null);
   const { t } = useI18n();
 
-  const dismiss = useCallback((id: number) => {
+  // UX-16: Promote non-modal toasts into the browser Top Layer via popover="manual"
+  // (progressive enhancement with fixed z-50 fallback on older runtimes).
+  useEffect(() => {
+    const el = regionRef.current as (HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void }) | null;
+    if (!el || typeof el.showPopover !== "function" || typeof el.hidePopover !== "function") return;
+    try {
+      if (items.length > 0) {
+        if (el.matches(":popover-open")) el.hidePopover();
+        el.showPopover();
+      } else if (el.matches(":popover-open")) {
+        el.hidePopover();
+      }
+    } catch {
+      // Fallback CSS keeps region positioned cleanly if Popover API rejects
+    }
+  }, [items.length]);
+
+  const dismiss = useCallback((id: number, restoreFocus = false) => {
     const timer = timers.current.get(id);
     if (timer) {
       clearTimeout(timer);
       timers.current.delete(id);
     }
-    setItems((prev) => prev.filter((item) => item.id !== id));
+    setItems((prev) => {
+      const remaining = prev.filter((item) => item.id !== id);
+      if (restoreFocus) {
+        const nextToast = remaining[remaining.length - 1];
+        queueMicrotask(() => {
+          if (nextToast) {
+            closeBtnRefs.current.get(nextToast.id)?.focus();
+          } else if (priorFocusRef.current?.isConnected) {
+            priorFocusRef.current.focus();
+            priorFocusRef.current = null;
+          }
+        });
+      }
+      return remaining;
+    });
   }, []);
 
   const scheduleDismiss = useCallback(
@@ -102,9 +136,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         {announcement}
       </div>
       <div
+        ref={regionRef}
+        popover="manual"
         role="region"
         aria-label="Notifications"
-        className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-[min(380px,calc(100vw-2rem))] w-full pointer-events-none"
+        data-testid="toast-region"
+        className="ag-toast-region"
       >
         {items.map((item) => {
           const Icon =
@@ -126,7 +163,10 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           return (
             <div
               key={item.id}
-              onFocus={() => {
+              onFocus={(e) => {
+                if (e.relatedTarget instanceof HTMLElement && !regionRef.current?.contains(e.relatedTarget)) {
+                  priorFocusRef.current = e.relatedTarget;
+                }
                 const timer = timers.current.get(item.id);
                 if (timer) clearTimeout(timer);
               }}
@@ -152,8 +192,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                 ) : null}
               </div>
               <button
+                ref={(node) => {
+                  if (node) closeBtnRefs.current.set(item.id, node);
+                  else closeBtnRefs.current.delete(item.id);
+                }}
                 type="button"
-                onClick={() => dismiss(item.id)}
+                onClick={() => dismiss(item.id, true)}
                 aria-label={t("close")}
                 className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] cursor-pointer"
               >

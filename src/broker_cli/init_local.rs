@@ -312,32 +312,90 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn backup_sqlite(store: &Path, target: &Path) -> Result<BrokerIdentityBackupV1> {
-    ensure!(!target.exists(), "backup file already exists");
-    // Create the backup target with 0600 permissions before SQLite opens it.
-    let pre = fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(target)
-        .with_context(|| format!("create private backup file {}", target.display()))?;
-    drop(pre);
-    {
-        let from = rusqlite::Connection::open_with_flags(
-            store,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        let mut to = rusqlite::Connection::open(target)?;
-        rusqlite::backup::Backup::new(&from, &mut to)?.run_to_completion(
-            1024,
-            std::time::Duration::ZERO,
-            None,
-        )?;
-        to.pragma_update(None, "journal_mode", "DELETE")?;
+    // BUG-SEC-BACKUP-01: Reject existing regular files AND dangling symlinks via symlink_metadata,
+    // open source first, stage the SQLite backup at 0600 in a hidden temporary file, fsync,
+    // verify zero sidecars, and atomically publish via rename so errors never leave partial files.
+    ensure!(
+        fs::symlink_metadata(target).is_err(),
+        "backup file or symlink already exists at {}",
+        target.display()
+    );
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canonical_parent = fs::canonicalize(parent)
+        .with_context(|| format!("resolve backup parent directory {}", parent.display()))?;
+    let file_name = target
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("backup target has no file name: {}", target.display()))?;
+    let final_path = canonical_parent.join(file_name);
+    ensure!(
+        fs::symlink_metadata(&final_path).is_err(),
+        "backup file or symlink already exists at {}",
+        final_path.display()
+    );
+
+    let from = rusqlite::Connection::open_with_flags(
+        store,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+
+    let tmp_path = canonical_parent.join(format!(
+        ".tmp-backup-{}-{}.sqlite",
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    let stage_res: Result<()> = (|| {
+        let pre = fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .with_context(|| format!("create private backup staging {}", tmp_path.display()))?;
+        drop(pre);
+        {
+            let mut to = rusqlite::Connection::open_with_flags(
+                &tmp_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            rusqlite::backup::Backup::new(&from, &mut to)?.run_to_completion(
+                1024,
+                std::time::Duration::ZERO,
+                None,
+            )?;
+            to.pragma_update(None, "journal_mode", "DELETE")?;
+        }
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = tmp_path.as_os_str().to_owned();
+            sidecar.push(suffix);
+            ensure!(
+                fs::symlink_metadata(Path::new(&sidecar)).is_err(),
+                "staged backup retained a SQLite sidecar"
+            );
+        }
+        fs::File::open(&tmp_path)?.sync_all()?;
+        fs::rename(&tmp_path, &final_path)?;
+        if let Ok(dir_file) = fs::File::open(&canonical_parent) {
+            let _ = dir_file.sync_all();
+        }
+        Ok(())
+    })();
+    if let Err(err) = stage_res {
+        let _ = fs::remove_file(&tmp_path);
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = tmp_path.as_os_str().to_owned();
+            sidecar.push(suffix);
+            let _ = fs::remove_file(Path::new(&sidecar));
+        }
+        return Err(err);
     }
-    fs::set_permissions(target, fs::Permissions::from_mode(0o600))?;
     Ok(BrokerIdentityBackupV1 {
         path: target.to_owned(),
-        sha256: hex::encode(Sha256::digest(fs::read(target)?)),
+        sha256: hex::encode(Sha256::digest(fs::read(&final_path)?)),
     })
 }
 
@@ -1037,5 +1095,37 @@ mod tests {
             json!([sibling_src]),
             "custom source_dir must pin source_roots strictly to itself, never its parent"
         );
+    }
+
+    #[test]
+    fn backup_tenant_store_rejects_dangling_symlink_and_leaves_no_partial_target_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dangling_target = dir.path().join("backup-dangling.sqlite");
+            symlink(dir.path().join("does-not-exist.sqlite"), &dangling_target).unwrap();
+            let fake_src = dir.path().join("source.sqlite");
+            let conn = rusqlite::Connection::open(&fake_src).unwrap();
+            conn.execute_batch("CREATE TABLE t(x INTEGER); INSERT INTO t VALUES (1);")
+                .unwrap();
+            drop(conn);
+
+            // 1. Dangling symlink at target MUST fail closed without creating the symlink destination.
+            assert!(
+                backup_sqlite(&fake_src, &dangling_target).is_err(),
+                "BUG-SEC-BACKUP-01: dangling symlink target must be rejected"
+            );
+            assert!(!dir.path().join("does-not-exist.sqlite").exists());
+
+            // 2. Backup failure (missing source) MUST NOT leave a 0-byte file at `target`!
+            let missing_src = dir.path().join("missing-source.sqlite");
+            let clean_target = dir.path().join("should-not-exist.sqlite");
+            assert!(backup_sqlite(&missing_src, &clean_target).is_err());
+            assert!(
+                std::fs::symlink_metadata(&clean_target).is_err(),
+                "BUG-SEC-BACKUP-01: failed backup must NOT leave a 0-byte partial file at target"
+            );
+        }
     }
 }
