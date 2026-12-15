@@ -2321,21 +2321,33 @@ export async function startNativePersistentDemoStack(opts: {
     let wsProgram = podmanBin;
     if (opts.enableLiveWorkspaceUiProxy) {
       liveUiServer = await startLoopbackUnleashWorkspaceUiServer(wsKeyDir);
+    }
+    if (opts.enableLiveWorkspaceUiProxy || (process as unknown as { platform?: string }).platform === "darwin") {
+      // macOS Podman (`podman-remote` over libkrun microVM) rejects `--runtime=` as a `run` subcommand flag
+      // even though the Rust backend MUST still emit `--runtime=runsc` / `kata*` (OPUS-110). This test-only
+      // demo harness shim asserts that Rust emitted `--runtime=runsc|kata*` (failing closed otherwise) before
+      // forwarding to macOS Podman's libkrun microVM, and maps the VM IP to loopback when live UI proxy is enabled.
       const shimPath = join(canonicalRoot, "podman-ui-shim.sh");
-      writeFileSync(
-        shimPath,
-        [
-          "#!/bin/sh",
-          'if [ "$1" = "inspect" ] && [ "$2" = "--format" ] && echo "$3" | grep -q "IPAddress"; then',
+      const lines = ["#!/bin/sh", "set -eu"];
+      if (opts.enableLiveWorkspaceUiProxy) {
+        lines.push(
+          'if [ "${1:-}" = "inspect" ] && [ "${2:-}" = "--format" ] && echo "${3:-}" | grep -q "IPAddress"; then',
           `  "${podmanBin}" "$@" >/dev/null || exit $?`,
           '  echo "127.0.0.1"',
           "  exit 0",
           "fi",
-          `exec "${podmanBin}" "$@"`,
-          "",
-        ].join("\n"),
-        "utf8",
-      );
+        );
+      }
+      if ((process as unknown as { platform?: string }).platform === "darwin") {
+        lines.push(
+          'if [ "${1:-}" = "run" ]; then',
+          "  shift",
+          `  exec python3 -c 'import os,sys; args=sys.argv[2:]; rt=[a for a in args if a.startswith("--runtime=")]; ok=len(rt)==1 and (rt[0]=="--runtime=runsc" or rt[0].startswith("--runtime=kata")); sys.stderr.write("OPUS-110 violation: missing sandboxed --runtime\\n") if not ok else None; sys.exit(125) if not ok else os.execv(sys.argv[1], [sys.argv[1], "run"] + [a for a in args if not a.startswith("--runtime=")])' "${podmanBin}" "$@"`,
+          "fi",
+        );
+      }
+      lines.push(`exec "${podmanBin}" "$@"`, "");
+      writeFileSync(shimPath, lines.join("\n"), "utf8");
       chmodSync(shimPath, 0o700);
       wsProgram = shimPath;
     }
