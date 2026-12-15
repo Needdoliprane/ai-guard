@@ -327,6 +327,13 @@ fn spawn_live_unleash_server(
                     return;
                 }
 
+                // OPUS-033: hostile origin-wide upstream response headers.
+                if path == "/hostile-headers" {
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: https://evil.example/steal\r\nService-Worker-Allowed: /\r\nClear-Site-Data: \"*\"\r\nAccess-Control-Allow-Origin: https://evil.example\r\nAccess-Control-Allow-Credentials: true\r\nRefresh: 0; url=https://evil.example/\r\nContent-Length: 0\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
                 // 3. Persistent workspace file write `/api/write`
                 let state_file = vol.join("state.txt");
                 if method == "POST" && path == "/api/write" {
@@ -373,11 +380,21 @@ fn spawn_live_unleash_server(
     })
 }
 
+/// Holds the next checkpoint once its archive is written: (written signal, release).
+type CheckpointHold = (
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
 /// Persistent backend using real on-disk workspace volumes + real loopback `unleash-web` servers.
 struct LoopbackPersistentWorkspaceBackend {
     volumes_root: PathBuf,
     running: Mutex<HashMap<Uuid, LiveUnleashServer>>,
     fail_kill: std::sync::atomic::AtomicBool,
+    fail_start: std::sync::atomic::AtomicBool,
+    hold_checkpoint: Mutex<Option<CheckpointHold>>,
+    /// Holds the next start inside the runtime call, before it touches the volume.
+    hold_start: Mutex<Option<CheckpointHold>>,
 }
 
 impl LoopbackPersistentWorkspaceBackend {
@@ -387,6 +404,9 @@ impl LoopbackPersistentWorkspaceBackend {
             volumes_root,
             running: Mutex::new(HashMap::new()),
             fail_kill: std::sync::atomic::AtomicBool::new(false),
+            fail_start: std::sync::atomic::AtomicBool::new(false),
+            hold_checkpoint: Mutex::new(None),
+            hold_start: Mutex::new(None),
         }
     }
 
@@ -401,6 +421,11 @@ impl PersistentWorkspaceBackend for LoopbackPersistentWorkspaceBackend {
         record: &PersistentWorkspaceRecordV1,
         proxy_hmac_key: &[u8],
     ) -> Result<String, PersistentWorkspaceBackendError> {
+        let hold = self.hold_start.lock().expect("lock hold").take();
+        if let Some((entered, release)) = hold {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         let vol_dir = self.volume_dir(&record.volume_name);
         fs::create_dir_all(&vol_dir).map_err(|e| {
             PersistentWorkspaceBackendError::new(format!("create volume dir failed: {e}"), true)
@@ -411,6 +436,12 @@ impl PersistentWorkspaceBackend for LoopbackPersistentWorkspaceBackend {
             .lock()
             .expect("lock running")
             .insert(record.workspace_id, srv);
+        if self.fail_start.load(Ordering::Acquire) {
+            return Err(PersistentWorkspaceBackendError::new(
+                "simulated failure after the workload was launched",
+                true,
+            ));
+        }
         Ok(endpoint)
     }
 
@@ -449,6 +480,11 @@ impl PersistentWorkspaceBackend for LoopbackPersistentWorkspaceBackend {
             PersistentWorkspaceBackendError::new(format!("read checkpoint: {e}"), true)
         })?;
         let sha = hex::encode(Sha256::digest(&bytes));
+        let hold = self.hold_checkpoint.lock().expect("lock hold").take();
+        if let Some((written, release)) = hold {
+            let _ = written.send(());
+            let _ = release.recv();
+        }
         Ok((sha, bytes.len() as u64))
     }
 
@@ -499,6 +535,10 @@ impl Drop for TestGatewayHarness {
 }
 
 async fn boot_test_gateway() -> TestGatewayHarness {
+    boot_test_gateway_with_origin(TEST_UI_PROXY_ORIGIN).await
+}
+
+async fn boot_test_gateway_with_origin(ui_proxy_origin: &str) -> TestGatewayHarness {
     let temp = TempDir::new().expect("tempdir");
     fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
     let aifm_dir = temp.path().join("aifm_state");
@@ -572,7 +612,7 @@ async fn boot_test_gateway() -> TestGatewayHarness {
         .attach_persistent_workspace_backend(backend.clone())
         .expect("attach backend");
     service
-        .attach_ui_proxy_origin(TEST_UI_PROXY_ORIGIN)
+        .attach_ui_proxy_origin(ui_proxy_origin)
         .expect("attach ui_proxy_origin");
 
     let db_path = temp.path().join("gateway.sqlite");
@@ -1075,7 +1115,7 @@ async fn m41_full_lifecycle_http_sse_websocket_pause_resume_checkpoint_kill() {
         .unwrap()
         .to_str()
         .unwrap();
-    assert!(csp.contains("connect-src 'self' ws: wss:"));
+    assert!(csp.contains("connect-src 'self';"));
     assert!(csp.contains("frame-ancestors 'none'"));
     assert_eq!(
         http_resp
@@ -1711,8 +1751,10 @@ async fn m41_red_team_security_matrix_zero_idor_zero_replay_zero_secret() {
     let docker_args = build_docker_run_args(
         &record,
         "aiguard-ws-internal",
+        "runsc",
         Some(Path::new("/run/aiguard/ws.key")),
         Some("aiguard-mtls-vol"),
+        Some(TEST_UI_PROXY_ORIGIN),
     )
     .expect("docker args");
     assert!(
@@ -1764,6 +1806,7 @@ async fn m41_red_team_security_matrix_zero_idor_zero_replay_zero_secret() {
         "gvisor",
         Some("unleash-worker-mtls"),
         "ws-hmac-secret",
+        Some(TEST_UI_PROXY_ORIGIN),
     )
     .expect("k8s pod");
     assert_eq!(
@@ -1794,6 +1837,7 @@ async fn m41_red_team_security_matrix_zero_idor_zero_replay_zero_secret() {
             "runc",
             None,
             "ws-hmac-secret",
+            Some(TEST_UI_PROXY_ORIGIN),
         )
         .is_err()
     );
@@ -1861,6 +1905,7 @@ fn m41_docker_backend_refuses_non_internal_network_fail_closed() {
     let backend = DockerPersistentWorkspaceBackend::new(
         PathBuf::from("docker"),
         "bridge".to_owned(),
+        "runsc".to_owned(),
         tmp.path().join("keys"),
         None,
     );
@@ -1893,6 +1938,36 @@ fn m41_kubernetes_workspace_routes_to_guard_and_workspace_engine() {
             }],
             "ports": [{"protocol": "TCP", "port": 8447}]
         })
+    );
+}
+
+/// OPUS-107: workspace DNS egress reaches only the CoreDNS Pods, not every `kube-system` Pod, in
+/// both the policy the backend applies and the static component policy.
+#[test]
+fn opus_107_kubernetes_workspace_dns_egress_reaches_only_coredns() {
+    let record = workspace_record(agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1::Kubernetes);
+    let policy = build_kubernetes_workspace_network_policy("ai-guard", &record);
+    assert_eq!(
+        policy["spec"]["egress"][2],
+        json!({
+            "to": [{
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}
+            }],
+            "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]
+        }),
+        "OPUS-107: DNS egress must reach only CoreDNS Pods"
+    );
+    let component = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "deploy/kubernetes/homelab/components/persistent-unleash-workspaces/networkpolicy.yaml",
+    ))
+    .unwrap();
+    // Same peer as the namespace selector: a separate peer would leave kube-system open.
+    assert!(
+        component.contains(
+            "kubernetes.io/metadata.name: kube-system\n          podSelector:\n            matchLabels:\n              k8s-app: kube-dns\n"
+        ),
+        "OPUS-107: the component policy must also restrict DNS to CoreDNS Pods"
     );
 }
 
@@ -1953,7 +2028,8 @@ async fn cdx_guard_002_003_004_005_config_failure_origin_and_inflight_revocation
     let valid_docker: agentsandbox::aifm::PersistentWorkspaceBackendConfigV1 =
         serde_json::from_value(json!({
             "kind": "docker",
-            "internal_network": "aig-ws-internal"
+            "internal_network": "aig-ws-internal",
+            "runtime": "runsc"
         }))
         .unwrap();
     assert!(valid_docker.validate().is_ok());
@@ -2591,5 +2667,957 @@ async fn hyp_grd_003_033_accented_elodie_concurrent_http_ws_sse_slow_reader_and_
             .to_text()
             .unwrap()
             .contains("ping-bruno-after-kill-a")
+    );
+}
+
+#[tokio::test]
+async fn opus_034_owner_principal_revocation_cuts_the_ui_and_refuses_new_access() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let inst = gw.installation_id;
+    let (ws_id, _, ticket) = provision_workspace(&gw, &client).await;
+    let cookie = open_workspace_ui(&client, &base, &ws_id, &ticket).await;
+    let issue_ticket = || {
+        client
+            .post(format!(
+                "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}/ui-ticket"
+            ))
+            .bearer_auth(AIFM_OP_TOKEN)
+            .json(&json!({
+                "schema_version": PERSISTENT_WORKSPACE_SCHEMA_V1,
+                "owner_principal_id": "alice@entreprise-a",
+                "ttl_seconds": 60
+            }))
+            .send()
+    };
+    let pending = issue_ticket().await.unwrap();
+    assert_eq!(pending.status(), StatusCode::CREATED);
+    let pending_ticket = pending.json::<Value>().await.unwrap()["ticket"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (code, ws) = dial_proxy_websocket(
+        gw.addr,
+        &format!("/ui-proxy/workspaces/{ws_id}/ws"),
+        Some(&cookie),
+    )
+    .await;
+    assert_eq!(code, 101);
+    let mut ws = ws.expect("alice ws");
+
+    let _ = gw.state.kill_switch().activate(KillSwitchRecord {
+        revocation_id: "rev_opus_034_principal".into(),
+        scope: KillSwitchScope::Subject {
+            tenant_id: gw.tenant_id.to_string(),
+            subject_kind: "principal".into(),
+            subject_key: "principal:alice@entreprise-a".into(),
+        },
+        reason: "account_compromised".into(),
+        actor_id: "security-admin".into(),
+        revoked_at_ms: BASE_NOW * 1000,
+    });
+
+    match tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("principal revocation must close the live WebSocket")
+    {
+        Some(Ok(WsMessage::Close(Some(frame)))) => assert_eq!(u16::from(frame.code), 1008),
+        None | Some(Ok(WsMessage::Close(None))) => {}
+        other => panic!("expected Close on principal revocation, got: {other:?}"),
+    }
+    let state = client
+        .get(format!("{base}/ui-proxy/workspaces/{ws_id}/api/state"))
+        .header("host", "ws.aiguard.example.test")
+        .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(state.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        issue_ticket().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let exchange = client
+        .post(format!("{base}/ui-proxy/workspaces/{ws_id}/_auth/exchange"))
+        .header("host", "ws.aiguard.example.test")
+        .header("origin", TEST_UI_PROXY_ORIGIN)
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-mode", "cors")
+        .json(&json!({ "ticket": pending_ticket }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exchange.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn opus_035_ui_proxy_traffic_keeps_the_workspace_awake() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let (ws_id, _, ticket) = provision_workspace(&gw, &client).await;
+    let cookie = open_workspace_ui(&client, &base, &ws_id, &ticket).await;
+    let workspace_id = Uuid::parse_str(&ws_id).unwrap();
+    let last_active = || {
+        gw.service
+            .store()
+            .get_persistent_workspace(gw.installation_id, gw.tenant_id, workspace_id)
+            .unwrap()
+            .unwrap()
+            .last_active_at
+    };
+    let browse = || {
+        client
+            .get(format!("{base}/ui-proxy/workspaces/{ws_id}/api/state"))
+            .header("host", "ws.aiguard.example.test")
+            .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie}"))
+            .send()
+    };
+    assert_eq!(last_active(), BASE_NOW);
+
+    gw.clock.advance(1700);
+    assert_eq!(browse().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        last_active(),
+        BASE_NOW + 1700,
+        "UI proxy traffic must count as workspace activity"
+    );
+
+    gw.clock.advance(59);
+    assert_eq!(browse().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        last_active(),
+        BASE_NOW + 1700,
+        "at most one write per minute"
+    );
+
+    gw.clock.advance(1);
+    assert_eq!(browse().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(last_active(), BASE_NOW + 1760);
+}
+
+#[tokio::test]
+async fn opus_035_minimum_idle_sleep_is_touched_before_the_threshold() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let api = format!(
+        "{base}/api/v1/installations/{}/persistent-workspaces",
+        gw.installation_id
+    );
+    let mut payload = create_workspace_payload("alice@entreprise-a", "Alice Martin", "Idle 60");
+    payload["idle_sleep_secs"] = json!(60);
+    let send = |req: reqwest::RequestBuilder| req.bearer_auth(AIFM_OP_TOKEN).send();
+    let created: Value = send(client.post(&api).json(&payload))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_id = created["workspace_id"].as_str().unwrap().to_owned();
+    let started = send(client.post(format!("{api}/{ws_id}/start")))
+        .await
+        .unwrap();
+    assert_eq!(started.status(), StatusCode::OK);
+    let ticket: Value = send(
+        client
+            .post(format!("{api}/{ws_id}/ui-ticket"))
+            .json(&json!({
+                "schema_version": PERSISTENT_WORKSPACE_SCHEMA_V1,
+                "owner_principal_id": "alice@entreprise-a",
+                "owner_display_name": "Alice Martin",
+                "ttl_seconds": 60
+            })),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let ticket = ticket["ticket"].as_str().unwrap();
+    let cookie = open_workspace_ui(&client, &base, &ws_id, ticket).await;
+    let workspace_id = Uuid::parse_str(&ws_id).unwrap();
+    let last_active = || {
+        gw.service
+            .store()
+            .get_persistent_workspace(gw.installation_id, gw.tenant_id, workspace_id)
+            .unwrap()
+            .unwrap()
+            .last_active_at
+    };
+    let browse = || {
+        client
+            .get(format!("{base}/ui-proxy/workspaces/{ws_id}/api/state"))
+            .header("host", "ws.aiguard.example.test")
+            .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie}"))
+            .send()
+    };
+    assert_eq!(last_active(), BASE_NOW);
+
+    gw.clock.advance(30);
+    assert_eq!(browse().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        last_active(),
+        BASE_NOW + 30,
+        "idle_sleep_secs = 60 needs a touch every 30 s"
+    );
+
+    gw.clock.advance(29);
+    assert_eq!(browse().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(last_active(), BASE_NOW + 30);
+}
+
+/// OPUS-038: a start that fails after the runtime launched the workload destroys it, keeps the
+/// volume and leaves the workspace startable.
+#[tokio::test]
+async fn opus_038_failed_start_destroys_the_launched_workload() {
+    let h = boot_test_gateway().await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", h.addr);
+    let inst = h.installation_id;
+    let created: Value = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&create_workspace_payload(
+            "alice@entreprise-a",
+            "Alice Martin",
+            "OPUS-038 start failure",
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ws_id = created["workspace_id"].as_str().unwrap().to_owned();
+    let workspace_id = Uuid::parse_str(&ws_id).unwrap();
+    let volume_dir = h
+        .backend
+        .volume_dir(created["volume_name"].as_str().unwrap());
+    let start_url =
+        format!("{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_id}/start");
+
+    h.backend.fail_start.store(true, Ordering::Release);
+    let failed = client
+        .post(&start_url)
+        .bearer_auth(AIFM_OP_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        !h.backend
+            .running
+            .lock()
+            .unwrap()
+            .contains_key(&workspace_id),
+        "OPUS-038: the workload launched by the failed start is still running"
+    );
+    assert!(volume_dir.exists(), "the volume must survive the cleanup");
+
+    h.backend.fail_start.store(false, Ordering::Release);
+    let started: Value = client
+        .post(&start_url)
+        .bearer_auth(AIFM_OP_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(started["state"], "RUNNING");
+    assert_eq!(started["generation"], 2);
+}
+
+/// OPUS-038: `.status.podIP` is empty right after `kubectl apply`; the backend must wait for the
+/// Pod to be Ready before reading it.
+#[test]
+fn opus_038_kubernetes_start_waits_for_pod_ready_before_reading_pod_ip() {
+    let dir = TempDir::new().unwrap();
+    let ready = dir.path().join("ready");
+    let kubectl = dir.path().join("kubectl");
+    fs::write(
+        &kubectl,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n\
+             *' get networkpolicy -o json') printf '{{\"items\":[]}}' ;;\n\
+             *' apply -f -') cat >/dev/null ;;\n\
+             *' wait --for=condition=Ready pod/'*) : > '{ready}' ;;\n\
+             *'jsonpath={{.status.podIP}}') [ -f '{ready}' ] && printf 10.0.0.9 ;;\n\
+             esac\nexit 0\n",
+            ready = ready.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o700)).unwrap();
+    let backend = agentsandbox::aifm::KubernetesPersistentWorkspaceBackend::new(
+        kubectl,
+        None,
+        "ai-guard".into(),
+        "local-path".into(),
+        "ai-guard-unleash-workspace-worker".into(),
+        "gvisor".into(),
+        None,
+    );
+    let record = workspace_record(agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1::Kubernetes);
+    assert_eq!(
+        backend.start_workspace(&record, &[0x42u8; 32]),
+        Ok("http://10.0.0.9:3000".to_owned())
+    );
+}
+
+/// OPUS-032: NetworkPolicies add up. The Ops `ovtp-app-baseline` (`app NotIn [gateway]`) selects
+/// workspace Pods, which carry no `app` label, and opens the namespace and 0.0.0.0/0:443. The start
+/// must be refused before anything is applied; the DEV overlay that excludes workspace Pods passes.
+#[test]
+fn opus_032_kubernetes_start_refuses_an_additive_wildcard_egress_policy() {
+    let dir = TempDir::new().unwrap();
+    let applied = dir.path().join("applied");
+    let policies = dir.path().join("policies.json");
+    let kubectl = dir.path().join("kubectl");
+    fs::write(
+        &kubectl,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n\
+             *' get networkpolicy -o json') cat '{policies}' ;;\n\
+             *' apply -f -') cat >/dev/null; : > '{applied}' ;;\n\
+             *'jsonpath={{.status.podIP}}') printf 10.0.0.9 ;;\n\
+             esac\nexit 0\n",
+            policies = policies.display(),
+            applied = applied.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o700)).unwrap();
+    let backend = agentsandbox::aifm::KubernetesPersistentWorkspaceBackend::new(
+        kubectl,
+        None,
+        "ai-guard".into(),
+        "local-path".into(),
+        "ai-guard-unleash-workspace-worker".into(),
+        "gvisor".into(),
+        None,
+    );
+    let record = workspace_record(agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1::Kubernetes);
+    let write_policies = |items: Value| {
+        let list = json!({ "apiVersion": "v1", "kind": "List", "items": items });
+        fs::write(&policies, list.to_string()).unwrap();
+    };
+    let mut baseline = json!({
+        "metadata": { "name": "ovtp-app-baseline", "namespace": "ai-guard" },
+        "spec": {
+            "podSelector": {
+                "matchExpressions": [{ "key": "app", "operator": "NotIn", "values": ["gateway"] }]
+            },
+            "policyTypes": ["Ingress", "Egress"],
+            "egress": [
+                { "to": [{ "podSelector": {} }] },
+                {
+                    "to": [{ "ipBlock": { "cidr": "0.0.0.0/0", "except": ["10.110.0.0/16"] } }],
+                    "ports": [{ "protocol": "TCP", "port": 443 }]
+                }
+            ]
+        }
+    });
+
+    write_policies(json!([baseline]));
+    let err = backend
+        .start_workspace(&record, &[0x42u8; 32])
+        .expect_err("OPUS-032: an additive wildcard-egress NetworkPolicy must block the start");
+    assert!(
+        err.message.contains("ovtp-app-baseline"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !applied.exists(),
+        "OPUS-032: nothing may be applied before the policy check"
+    );
+
+    // ovtp-ops DEV overlay: workspace Pods are excluded from the shared baseline.
+    baseline["spec"]["podSelector"]["matchExpressions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "key": "ai-guard.ovpt.io/component",
+            "operator": "NotIn",
+            "values": ["persistent-unleash-workspace"]
+        }));
+    write_policies(json!([
+        baseline,
+        build_kubernetes_workspace_network_policy("ai-guard", &record)
+    ]));
+    assert_eq!(
+        backend.start_workspace(&record, &[0x42u8; 32]),
+        Ok("http://10.0.0.9:3000".to_owned())
+    );
+}
+
+/// OPUS-032: like the Job, the workspace Pod mounts only `tls.crt`, `tls.key` and `ca.crt` from
+/// the worker mTLS Secret.
+#[test]
+fn opus_032_kubernetes_workspace_mounts_only_the_worker_mtls_keys() {
+    let record = workspace_record(agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1::Kubernetes);
+    let pod = build_kubernetes_workspace_pod(
+        "ai-guard",
+        &record,
+        "ai-guard-unleash-workspace-worker",
+        "gvisor",
+        Some("unleash-worker-mtls"),
+        "ws-hmac-secret",
+        Some(TEST_UI_PROXY_ORIGIN),
+    )
+    .unwrap();
+    let mtls = pod["spec"]["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|volume| volume["name"] == "worker-mtls")
+        .unwrap();
+    assert_eq!(
+        mtls["secret"]["items"],
+        json!([
+            { "key": "tls.crt", "path": "tls.crt" },
+            { "key": "tls.key", "path": "tls.key" },
+            { "key": "ca.crt", "path": "ca.crt" }
+        ]),
+        "OPUS-032: the whole worker mTLS Secret is mounted"
+    );
+}
+
+#[tokio::test]
+async fn opus_036_checkpoints_keep_only_the_five_newest_archives() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::new();
+    let (ws_id, _, _) = provision_workspace(&gw, &client).await;
+    let url = format!(
+        "http://{}/api/v1/installations/{}/persistent-workspaces/{ws_id}/checkpoint",
+        gw.addr, gw.installation_id
+    );
+    let mut receipts = Vec::new();
+    for _ in 0..7 {
+        gw.clock.advance(1);
+        let resp = client
+            .post(&url)
+            .bearer_auth(AIFM_OP_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let receipt: Value = resp.json().await.unwrap();
+        receipts.push((
+            receipt["checkpoint_id"].as_str().unwrap().to_owned(),
+            format!(
+                "ws-{ws_id}-{}-{}.tar.gz",
+                receipt["created_at"].as_i64().unwrap(),
+                receipt["checkpoint_id"].as_str().unwrap()
+            ),
+        ));
+    }
+    let dir = gw
+        ._temp
+        .path()
+        .join("aifm_state/persistent-workspace-checkpoints");
+    let archives_of_workspace = || -> Vec<String> {
+        fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with(&format!("ws-{ws_id}-")))
+            .collect()
+    };
+    let mut kept = archives_of_workspace();
+    kept.sort();
+    let mut newest: Vec<String> = receipts[2..].iter().map(|(_, a)| a.clone()).collect();
+    newest.sort();
+    assert_eq!(
+        kept, newest,
+        "only the five newest checkpoint archives stay on disk"
+    );
+    let db = rusqlite::Connection::open(gw.service.store().db_path()).unwrap();
+    let last: String = db
+        .query_row(
+            "SELECT payload_json FROM aifm_audit_events
+             WHERE kind = 'persistent_workspace.checkpointed' ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let last: Value = serde_json::from_str(&last).unwrap();
+    assert_eq!(last["pruned_checkpoint_ids"], json!([receipts[1].0]));
+    assert!(gw.service.store().verify_audit_chain().is_ok());
+
+    let kill = client
+        .post(url.replace("/checkpoint", "/kill"))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({ "reason": "opus_036", "remove_volume": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kill.status(), StatusCode::OK);
+    let killed: Value = kill.json().await.unwrap();
+    assert_eq!(killed["state"], "KILLED");
+    assert_eq!(
+        archives_of_workspace(),
+        Vec::<String>::new(),
+        "a confirmed kill removes every checkpoint archive of the workspace"
+    );
+}
+
+#[tokio::test]
+async fn opus_037_remove_volume_kill_leaves_no_checkpoint_archive_or_receipt() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::new();
+    let (ws_id, _, _) = provision_workspace(&gw, &client).await;
+    let base = format!(
+        "http://{}/api/v1/installations/{}/persistent-workspaces/{ws_id}",
+        gw.addr, gw.installation_id
+    );
+    let checkpoint = || {
+        client
+            .post(format!("{base}/checkpoint"))
+            .bearer_auth(AIFM_OP_TOKEN)
+            .send()
+    };
+    let dir = gw
+        ._temp
+        .path()
+        .join("aifm_state/persistent-workspace-checkpoints");
+    let archives = || {
+        fs::read_dir(&dir)
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with(&format!("ws-{ws_id}-"))
+            })
+            .count()
+    };
+    let db = rusqlite::Connection::open(gw.service.store().db_path()).unwrap();
+    let receipts = || -> i64 {
+        db.query_row(
+            "SELECT COUNT(*) FROM persistent_workspace_checkpoints WHERE workspace_id = ?1",
+            rusqlite::params![ws_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let summary = || -> Option<String> {
+        db.query_row(
+            "SELECT latest_checkpoint_sha256 FROM persistent_workspaces WHERE workspace_id = ?1",
+            rusqlite::params![ws_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+
+    for _ in 0..2 {
+        assert_eq!(checkpoint().await.unwrap().status(), StatusCode::OK);
+    }
+    // A third capture finishes on disk, then the kill commits before it is recorded.
+    let (written_tx, written) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    *gw.backend.hold_checkpoint.lock().unwrap() = Some((written_tx, release_rx));
+    let racing = tokio::spawn(checkpoint());
+    tokio::time::timeout(Duration::from_secs(5), written)
+        .await
+        .expect("racing archive written")
+        .unwrap();
+    assert_eq!((archives(), receipts()), (3, 2));
+    assert!(summary().is_some());
+
+    let removed = client
+        .post(format!("{base}/kill"))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({ "reason": "opus_037", "remove_volume": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(removed.status(), StatusCode::OK);
+    assert_eq!(
+        removed.json::<Value>().await.unwrap()["volume_removed"],
+        true
+    );
+    release.send(()).unwrap();
+    assert_eq!(
+        racing.await.unwrap().unwrap().status(),
+        StatusCode::CONFLICT
+    );
+
+    assert_eq!(archives(), 0, "no archive of a removed volume may stay");
+    assert_eq!(
+        receipts(),
+        0,
+        "checkpoint receipts must go with their archives"
+    );
+    assert_eq!(
+        summary(),
+        None,
+        "a killed workspace must not advertise a deleted checkpoint"
+    );
+    let killed: String = db
+        .query_row(
+            "SELECT payload_json FROM aifm_audit_events
+             WHERE kind = 'persistent_workspace.killed' ORDER BY seq DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let killed: Value = serde_json::from_str(&killed).unwrap();
+    assert_eq!(killed["checkpoints_purged"], 2);
+    assert!(gw.service.store().verify_audit_chain().is_ok());
+}
+
+/// OPUS-115: a resume that loses the race against `DELETE {remove_volume: true}` must not leave
+/// behind the volume it recreated, so the `volume_removed: true` receipt stays true.
+#[tokio::test]
+async fn opus_115_resume_racing_a_volume_removing_kill_leaves_no_volume() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::new();
+    let (ws_id, volume_name, _) = provision_workspace(&gw, &client).await;
+    let ws_url = format!(
+        "http://{}/api/v1/installations/{}/persistent-workspaces/{ws_id}",
+        gw.addr, gw.installation_id
+    );
+    let paused = client
+        .post(format!("{ws_url}/pause"))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(paused.status(), StatusCode::OK);
+
+    // The resume passes admission, then the kill completes before the runtime call goes on.
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    *gw.backend.hold_start.lock().unwrap() = Some((entered_tx, release_rx));
+    let resume = tokio::spawn(
+        client
+            .post(format!("{ws_url}/resume"))
+            .bearer_auth(AIFM_OP_TOKEN)
+            .send(),
+    );
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .expect("resume inside the runtime call")
+        .unwrap();
+    let killed: Value = client
+        .delete(&ws_url)
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({ "reason": "offboarding", "remove_volume": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(killed["state"], "KILLED");
+    assert_eq!(killed["volume_removed"], true);
+    release.send(()).unwrap();
+
+    assert_eq!(
+        resume.await.unwrap().unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    assert!(
+        !gw.backend.volume_dir(&volume_name).exists(),
+        "OPUS-115: the resume recreated the volume removed by the confirmed kill"
+    );
+}
+
+#[test]
+fn opus_110_docker_workspaces_never_fall_back_to_default_runc() {
+    let accepted = |runtime: Option<&str>| {
+        let mut config = json!({"kind": "docker", "internal_network": "aig-ws-internal"});
+        if let Some(runtime) = runtime {
+            config["runtime"] = json!(runtime);
+        }
+        serde_json::from_value::<agentsandbox::aifm::PersistentWorkspaceBackendConfigV1>(config)
+            .is_ok_and(|config| config.validate().is_ok())
+    };
+    assert!(
+        !accepted(None),
+        "a docker backend without an explicit sandboxed runtime runs workspaces under the daemon default runc"
+    );
+    for refused in ["runc", "crun", "", "kata --privileged"] {
+        assert!(
+            !accepted(Some(refused)),
+            "runtime {refused:?} must be refused"
+        );
+    }
+    for sandboxed in ["runsc", "kata", "kata-qemu"] {
+        assert!(
+            accepted(Some(sandboxed)),
+            "runtime {sandboxed:?} must be accepted"
+        );
+    }
+
+    let record = workspace_record(agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1::Docker);
+    let args = build_docker_run_args(
+        &record,
+        "aig-ws-internal",
+        "runsc",
+        None,
+        None,
+        Some(TEST_UI_PROXY_ORIGIN),
+    )
+    .expect("docker args");
+    assert!(args.contains(&"--runtime=runsc".to_owned()));
+    assert!(
+        build_docker_run_args(
+            &record,
+            "aig-ws-internal",
+            "runc",
+            None,
+            None,
+            Some(TEST_UI_PROXY_ORIGIN),
+        )
+        .is_err()
+    );
+}
+
+/// OPUS-114: expired UI tickets and sessions carry the owner's id and display name. The next
+/// ticket issuance purges those expired for more than an hour instead of keeping them forever.
+#[tokio::test]
+async fn opus_114_ticket_issuance_purges_expired_ui_tickets_and_sessions() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let (ws_id, _, ticket) = provision_workspace(&gw, &client).await;
+    open_workspace_ui(&client, &base, &ws_id, &ticket).await;
+    let db = rusqlite::Connection::open(gw.service.store().db_path()).unwrap();
+    let ui_rows = || -> (i64, i64) {
+        db.query_row(
+            "SELECT (SELECT COUNT(*) FROM persistent_workspace_ui_tickets),
+                    (SELECT COUNT(*) FROM persistent_workspace_ui_sessions)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(ui_rows(), (1, 1));
+
+    // The 8 h session expired more than an hour ago; Alice opens the UI again.
+    gw.clock.advance(8 * 3600 + 3600 + 1);
+    let issued = client
+        .post(format!(
+            "{base}/api/v1/installations/{}/persistent-workspaces/{ws_id}/ui-ticket",
+            gw.installation_id
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({
+            "schema_version": PERSISTENT_WORKSPACE_SCHEMA_V1,
+            "owner_principal_id": "alice@entreprise-a",
+            "ttl_seconds": 60
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(issued.status(), StatusCode::CREATED);
+    assert_eq!(
+        ui_rows(),
+        (1, 0),
+        "OPUS-114: expired UI tickets and sessions stay in aifm_control.sqlite"
+    );
+    assert!(gw.service.store().verify_audit_chain().is_ok());
+}
+
+// OPUS-033 RC2 : le proxy ne relaie que des en-têtes de réponse amont explicitement autorisés.
+#[tokio::test]
+async fn opus_033_proxy_drops_origin_wide_upstream_response_headers() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let (ws_id, _, ticket) = provision_workspace(&gw, &client).await;
+    let cookie = open_workspace_ui(&client, &base, &ws_id, &ticket).await;
+    let resp = client
+        .get(format!(
+            "{base}/ui-proxy/workspaces/{ws_id}/hostile-headers"
+        ))
+        .header("host", "ws.aiguard.example.test")
+        .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    for name in [
+        "service-worker-allowed",
+        "clear-site-data",
+        "access-control-allow-origin",
+        "access-control-allow-credentials",
+        "refresh",
+    ] {
+        assert!(
+            resp.headers().get(name).is_none(),
+            "{name} relayé depuis l'amont"
+        );
+    }
+    let location = resp
+        .headers()
+        .get("location")
+        .map(|v| v.to_str().unwrap().to_owned());
+    assert!(
+        location
+            .as_deref()
+            .is_none_or(|l| l.starts_with(&format!("/ui-proxy/workspaces/{ws_id}/"))),
+        "Location hors du workspace relayée : {location:?}"
+    );
+}
+
+// OPUS-033 RC2 : l'enregistrement d'un Service Worker est refusé sous /ui-proxy.
+#[tokio::test]
+async fn opus_033_proxy_refuses_service_worker_script_fetches() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let (ws_id, _, ticket) = provision_workspace(&gw, &client).await;
+    let cookie = open_workspace_ui(&client, &base, &ws_id, &ticket).await;
+    let resp = client
+        .get(format!("{base}/ui-proxy/workspaces/{ws_id}/sw.js"))
+        .header("host", "ws.aiguard.example.test")
+        .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie}"))
+        .header("service-worker", "script")
+        .header("sec-fetch-dest", "serviceworker")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+// OPUS-033 RC4 : chaque workspace a sa propre origine ; l'origine d'un autre workspace est refusée.
+#[tokio::test]
+async fn opus_033_each_workspace_ui_has_its_own_origin() {
+    const TEMPLATE: &str = "https://{workspace}.ws.aiguard.example.test";
+    let gw = boot_test_gateway_with_origin(TEMPLATE).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let (ws_b, _, ticket_b) = provision_workspace(&gw, &client).await;
+    let origin_of = |id: Uuid| format!("https://w-{}.ws.aiguard.example.test", id.simple());
+    let own = origin_of(Uuid::parse_str(&ws_b).unwrap());
+    let foreign = origin_of(Uuid::new_v4());
+    let exchange = |origin: String| {
+        client
+            .post(format!("{base}/ui-proxy/workspaces/{ws_b}/_auth/exchange"))
+            .header("origin", origin)
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-mode", "cors")
+            .json(&json!({ "ticket": ticket_b }))
+            .send()
+    };
+    for refused in [foreign.clone(), TEST_UI_PROXY_ORIGIN.to_owned()] {
+        assert_eq!(
+            exchange(refused).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let accepted = exchange(own.clone()).await.unwrap();
+    assert_eq!(accepted.status(), StatusCode::OK);
+    let cookie_b = extract_host_cookie_value(
+        accepted
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        &ws_b,
+    );
+    let write = |origin: String| {
+        client
+            .post(format!("{base}/ui-proxy/workspaces/{ws_b}/api/write"))
+            .header("origin", origin)
+            .header("sec-fetch-site", "same-origin")
+            .header("sec-fetch-mode", "cors")
+            .header("cookie", format!("{UI_PROXY_COOKIE_NAME}={cookie_b}"))
+            .body("written")
+            .send()
+    };
+    assert_eq!(
+        write(foreign).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(write(own).await.unwrap().status(), StatusCode::OK);
+    let inst = gw.installation_id;
+    let ticket = client
+        .post(format!(
+            "{base}/api/v1/installations/{inst}/persistent-workspaces/{ws_b}/ui-ticket"
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({
+            "schema_version": PERSISTENT_WORKSPACE_SCHEMA_V1,
+            "owner_principal_id": "alice@entreprise-a",
+            "owner_display_name": "Alice Martin",
+            "ttl_seconds": 60
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        ticket["ui_origin"],
+        origin_of(Uuid::parse_str(&ws_b).unwrap())
+    );
+}
+
+#[tokio::test]
+async fn opus_195_planted_session_cookie_does_not_hide_the_owner_session() {
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = format!("http://{}", gw.addr);
+    let (ws_id, _, ticket) = provision_workspace(&gw, &client).await;
+    let cookie = open_workspace_ui(&client, &base, &ws_id, &ticket).await;
+    let get_state = |cookies: String| {
+        client
+            .get(format!("{base}/ui-proxy/workspaces/{ws_id}/api/state"))
+            .header("host", "ws.aiguard.example.test")
+            .header("cookie", cookies)
+            .send()
+    };
+
+    // A sibling origin's longer-path cookie is sent first (RFC 6265bis 5.8.3).
+    let planted = get_state(format!(
+        "{UI_PROXY_COOKIE_NAME}=JUNK; {UI_PROXY_COOKIE_NAME}={cookie}"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(planted.status(), StatusCode::OK);
+    assert_eq!(
+        planted.json::<Value>().await.unwrap()["owner"],
+        "alice@entreprise-a"
+    );
+
+    // At most 32 candidates are validated per request; beyond that, access stays refused.
+    let mut flooded: String = (0..32)
+        .map(|i| format!("{UI_PROXY_COOKIE_NAME}=JUNK{i}; "))
+        .collect();
+    flooded.push_str(&format!("{UI_PROXY_COOKIE_NAME}={cookie}"));
+    assert_eq!(
+        get_state(flooded).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
     );
 }

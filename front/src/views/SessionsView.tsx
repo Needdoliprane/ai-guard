@@ -1044,10 +1044,12 @@ export function SessionsView({
                       <td data-label="Actions">
                         <div className="flex flex-wrap justify-end gap-2">
                           {ws.state === "RUNNING" &&
+                          typeof ws.ui_origin === "string" &&
+                          ws.ui_origin.length > 0 &&
                           typeof ws.ui_base_path === "string" &&
                           ws.ui_base_path.startsWith("/ui-proxy/workspaces/") ? (
                             <a
-                              href={ws.ui_base_path}
+                              href={`${ws.ui_origin}${ws.ui_base_path}`}
                               target="_blank"
                               rel="noopener noreferrer"
                               data-testid={`pw-open-ui-${ws.workspace_id}`}

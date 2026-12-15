@@ -7,8 +7,8 @@
 //! - Tenant, principal, and capabilities come strictly from verified Rust human auth +
 //!   `X-AI-Guard-Context` (never headers, query parameters, or JSON bodies).
 //! - Standard users only see and act on workspaces where `owner_principal_id` matches
-//!   their canonical principal; `Administration` mode sees and controls all workspaces
-//!   within the authenticated tenant.
+//!   their canonical principal; `Administration` mode extends both to the whole tenant.
+//!   Pause and kill require `StopSession` in every mode.
 //! - Re-verifies active human context (`verify_still_active`) BEFORE executing any
 //!   mutating action (PNC-G4), and forwards Kill-Switch revocations directly to
 //!   `KillSwitchCoordinator` so live WebSockets/SSE drop immediately.
@@ -18,7 +18,7 @@ use crate::aifm::{
     DataWorkspaceKillSwitchRequestV1, DataWorkspaceKillSwitchResponseV1,
     persistent_workspaces::{
         KillPersistentWorkspaceRequestV1, PERSISTENT_WORKSPACE_SCHEMA_V1,
-        PersistentWorkspaceActionRequestV1, PersistentWorkspaceListResponseV1,
+        PersistentWorkspaceActionRequestV1,
     },
 };
 use uuid::Uuid;
@@ -125,7 +125,7 @@ async fn resolve_caller(
         };
         let principal_id = canonical_human_principal_id(scope.principal())?;
         let is_admin = scope.mode() == ContextModeV1::Administration;
-        let can_stop = scope.has_capability(HumanCapabilityV1::StopSession) || is_admin;
+        let can_stop = scope.has_capability(HumanCapabilityV1::StopSession);
         if require_stop && !can_stop {
             return Err(failure(
                 StatusCode::FORBIDDEN,
@@ -234,12 +234,27 @@ fn map_aifm_error(err: crate::aifm::AifmServiceError) -> (StatusCode, Json<Value
     failure(status, code, message, "retry")
 }
 
+#[derive(serde::Serialize)]
+struct HumanPersistentWorkspaceItemV1 {
+    #[serde(flatten)]
+    record: crate::aifm::PersistentWorkspaceRecordV1,
+    /// OPUS-033: absolute workspace UI origin (`https://w-<uuid>.<suffix>` or fixed dedicated origin).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ui_origin: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct HumanPersistentWorkspaceListResponseV1 {
+    schema_version: String,
+    items: Vec<HumanPersistentWorkspaceItemV1>,
+}
+
 async fn list_workspaces(
     proof: VerifiedHuman,
     State(state): State<GatewayState>,
     headers: HeaderMap,
     request_uri: axum::http::Uri,
-) -> ApiResult<Json<PersistentWorkspaceListResponseV1>> {
+) -> ApiResult<Json<HumanPersistentWorkspaceListResponseV1>> {
     let requested_dws = parse_optional_data_workspace_query(&request_uri)?;
     if let (Some(req_dws), Some(allowed)) = (requested_dws, proof.authorized_data_workspaces())
         && !allowed.allows_workspace_id(req_dws)
@@ -254,13 +269,13 @@ async fn list_workspaces(
     let (_context, caller) = resolve_caller(&state, &proof, &headers, false).await?;
     let _ = caller.can_stop;
     let Some(service) = state.aifm.as_ref().cloned() else {
-        return Ok(Json(PersistentWorkspaceListResponseV1 {
+        return Ok(Json(HumanPersistentWorkspaceListResponseV1 {
             schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
             items: Vec::new(),
         }));
     };
     let Ok(tenant_uuid) = Uuid::parse_str(&caller.tenant_id) else {
-        return Ok(Json(PersistentWorkspaceListResponseV1 {
+        return Ok(Json(HumanPersistentWorkspaceListResponseV1 {
             schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
             items: Vec::new(),
         }));
@@ -270,8 +285,9 @@ async fn list_workspaces(
     } else {
         Some(caller.principal_id)
     };
+    let service_for_list = std::sync::Arc::clone(&service);
     let mut resp = tokio::task::spawn_blocking(move || {
-        service.list_persistent_workspaces_for_human_scoped(
+        service_for_list.list_persistent_workspaces_for_human_scoped(
             tenant_uuid,
             owner_filter.as_deref(),
             requested_dws,
@@ -292,7 +308,18 @@ async fn list_workspaces(
             allowed.allows(item.data_workspace_id, item.data_workspace_slug.as_deref())
         });
     }
-    Ok(Json(resp))
+    let items = resp
+        .items
+        .into_iter()
+        .map(|record| {
+            let ui_origin = service.ui_proxy_origin_for(record.workspace_id);
+            HumanPersistentWorkspaceItemV1 { record, ui_origin }
+        })
+        .collect();
+    Ok(Json(HumanPersistentWorkspaceListResponseV1 {
+        schema_version: resp.schema_version,
+        items,
+    }))
 }
 
 async fn pause_workspace(

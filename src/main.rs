@@ -154,6 +154,10 @@ struct GatewayArgs {
     /// Explicit private OIDC gateway configuration; absent means no SSO/IdP calls.
     #[arg(long)]
     oidc_config: Option<PathBuf>,
+    /// Trust the anonymous OIDC client key named by the ai-guard dashboard relay
+    /// (OPUS-028). Only where a NetworkPolicy limits the gateway's peers.
+    #[arg(long, requires = "oidc_config")]
+    oidc_trust_relay_client_key: bool,
     /// Removed legacy shared runner token flag (explicitly refused).
     #[arg(long, hide = true)]
     runner_token_file: Option<PathBuf>,
@@ -418,6 +422,10 @@ struct DashboardArgs {
     /// Enable only the fixed authentication proxy for this exact public origin.
     #[arg(long)]
     oidc_web_origin: Option<String>,
+    /// Relay the client key set by the ai-guard ingress instead of naming this
+    /// listener's TCP peer (OPUS-028). Requires a dashboard NetworkPolicy.
+    #[arg(long, requires = "oidc_web_origin")]
+    trust_ingress_client_key: bool,
     /// Adaptive deployment profile advertised by dashboard `/api/v1/status`.
     #[arg(long, env = "AI_GUARD_DEPLOYMENT_MODE", default_value = "local_compose", value_parser = ["local_compose", "enterprise", "kubernetes"])]
     deployment_mode: String,
@@ -449,6 +457,10 @@ struct IngressArgs {
     control_upstream: String,
     #[arg(long, default_value = "http://dashboard:4000")]
     dashboard_upstream: String,
+    /// CIDR of the reverse proxies (Traefik Pods) whose last X-Forwarded-For
+    /// hop names the browser on the dashboard relay (OPUS-028). Comma list.
+    #[arg(long = "trusted-forwarder", value_name = "CIDR", value_delimiter = ',')]
+    trusted_forwarders: Vec<String>,
 }
 #[derive(Args)]
 struct HttpRelayArgs {
@@ -1014,6 +1026,11 @@ async fn serve_prepared_owned_human_gateway(
         )
     });
     let router = api::gateway_router(state);
+    let router = if args.oidc_trust_relay_client_key {
+        api::trust_relay_client_key(router)
+    } else {
+        router
+    };
     let serve_result = server
         .serve_with_tls_and_interconnect(
             (args.listen, router),
@@ -1288,6 +1305,11 @@ async fn run(matches: clap::ArgMatches) -> Result<()> {
                 deployment_mode,
                 args.persistent_sessions_enabled,
             )?;
+            let router = if args.trust_ingress_client_key {
+                api::trust_relay_client_key(router)
+            } else {
+                router
+            };
             let shutdown = shutdown_signal()?;
             let listener = tokio::net::TcpListener::bind(args.listen).await?;
             agentsandbox::observability::log_service_event(
@@ -1332,7 +1354,18 @@ async fn run(matches: clap::ArgMatches) -> Result<()> {
                 &args.gateway_upstream,
                 &args.control_upstream,
             )?;
-            let dashboard = agentsandbox::ingress::ingress_router(&args.dashboard_upstream)?;
+            let mut dashboard = agentsandbox::ingress::ingress_router(&args.dashboard_upstream)?;
+            if !args.trusted_forwarders.is_empty() {
+                let cidrs = args
+                    .trusted_forwarders
+                    .iter()
+                    .map(|raw| {
+                        agentsandbox::egress::IpCidrV1::parse(raw)
+                            .map_err(|_| anyhow::anyhow!("invalid --trusted-forwarder {raw}"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                dashboard = agentsandbox::ingress::trust_forwarders(dashboard, cidrs);
+            }
             let control = args
                 .control_listen
                 .map(|_| agentsandbox::ingress::control_relay_router(&args.control_upstream))

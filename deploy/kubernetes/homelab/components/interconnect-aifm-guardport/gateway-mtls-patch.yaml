@@ -46,6 +46,7 @@ spec:
             - "1"
             - "--oidc-config"
             - "/data/installation/oidc.json"
+            - "--oidc-trust-relay-client-key"
             - "--policy"
             - "/app/policies/default.json"
           ports:

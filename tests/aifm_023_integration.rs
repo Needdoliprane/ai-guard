@@ -6736,7 +6736,7 @@ async fn worker_v2_profiles_real_tls_k8s_preflight_manifest_mounts_and_aifm023_n
     assert_eq!(h_runc.k8s.job_create_calls(), 0);
 
     // 3. Qualified Kata (`kata-qemu`) + worker_mtls_secret_name + bounded C12 NetworkPolicy:
-    //    test worker-v2, worker-v2-j05, worker-v2-web AND non-regression of bootstrap-abc-v1 + j05.
+    //    test worker-v2, worker-v2-j05 (worker-v2-web refused per OPUS-031) AND non-regression of bootstrap-abc-v1 + j05.
     let h = TestHarness::new_configured(
         8,
         Some(("kata-containers", "kata-qemu")),
@@ -6744,6 +6744,9 @@ async fn worker_v2_profiles_real_tls_k8s_preflight_manifest_mounts_and_aifm023_n
         Some("unleash-worker-mtls"),
     )
     .await;
+    h.aifm_service
+        .attach_egress_policy(test_c12_egress_policy())
+        .unwrap();
     let policy_obs = h.observe_policy().await;
     let submit_uri = format!(
         "/api/v1/installations/{}/mission-operations",
@@ -6811,8 +6814,8 @@ async fn worker_v2_profiles_real_tls_k8s_preflight_manifest_mounts_and_aifm023_n
     assert_eq!(err_wild["code"], "SANDBOX_NOT_QUALIFIED");
     assert_eq!(h.k8s.job_create_calls(), 0);
 
-    // 3c. Install baseline deny-all + narrow pinned AIFM C12 mTLS allow policy -> all 3 worker-v2*
-    //     profiles succeed over real TLS KubernetesJobBackend!
+    // 3c. Install baseline deny-all + narrow pinned AIFM C12 mTLS allow policy -> worker-v2 and
+    //     worker-v2-j05 succeed over real TLS KubernetesJobBackend; worker-v2-web is refused (OPUS-031).
     h.k8s.set_network_policies(vec![
         default_deny_all_egress_network_policy(),
         json!({
@@ -6842,7 +6845,6 @@ async fn worker_v2_profiles_real_tls_k8s_preflight_manifest_mounts_and_aifm023_n
     for (profile_name, expected_egress_mode, expected_mem) in [
         ("worker-v2", "c12-only", "2048Mi"),
         ("worker-v2-j05", "c12-only", "4096Mi"),
-        ("worker-v2-web", "c12-and-web-permits", "4096Mi"),
     ] {
         let req = h.mission_request(
             Uuid::new_v4(),
@@ -6902,6 +6904,14 @@ async fn worker_v2_profiles_real_tls_k8s_preflight_manifest_mounts_and_aifm023_n
         }));
         assert!(env.iter().any(|e| {
             e["name"] == "AIGUARD_WORKER_EGRESS_MODE" && e["value"] == expected_egress_mode
+        }));
+        assert_eq!(worker["args"], json!(["worker", "mission"]));
+        assert!(env.iter().any(|e| {
+            e["name"] == "AIGUARD_C12_BASE_URL"
+                && e["value"] == "https://aifm-c12.aifm-system.svc.cluster.local:8443"
+        }));
+        assert!(env.iter().any(|e| {
+            e["name"] == "AIGUARD_POLICY_DIGEST" && e["value"] == policy_obs.content_sha256
         }));
     }
 
@@ -7161,6 +7171,9 @@ async fn worker_v2_real_tls_suspend_resume_pod2_and_forbidden_audience_preflight
         Some("unleash.worker.mtls"),
     )
     .await;
+    h.aifm_service
+        .attach_egress_policy(test_c12_egress_policy())
+        .unwrap();
     let policy_obs = h.observe_policy().await;
     let submit_uri = format!(
         "/api/v1/installations/{}/mission-operations",
@@ -7997,4 +8010,149 @@ async fn hyp_grd_001_cancel_202_get_pending_then_terminal_remove_quota_and_repla
             .unwrap(),
         0
     );
+}
+
+fn test_c12_egress_policy() -> agentsandbox::aifm::AifmServerEgressPolicyV1 {
+    serde_json::from_value(json!({
+        "c12_control_endpoint": {
+            "host": "aifm-c12.aifm-system.svc.cluster.local",
+            "port": 8443,
+            "require_mtls": true,
+            "pinned_ca_sha256": "a".repeat(64),
+            "allowed_channels": ["llm_relay_c14"],
+            "zero_llm_keys_in_worker": true,
+            "pinned_ips": ["10.244.0.10"]
+        },
+        "allow_http_port_80": false,
+        "max_redirect_hops": 3,
+        "max_browser_permit_ttl_seconds": 3600
+    }))
+    .unwrap()
+}
+
+/// OPUS-031 : aucun composant déployé n'applique permits, révocation, kill-switch WorkerEgress
+/// ni anti-SSRF à l'egress Web de worker-v2-web. Sans médiateur, refus fail-closed, 0 Job.
+#[tokio::test]
+async fn opus_031_worker_v2_web_refused_without_web_egress_mediator() {
+    let h = TestHarness::new_configured(
+        8,
+        Some(("kata-containers", "kata-qemu")),
+        Some(("kata-containers", "kata-qemu")),
+        Some("unleash-worker-mtls"),
+    )
+    .await;
+    h.aifm_service
+        .attach_egress_policy(test_c12_egress_policy())
+        .unwrap();
+    h.k8s.set_network_policies(vec![
+        default_deny_all_egress_network_policy(),
+        json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": { "name": "allow-aifm-c12-mtls", "namespace": K8S_NAMESPACE },
+            "spec": {
+                "podSelector": { "matchExpressions": [{
+                    "key": "ai-guard.ovpt.io/egress-mode",
+                    "operator": "In",
+                    "values": ["c12-only", "c12-and-web-permits"]
+                }] },
+                "policyTypes": ["Egress"],
+                "egress": [{
+                    "to": [{
+                        "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "aifm-system" } },
+                        "podSelector": { "matchLabels": { "app": "aifm-c12" } }
+                    }],
+                    "ports": [{ "protocol": "TCP", "port": 8443 }]
+                }]
+            }
+        }),
+    ]);
+    let policy_obs = h.observe_policy().await;
+    let submit_uri = format!(
+        "/api/v1/installations/{}/mission-operations",
+        h.installation_id
+    );
+    let submit = |profile: &'static str| {
+        h.mission_request(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            &policy_obs.content_sha256,
+            policy_obs.policy_generation,
+            profile,
+            BASE_NOW + 600,
+        )
+    };
+    let web = submit("worker-v2-web");
+    let (st, err) = h
+        .call(
+            Method::POST,
+            &submit_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&web).unwrap()),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "worker-v2-web sans médiateur : {err}"
+    );
+    assert_eq!(err["code"], "SANDBOX_NOT_QUALIFIED");
+    assert_eq!(h.k8s.job_create_calls(), 0);
+    // Témoin : worker-v2 (c12-only) reste admis sur la même passerelle.
+    let c12 = submit("worker-v2");
+    let (st_c12, val_c12) = h
+        .call(
+            Method::POST,
+            &submit_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&c12).unwrap()),
+        )
+        .await;
+    assert_eq!(st_c12, StatusCode::ACCEPTED, "{val_c12}");
+    assert_eq!(h.k8s.job_create_calls(), 1);
+}
+
+/// OPUS-027 : sans `egress_policy.c12_control_endpoint`, `worker-v2*` échoue fermé
+/// (`503 SANDBOX_NOT_QUALIFIED`, 0 Job) au lieu de lancer un Pod sans `AIGUARD_C12_BASE_URL`.
+#[tokio::test]
+async fn opus_027_worker_v2_without_c12_endpoint_is_refused_before_job() {
+    let h = TestHarness::new_configured(
+        4,
+        Some(("gvisor", "runsc")),
+        Some(("gvisor", "runsc")),
+        Some("unleash-worker-mtls"),
+    )
+    .await;
+    h.k8s
+        .set_network_policies(vec![default_deny_all_egress_network_policy()]);
+    let policy_obs = h.observe_policy().await;
+    let submit_uri = format!(
+        "/api/v1/installations/{}/mission-operations",
+        h.installation_id
+    );
+    let req = h.mission_request(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        &policy_obs.content_sha256,
+        policy_obs.policy_generation,
+        "worker-v2",
+        BASE_NOW + 600,
+    );
+    let (st, err) = h
+        .call(
+            Method::POST,
+            &submit_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&req).unwrap()),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "worker-v2 sans endpoint C12 : {err}"
+    );
+    assert_eq!(err["code"], "SANDBOX_NOT_QUALIFIED");
+    assert_eq!(h.k8s.job_create_calls(), 0);
 }

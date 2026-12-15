@@ -212,3 +212,96 @@ fn workload_count_and_byte_limits_protect_both_reserves_and_other_principals() {
         Some(&AuditCapacityFailureV1::WorkloadAuditDisabled)
     );
 }
+
+#[test]
+fn workers_together_leave_one_principal_share_to_broker_liveness() {
+    // OPUS-192 C4: saturated workers must not starve broker heartbeats.
+    let cache = Cache::default();
+    let mut prefix = prepared();
+    let control = AuditCapacityPolicyV1 {
+        version: 1,
+        human_tenant: AuditCapacityV1 {
+            events: 50,
+            bytes: 500,
+        },
+        human_principal: AuditCapacityV1 {
+            events: 12,
+            bytes: 125,
+        },
+        control_reserve: AuditCapacityV1 {
+            events: 25,
+            bytes: 250,
+        },
+        identity_reserve: AuditCapacityV1 {
+            events: 12,
+            bytes: 125,
+        },
+    };
+    let policy = WorkloadAuditPolicyV1 {
+        version: 1,
+        tenant: AuditCapacityV1 {
+            events: 20,
+            bytes: 200,
+        },
+        principal: AuditCapacityV1 {
+            events: 5,
+            bytes: 50,
+        },
+    };
+    let physical = AuditCapacityV1 {
+        events: 100,
+        bytes: 1000,
+    };
+    let cost = AuditCapacityV1 {
+        events: 1,
+        bytes: 2,
+    };
+    for _ in 0..3 {
+        let worker = WorkloadAuditPrincipalV1::Worker {
+            worker_id: uuid::Uuid::new_v4().to_string(),
+        };
+        prefix.workload_principals.insert(
+            worker.key().unwrap(),
+            AuditCapacityV1 {
+                events: 5,
+                bytes: 10,
+            },
+        );
+    }
+    prefix.workload_tenant = AuditCapacityV1 {
+        events: 15,
+        bytes: 30,
+    };
+    let fourth = WorkloadAuditPrincipalV1::Worker {
+        worker_id: uuid::Uuid::new_v4().to_string(),
+    };
+    let broker = WorkloadAuditPrincipalV1::Broker {
+        broker_id: uuid::Uuid::new_v4().to_string(),
+    };
+    let error = cache
+        .admit_workload(
+            &prefix,
+            &control,
+            &policy,
+            physical,
+            AuditCapacityV1::default(),
+            cost,
+            &fourth,
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<AuditCapacityFailureV1>(),
+        Some(&AuditCapacityFailureV1::WorkloadAuditBudgetExhausted)
+    );
+    cache
+        .admit_workload(
+            &prefix,
+            &control,
+            &policy,
+            physical,
+            AuditCapacityV1::default(),
+            cost,
+            &broker,
+        )
+        .unwrap();
+}

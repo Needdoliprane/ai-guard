@@ -181,10 +181,11 @@ pub(super) const UI_PROXY_ROOT_TEMPLATE: &str = "/ui-proxy/workspaces/{workspace
 const UI_PROXY_INDEX_TEMPLATE: &str = "/ui-proxy/workspaces/{workspace_id}/";
 pub(super) const UI_PROXY_WILDCARD_TEMPLATE: &str = "/ui-proxy/workspaces/{workspace_id}/{*rest}";
 
-/// Strict CSP scoped specifically to `/ui-proxy/workspaces/{workspace_id}/*` so `unleash-web`
-/// works (WebSockets, SSE, styles) without relaxing the global gateway/dashboard CSP
-/// (PISTE-GUARD-04: `frame-ancestors 'none'`, `base-uri 'none'`, `form-action 'self'`).
-pub(super) const UI_PROXY_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+/// CSP for `/ui-proxy/workspaces/{workspace_id}/*`. It replaces the `unleash-web` CSP, so it must
+/// stay at least as strict; CSP3 `'self'` already covers same-origin WebSockets and SSE. The
+/// `style-src` hash is React Aria's static `usePress` style (A04-102), as in `unleash-web`
+/// `STRICT_CSP`. PISTE-GUARD-04: `frame-ancestors 'none'`, `base-uri 'none'`, `form-action 'self'`.
+pub(super) const UI_PROXY_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'sha256-38RhXrc7EdReTKsOm23ZPOCUgniTUUcjky8QOOrQx6o='; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 const MAX_EXCHANGE_BODY_BYTES: usize = 4 * 1024;
 const MAX_PROXY_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -222,6 +223,12 @@ pub(super) fn is_ui_proxy_template(template: &str) -> bool {
 pub(super) fn is_ui_proxy_path(path: &str) -> bool {
     path.strip_prefix(UI_PROXY_PATH_PREFIX)
         .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+}
+
+/// OPUS-033: canonical workspace targeted by a `/ui-proxy/workspaces/{id}/…` path.
+pub(super) fn workspace_id_from_path(path: &str) -> Option<Uuid> {
+    let tail = path.strip_prefix(UI_PROXY_PATH_PREFIX)?.strip_prefix('/')?;
+    parse_workspace_id(tail.split('/').next()?)
 }
 
 fn parse_workspace_id(raw: &str) -> Option<Uuid> {
@@ -293,7 +300,12 @@ fn build_session_cookie_header(workspace_id: Uuid, session_token: &str) -> Optio
     HeaderValue::from_str(&raw).ok()
 }
 
-fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+/// OPUS-195: Browsers send longer-`Path` cookies first (RFC 6265bis 5.8.3), so a sibling
+/// origin can plant same-name cookies ahead of the session. Bounds validation work per request.
+const MAX_SESSION_COOKIE_CANDIDATES: usize = 32;
+
+fn extract_session_cookies(headers: &HeaderMap) -> Vec<String> {
+    let mut found = Vec::new();
     for val in headers.get_all(header::COOKIE) {
         let Ok(raw) = val.to_str() else {
             continue;
@@ -305,12 +317,15 @@ fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
             {
                 let v = value.trim();
                 if !v.is_empty() && v.len() <= 256 {
-                    return Some(v.to_owned());
+                    found.push(v.to_owned());
+                    if found.len() == MAX_SESSION_COOKIE_CANDIDATES {
+                        return found;
+                    }
                 }
             }
         }
     }
-    None
+    found
 }
 
 fn extract_optional_data_workspace_header(
@@ -500,21 +515,43 @@ fn is_hop_by_hop_or_stripped_request_header(name: &str) -> bool {
         )
 }
 
-fn is_hop_by_hop_response_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-            | "content-security-policy"
-            | "x-frame-options"
-            | "set-cookie"
-    )
+/// OPUS-033: allowlist of upstream response headers. Origin-wide headers
+/// (`Service-Worker-Allowed`, `Clear-Site-Data`, `Access-Control-*`, `Refresh`, `Link`,
+/// `Set-Cookie`, CSP/XFO…) are never relayed; `Location` must stay inside the workspace.
+fn forwarded_upstream_response_header(
+    name: &HeaderName,
+    value: &HeaderValue,
+    request_path: &str,
+    workspace_prefix: &str,
+) -> bool {
+    match name.as_str() {
+        "location" => {
+            let Ok(base) = reqwest::Url::parse(&format!("https://ws.invalid{request_path}")) else {
+                return false;
+            };
+            value
+                .to_str()
+                .ok()
+                .and_then(|raw| base.join(raw).ok())
+                .is_some_and(|u| {
+                    u.origin() == base.origin() && u.path().starts_with(workspace_prefix)
+                })
+        }
+        "content-type"
+        | "content-length"
+        | "content-encoding"
+        | "content-language"
+        | "content-disposition"
+        | "content-range"
+        | "accept-ranges"
+        | "cache-control"
+        | "etag"
+        | "last-modified"
+        | "expires"
+        | "vary"
+        | "retry-after" => true,
+        _ => false,
+    }
 }
 
 fn revocation_matches_session(
@@ -522,24 +559,19 @@ fn revocation_matches_session(
     session: &VerifiedUiProxySessionV1,
 ) -> bool {
     let my_tenant = session.tenant_id.to_string();
-    let my_ws = session.workspace_id.to_string();
-    match &record.scope {
-        KillSwitchScope::Tenant { tenant_id } => *tenant_id == my_tenant,
-        KillSwitchScope::WorkerEgress {
-            tenant_id,
-            session_id,
-            ..
-        } => *tenant_id == my_tenant && *session_id == my_ws,
-        KillSwitchScope::Mission {
-            tenant_id,
-            mission_id,
-        } => *tenant_id == my_tenant && *mission_id == session.workspace_id,
-        KillSwitchScope::DataWorkspace {
-            tenant_id,
-            data_workspace_id,
-        } => *tenant_id == my_tenant && session.data_workspace_id == Some(*data_workspace_id),
-        _ => false,
+    if let KillSwitchScope::DataWorkspace {
+        tenant_id,
+        data_workspace_id,
+    } = &record.scope
+    {
+        return *tenant_id == my_tenant && session.data_workspace_id == Some(*data_workspace_id);
     }
+    crate::aifm::service::kill_switch_revokes_workspace_ui(
+        record,
+        &my_tenant,
+        &session.owner_principal_id,
+        session.workspace_id,
+    )
 }
 
 fn build_upstream_target_path(rest: &str, query: Option<&str>) -> String {
@@ -566,9 +598,14 @@ async fn proxy_workspace_inner(
     let Some(workspace_id) = parse_workspace_id(workspace_raw) else {
         return invalid_workspace_id_response();
     };
-    let Some(cookie_val) = extract_session_cookie(request.headers()) else {
+    // OPUS-033: no Service Worker may be registered on the workspace UI origin.
+    if request.headers().contains_key("service-worker") {
+        return access_error_response(UiProxyAccessError::Forbidden("service_worker_refused"));
+    }
+    let candidates = extract_session_cookies(request.headers());
+    if candidates.is_empty() {
         return access_error_response(UiProxyAccessError::Unauthorized("missing_session_cookie"));
-    };
+    }
     // CDX-GUARD-005: Subscribe to revocation channels BEFORE validating the session so
     // zero window exists between durable check and live kill-switch/pause subscription.
     let mut ws_rev_rx = service.subscribe_workspace_ui_revocations();
@@ -577,7 +614,19 @@ async fn proxy_workspace_inner(
     let ks = std::sync::Arc::clone(state.kill_switch());
     let svc_for_val = std::sync::Arc::clone(&service);
     let verified = match tokio::task::spawn_blocking(move || {
-        svc_for_val.validate_persistent_workspace_ui_session(workspace_id, &cookie_val, &ks)
+        let mut first_err = UiProxyAccessError::Unauthorized("missing_session_cookie");
+        for (i, cookie_val) in candidates.iter().enumerate() {
+            match svc_for_val.validate_persistent_workspace_ui_session(
+                workspace_id,
+                cookie_val,
+                &ks,
+            ) {
+                Ok(v) => return Ok(v),
+                Err(err) if i == 0 => first_err = err,
+                Err(_) => {}
+            }
+        }
+        Err(first_err)
     })
     .await
     {
@@ -704,6 +753,15 @@ async fn proxy_http_or_sse(
     let corr = crate::observability::correlation_from_request(&request);
     let method = request.method().clone();
     let req_headers = request.headers().clone();
+    let request_path = request.uri().path().to_owned();
+    let workspace_prefix = format!(
+        "{}/",
+        request_path
+            .splitn(5, '/')
+            .take(4)
+            .collect::<Vec<_>>()
+            .join("/")
+    );
     let body = tokio::select! {
         biased;
         _ = end.clone() => return access_error_response(UiProxyAccessError::Forbidden("workspace_revoked")),
@@ -762,7 +820,7 @@ async fn proxy_http_or_sse(
         StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut resp_builder = Response::builder().status(status);
     for (name, value) in upstream_resp.headers() {
-        if !is_hop_by_hop_response_header(name.as_str()) {
+        if forwarded_upstream_response_header(name, value, &request_path, &workspace_prefix) {
             resp_builder = resp_builder.header(name, value);
         }
     }
@@ -982,4 +1040,133 @@ async fn proxy_websocket(
     resp_builder
         .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[cfg(test)]
+mod opus_034_tests {
+    use super::*;
+
+    #[test]
+    fn opus_034_guardport_owner_and_control_plane_revocations_end_the_ui_session() {
+        let tenant = Uuid::new_v4();
+        let workspace_id = Uuid::new_v4();
+        let data_workspace_id = Uuid::new_v4();
+        let session = VerifiedUiProxySessionV1 {
+            session_id: Uuid::new_v4(),
+            workspace_id,
+            installation_id: Uuid::new_v4(),
+            tenant_id: tenant,
+            owner_principal_id: "alice@entreprise-a".into(),
+            owner_display_name: "Alice Martin".into(),
+            generation: 2,
+            internal_ui_endpoint: "http://127.0.0.1:9".into(),
+            proxy_hmac_key: vec![7; 32],
+            expires_at: i64::MAX,
+            data_workspace_id: Some(data_workspace_id),
+            data_workspace_slug: None,
+        };
+        let matches = |scope: KillSwitchScope| {
+            let record = KillSwitchRecord {
+                revocation_id: "rev-opus-034".into(),
+                scope,
+                reason: "account_compromised".into(),
+                actor_id: "security-admin".into(),
+                revoked_at_ms: 1,
+            };
+            revocation_matches_session(&record, &session)
+        };
+        let subject = |tenant_id: Uuid, kind: &str, key: &str| KillSwitchScope::Subject {
+            tenant_id: tenant_id.to_string(),
+            subject_kind: kind.into(),
+            subject_key: key.into(),
+        };
+
+        assert!(matches(subject(
+            tenant,
+            "principal",
+            "principal:alice@entreprise-a"
+        )));
+        assert!(matches(subject(
+            tenant,
+            "control_plane",
+            "control_plane:emergency-stop"
+        )));
+
+        assert!(!matches(subject(
+            tenant,
+            "principal",
+            "principal:bob@entreprise-a"
+        )));
+        assert!(!matches(subject(
+            Uuid::new_v4(),
+            "principal",
+            "principal:alice@entreprise-a"
+        )));
+        assert!(!matches(subject(
+            Uuid::new_v4(),
+            "control_plane",
+            "control_plane:emergency-stop"
+        )));
+        assert!(!matches(KillSwitchScope::ProjectSubject {
+            tenant_id: tenant.to_string(),
+            project_id: "project-a".into(),
+            subject_kind: "principal".into(),
+            subject_key: "principal:alice@entreprise-a".into(),
+        }));
+        assert!(matches(KillSwitchScope::Tenant {
+            tenant_id: tenant.to_string(),
+        }));
+        assert!(matches(KillSwitchScope::Mission {
+            tenant_id: tenant.to_string(),
+            mission_id: workspace_id,
+        }));
+        assert!(matches(KillSwitchScope::WorkerEgress {
+            tenant_id: tenant.to_string(),
+            session_id: workspace_id.to_string(),
+            worker_id: String::new(),
+        }));
+        assert!(matches(KillSwitchScope::DataWorkspace {
+            tenant_id: tenant.to_string(),
+            data_workspace_id,
+        }));
+        assert!(!matches(KillSwitchScope::DataWorkspace {
+            tenant_id: tenant.to_string(),
+            data_workspace_id: Uuid::new_v4(),
+        }));
+    }
+}
+
+#[cfg(test)]
+mod opus_111_tests {
+    use super::*;
+
+    fn directive<'a>(csp: &'a str, name: &str) -> &'a str {
+        csp.split(';')
+            .map(str::trim)
+            .find_map(|item| item.strip_prefix(name)?.strip_prefix(' '))
+            .unwrap_or_else(|| panic!("directive {name} absente de {csp}"))
+    }
+
+    /// The proxy replaces the `unleash-web` CSP (`STRICT_CSP`), so it must not be weaker.
+    #[test]
+    fn opus_111_ui_proxy_csp_is_not_weaker_than_unleash_web() {
+        let mut response = StatusCode::OK.into_response();
+        apply_ui_proxy_security_headers(&mut response);
+        let csp = response
+            .headers()
+            .get("content-security-policy")
+            .and_then(|value| value.to_str().ok())
+            .expect("CSP du proxy UI");
+
+        assert_eq!(directive(csp, "connect-src"), "'self'");
+        assert_eq!(
+            directive(csp, "style-src"),
+            "'self' 'sha256-38RhXrc7EdReTKsOm23ZPOCUgniTUUcjky8QOOrQx6o='"
+        );
+        assert!(!csp.contains("unsafe-inline"));
+        assert_eq!(directive(csp, "img-src"), "'self' data:");
+        assert_eq!(directive(csp, "font-src"), "'self'");
+        assert_eq!(directive(csp, "script-src"), "'self'");
+        assert_eq!(directive(csp, "frame-ancestors"), "'none'");
+    }
 }

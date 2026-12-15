@@ -27,7 +27,8 @@ Une base de tenant accepte au plus `--max-events` événements (100 000 par déf
 |---|---|---|
 | `ordinary` | faits du collecteur et du runner : `command.*`, `runtime.*`, `workspace.*`, `observer.coverage`, `agent.*`, `file.*`, sorties des fournisseurs | Oui, si la politique liste `ordinary` |
 | `human_read` | l’audit de chaque lecture humaine : `control.identity.access`, `control.identity.brokers.access`, `control.identity.workers.access` | Oui, si la politique liste `human_read` |
-| Structurel | tout événement `control.*` autre que les trois ci-dessus, `security.decision`, `worker.*`, `usage.allocation`, faits de retrait des brokers, faits du canal de relais | **Jamais** : des projections les référencent et la base les rejoue à chaque démarrage |
+| `workload_read` | le reçu de chaque lecture du relais worker : `control.relay.read` | Oui, si la politique liste `workload_read` |
+| Structurel | tout événement `control.*` autre que les quatre ci-dessus, `security.decision`, `worker.*`, `usage.allocation`, faits de retrait des brokers, faits du canal de relais | **Jamais** : des projections les référencent et la base les rejoue à chaque démarrage |
 
 Dans une plage récupérée, la base vivante conserve aussi :
 
@@ -61,7 +62,7 @@ Il n’existe aucune politique implicite. Créer un fichier privé (`0600`, au p
 | `min_age_seconds` | Seuls les événements dont l’heure de réception maximale précédente a au moins cet âge | 86 400 (24 heures) ou plus |
 | `keep_recent_events` | Événements les plus proches de la tête, jamais inclus dans un segment | 1 à 1 000 000 |
 | `max_segment_events` | Plus grand segment, en événements archivés | 1 à 1 000 000 |
-| `classes` | `ordinary`, `human_read` ou les deux, dans cet ordre | au moins une |
+| `classes` | `ordinary`, `human_read`, `workload_read` : tout sous-ensemble non vide, dans cet ordre | au moins une |
 
 Le plancher de 24 heures existe parce qu’un identifiant d’événement récupéré n’est plus dans la base vivante : un producteur qui le réessaierait plus tard ne serait pas reconnu comme doublon. Après une rétention, la base refuse tout événement ordinaire déclaré à l’horizon archivé ou avant (`event_predates_archive`), et `verify` signale un identifiant réutilisé (`duplicate_event_id`).
 
@@ -202,7 +203,8 @@ Chaque commande affiche un document JSON. Le code de sortie `0` est un succès, 
 ## Limites
 
 - La chaîne vivante n’est pas signée. Face à qui peut réécrire à la fois la base vivante et ses archives, seuls les [points de contrôle signés](../audit-signatures/README.fr.md) avec une ancre indépendante détectent une réécriture cohérente.
-- Les audits de lecture humaine récupérés sont vérifiés comme octets chaînés ; ils ne sont pas revalidés contre la projection d’identité à leur position.
+- Les audits de lecture humaine et les reçus de lecture workload récupérés sont vérifiés comme octets chaînés ; ils ne sont pas revalidés contre la projection d’identité ou de relais à leur position.
+- Après qu’un segment liste `workload_read`, un binaire antérieur ne peut plus lire le registre : aucun retour arrière. Cette classe est sans effet sur Store16, où `reclaim_segment` refuse le format 16.
 - La capacité en événements compte les événements stockés ; la longueur de la chaîne continue de croître. Les budgets d’audit des lectures humaines et des workloads repartent à chaque borne de segment.
 - Cette version ne récupère jamais d’événement structurel ; voir plus haut.
 - Sur un Store16 natif, `plan` vérifie l’origine de la base et consulte le catalogue hérité au format 15. La phase `reclaim_segment` de `apply` contrôle le format physique et refuse le format 16. La purge effective de Store16 reste hors qualification. Auth5, l’egress G05 et la qualification opérateur complète de Store16 restent des lots distincts. MySQL et le volume Compose sortent du périmètre de maintenance actuel. Le format 14 quitte le produit. La V1 livre uniquement la sauvegarde vérifiée.

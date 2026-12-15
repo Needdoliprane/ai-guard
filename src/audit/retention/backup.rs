@@ -882,24 +882,26 @@ mod c06_tests {
             retention: Default::default(),
         };
         let limits = std::collections::BTreeMap::from([(desc.source_id, egress_limits)]);
-        let bundle = crate::human_authority::startup::HumanOwnedStartupBundle::open_native_sqlite_for_maintenance_with_limits(
-            crate::human_authority::startup::HumanOwnedStartupRequest {
-                manifest: manifest_file,
-                configuration: crate::human_authority::HumanSourcesConfigurationV1::new(
-                    closure.sources,
-                    closure.configuration,
-                    vec![(
-                        crate::human_authority::HumanConfigurationFileKindV1::ControlConfiguration,
-                        control_file,
-                    )],
-                )
-                .unwrap(),
-                sources: std::collections::BTreeMap::from([(desc.source_id, opts)]),
-            },
-            desc.source_id,
-            &limits,
-        )
-        .unwrap();
+        let bundle = crate::human_authority::native_fixture::with_test_startup_io_slot(|| {
+            crate::human_authority::startup::HumanOwnedStartupBundle::open_native_sqlite_for_maintenance_with_limits(
+                crate::human_authority::startup::HumanOwnedStartupRequest {
+                    manifest: manifest_file,
+                    configuration: crate::human_authority::HumanSourcesConfigurationV1::new(
+                        closure.sources,
+                        closure.configuration,
+                        vec![(
+                            crate::human_authority::HumanConfigurationFileKindV1::ControlConfiguration,
+                            control_file,
+                        )],
+                    )
+                    .unwrap(),
+                    sources: std::collections::BTreeMap::from([(desc.source_id, opts)]),
+                },
+                desc.source_id,
+                &limits,
+            )
+            .unwrap()
+        });
         let store = bundle.store().unwrap();
         let token = bundle.owner().source_token(desc.source_id).unwrap();
         let backup_dir = tmp.path().join("backup-16");
@@ -991,24 +993,26 @@ mod c06_tests {
             retention: Default::default(),
         };
         let limits = std::collections::BTreeMap::from([(desc.source_id, egress_limits)]);
-        let bundle = crate::human_authority::startup::HumanOwnedStartupBundle::open_native_sqlite_for_maintenance_with_limits(
-            crate::human_authority::startup::HumanOwnedStartupRequest {
-                manifest: manifest_file,
-                configuration: crate::human_authority::HumanSourcesConfigurationV1::new(
-                    closure.sources,
-                    closure.configuration,
-                    vec![(
-                        crate::human_authority::HumanConfigurationFileKindV1::ControlConfiguration,
-                        control_file,
-                    )],
-                )
-                .unwrap(),
-                sources: std::collections::BTreeMap::from([(desc.source_id, opts)]),
-            },
-            desc.source_id,
-            &limits,
-        )
-        .unwrap();
+        let bundle = crate::human_authority::native_fixture::with_test_startup_io_slot(|| {
+            crate::human_authority::startup::HumanOwnedStartupBundle::open_native_sqlite_for_maintenance_with_limits(
+                crate::human_authority::startup::HumanOwnedStartupRequest {
+                    manifest: manifest_file,
+                    configuration: crate::human_authority::HumanSourcesConfigurationV1::new(
+                        closure.sources,
+                        closure.configuration,
+                        vec![(
+                            crate::human_authority::HumanConfigurationFileKindV1::ControlConfiguration,
+                            control_file,
+                        )],
+                    )
+                    .unwrap(),
+                    sources: std::collections::BTreeMap::from([(desc.source_id, opts)]),
+                },
+                desc.source_id,
+                &limits,
+            )
+            .unwrap()
+        });
         let store = bundle.store().unwrap();
         let token = bundle.owner().source_token(desc.source_id).unwrap();
 
