@@ -1,0 +1,45 @@
+# OPUS-004 : egress fermé des Pods worker-v2* créés par AI-Guard (Mode 2 AIFM).
+# JSON (sous-ensemble YAML) lu tel quel par runtime_class.rs::tests::opus_004_*.
+# Prérequis Ops : ovtp-app-baseline (ns ai-guard) exclut `ai-guard.ovpt.io/egress-mode` (DoesNotExist).
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "networking.k8s.io/v1",
+      "kind": "NetworkPolicy",
+      "metadata": { "name": "ai-guard-worker-v2-c12-only-egress", "namespace": "ai-guard" },
+      "spec": {
+        "podSelector": { "matchLabels": { "app.kubernetes.io/managed-by": "ai-guard", "ai-guard.ovpt.io/egress-mode": "c12-only" } },
+        "policyTypes": ["Ingress", "Egress"],
+        "ingress": [],
+        "egress": [
+          { "to": [ { "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "ovpt-aifm" } },
+                      "podSelector": { "matchLabels": { "app.kubernetes.io/name": "c12-orchestrator" } } } ],
+            "ports": [ { "protocol": "TCP", "port": 8446 } ] },
+          { "to": [ { "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "kube-system" } },
+                      "podSelector": { "matchLabels": { "k8s-app": "kube-dns" } } } ],
+            "ports": [ { "protocol": "UDP", "port": 53 }, { "protocol": "TCP", "port": 53 } ] }
+        ]
+      }
+    },
+    {
+      "apiVersion": "networking.k8s.io/v1",
+      "kind": "NetworkPolicy",
+      "metadata": { "name": "ai-guard-worker-v2-web-egress", "namespace": "ai-guard" },
+      "spec": {
+        "podSelector": { "matchLabels": { "app.kubernetes.io/managed-by": "ai-guard", "ai-guard.ovpt.io/egress-mode": "c12-and-web-permits" } },
+        "policyTypes": ["Ingress", "Egress"],
+        "ingress": [],
+        "egress": [
+          { "to": [ { "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "ovpt-aifm" } },
+                      "podSelector": { "matchLabels": { "app.kubernetes.io/name": "c12-orchestrator" } } } ],
+            "ports": [ { "protocol": "TCP", "port": 8446 } ] },
+          { "to": [ { "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "kube-system" } },
+                      "podSelector": { "matchLabels": { "k8s-app": "kube-dns" } } } ],
+            "ports": [ { "protocol": "UDP", "port": 53 }, { "protocol": "TCP", "port": 53 } ] }
+        ]
+      }
+    }
+  ]
+}

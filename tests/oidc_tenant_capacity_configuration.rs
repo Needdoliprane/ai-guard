@@ -89,6 +89,7 @@ fn fixture(
                 revision: "capacity-fixture".into(),
                 default_capabilities: BTreeSet::from([HumanCapabilityV1::ReadMetadata]),
                 rules: vec![],
+                ..Default::default()
             },
         },
         Arc::new(audit),

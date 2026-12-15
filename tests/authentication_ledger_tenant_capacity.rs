@@ -175,6 +175,7 @@ impl Fixture {
                 revision: "synthetic-nv02-mapping".into(),
                 default_capabilities: BTreeSet::from([HumanCapabilityV1::ReadMetadata]),
                 rules: vec![],
+                ..Default::default()
             },
         };
         let router = make_router(&stores, &audit, &config);

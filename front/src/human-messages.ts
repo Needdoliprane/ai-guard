@@ -10,6 +10,7 @@ const EXACT_MESSAGES: Readonly<Record<string, string>> = {
   "The retained source is busy. Retry the same request.": "La source est temporairement occupée. Réessayez la même demande.",
   "The human gateway is unavailable.": "La passerelle de contrôle est temporairement indisponible.",
   "The required audit store is unavailable.": "Le journal d’audit obligatoire est indisponible.",
+  "Persistent session store or audit is unavailable.": "Le journal d’audit ou le stockage de session est indisponible : opération bloquée par sécurité.",
   "The required identity or audit store is unavailable.": "Le service d’identité ou d’audit obligatoire est indisponible.",
   "The cursor control is unavailable.": "Le contrôle de pagination est temporairement indisponible.",
   "Cursor control unavailable.": "Le contrôle de pagination est temporairement indisponible.",
@@ -57,7 +58,7 @@ const CODE_FALLBACKS: Readonly<Record<string, string>> = {
   payload_too_large: "La requête dépasse la taille maximale autorisée (64 Kio).",
 };
 
-const RAW_ENGLISH_PREFIX = /^(?:The |Select |Invalid |Permission |Access |Authentication |Concurrent |Live stream |Cursor |Page |This context |A current |No authorized )/;
+const RAW_ENGLISH_PREFIX = /^(?:The |Select |Invalid |Permission |Access |Authentication |Concurrent |Live stream |Cursor |Page |This context |A current |No authorized |Persistent )/;
 
 /**
  * Translates raw English control-plane error strings to clear French while leaving already-localized French

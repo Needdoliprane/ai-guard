@@ -610,15 +610,24 @@ async fn run_rootless_container(
     container_plan: &ContainerConfinementPlanV1,
     deadline: Duration,
 ) -> Result<LocalProRunOutcomeV1> {
-    let mut cmd = Command::new(&container_plan.engine_program);
+    if container_plan.network_mode != "none" {
+        ensure_internal_network(container_plan).await?;
+    }
+    let mut cmd = engine_cli_command(&container_plan.engine_program);
     cmd.args(&container_plan.argv)
-        .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // Preserve minimal client socket discovery vars for the host docker/podman CLI only
-    // (never passed into the container; container env is set exclusively via explicit `-e` flags).
+    spawn_and_collect_bounded(cmd, plan, deadline, false, || {}).await
+}
+
+/// Host docker/podman CLI with a cleared environment that keeps only the client socket
+/// discovery vars (never passed into the container; container env is set exclusively via
+/// explicit `-e` flags), so every engine call targets the same daemon.
+fn engine_cli_command(engine_program: &str) -> Command {
+    let mut cmd = Command::new(engine_program);
+    cmd.env_clear();
     for host_var in [
         "HOME",
         "XDG_RUNTIME_DIR",
@@ -630,7 +639,27 @@ async fn run_rootless_container(
             cmd.env(host_var, val);
         }
     }
-    spawn_and_collect_bounded(cmd, plan, deadline, false, || {}).await
+    cmd
+}
+
+/// `loopback_egress_network` must be an engine network without external gateway
+/// (`network inspect` reports `Internal=true`); anything else is refused fail-closed.
+async fn ensure_internal_network(container_plan: &ContainerConfinementPlanV1) -> Result<()> {
+    let network = container_plan.network_mode.as_str();
+    let mut cmd = engine_cli_command(&container_plan.engine_program);
+    cmd.args(["network", "inspect", "--format", "{{.Internal}}", network])
+        .kill_on_drop(true);
+    let out = timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .context("refused fail-closed: container network inspect timed out")?
+        .context("failed to run container network inspect")?;
+    let internal = String::from_utf8_lossy(&out.stdout);
+    ensure!(
+        out.status.success() && internal.trim() == "true",
+        "refused fail-closed: container network '{network}' is not internal (network inspect Internal='{}'); loopback egress requires an internal network",
+        internal.trim()
+    );
+    Ok(())
 }
 
 async fn spawn_and_collect_bounded<F: FnOnce()>(

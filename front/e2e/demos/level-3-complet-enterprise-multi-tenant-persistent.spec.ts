@@ -28,7 +28,7 @@ test.describe("Palier 3 — Complet Entreprise E2E : Isolation Multi-Tenants A/B
     );
 
     // Open a separate headless context for Entreprise B to prove zero cross-tenant bleed
-    const ctxB = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const ctxB = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
     const pageB = await ctxB.newPage();
     try {
       const credsB = resolveDemoCredentials("local", "admin-entreprise-b");
@@ -138,6 +138,31 @@ test.describe("Palier 3 — Complet Entreprise E2E : Isolation Multi-Tenants A/B
       // Clean stop
       await psPage.getByTestId("ps-stop-btn").first().click();
       await expect(psPage.getByText(/Arrêtée|Stopped/i).first()).toBeVisible({ timeout: 15_000 });
+      await demoA.oracle.probe(
+        "runtime",
+        "level3_podman_persistent_session_checkpoint_and_zero_running",
+        "1 canonical sha256:<64-hex> checkpoint recorded in SQLite and 0 running Podman containers after stop",
+        () => ({
+          checkpoints: stack.sqliteQuery(
+            "persistent-sessions",
+            "SELECT generation, sha256 FROM persistent_session_checkpoints;",
+          ),
+          runningPodman: stack
+            .sqliteQuery("persistent-sessions", "SELECT container_name FROM persistent_sessions;")
+            .reduce(
+              (acc, r) =>
+                acc +
+                stack
+                  .podmanContainers(`name=^${String(r.container_name)}$`)
+                  .filter((c) => c.state.toLowerCase().includes("running")).length,
+              0,
+            ),
+        }),
+        (v) =>
+          v.checkpoints.length >= 1 &&
+          /^sha256:[0-9a-f]{64}$/.test(String(v.checkpoints[0]?.sha256 ?? "")) &&
+          v.runningPodman === 0,
+      );
       await psDemo.watchdog.assertClean();
       await psDemo.context.close();
       // Remove helper temp subdir so only canonical level-3 folder exists in demo root

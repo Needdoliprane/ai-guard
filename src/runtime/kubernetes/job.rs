@@ -84,8 +84,9 @@ pub enum MissionResourceProfileV1 {
     WorkerV2J05,
     /// Canonical `worker-missions.v2` web research profile (`web_research` /
     /// `unleash-browser`): mandatory gVisor/Kata + default-deny egress except
-    /// pinned mTLS AIFM C12 and mediated anti-SSRF connect-permits + projected
-    /// token & mTLS identity mounted read-only in the main `worker` container.
+    /// pinned mTLS AIFM C12; web egress refused until an off-pod mediator is
+    /// wired (OPUS-031) + projected token & mTLS identity mounted read-only in
+    /// the main `worker` container.
     WorkerV2Web,
 }
 
@@ -384,6 +385,53 @@ impl JobResumeContextV1 {
     }
 }
 
+/// OPUS-027 : champs de lancement `unleash worker mission` connus de Guard seul.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerLaunchContextV1 {
+    /// Origine HTTPS exacte de C12 (`https://<host>:<port>`), issue de `egress_policy.c12_control_endpoint`.
+    pub c12_base_url: String,
+    /// `sha256:<64hex>` de la politique attendue (`MissionAssignmentV1.policy_digest`).
+    pub policy_digest: String,
+}
+
+impl WorkerLaunchContextV1 {
+    pub fn from_c12_endpoint(host: &str, port: u16, policy_digest: &str) -> Self {
+        Self {
+            c12_base_url: format!("https://{host}:{port}"),
+            policy_digest: policy_digest.to_owned(),
+        }
+    }
+
+    fn validate(&self) -> Result<(), KubernetesJobError> {
+        let origin_ok = self
+            .c12_base_url
+            .strip_prefix("https://")
+            .is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest.len() <= 255
+                    && rest
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+            });
+        let digest_ok = self
+            .policy_digest
+            .strip_prefix("sha256:")
+            .is_some_and(|hex| {
+                hex.len() == 64
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            });
+        if origin_ok && digest_ok {
+            Ok(())
+        } else {
+            Err(KubernetesJobError::InvalidSpec(
+                "invalid worker launch context".into(),
+            ))
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobLaunchSpec {
     pub cluster_id: String,
@@ -404,6 +452,12 @@ pub struct JobLaunchSpec {
     pub worker_mtls_identity: Option<WorkerMtlsIdentitySpec>,
     pub active_deadline_seconds: u32,
     pub resume_context: Option<JobResumeContextV1>,
+    /// Optional immutable business data-workspace UUID (`ovpt.workspaces.v1`).
+    pub data_workspace_id: Option<Uuid>,
+    /// Optional non-PII business data-workspace slug (e.g. `ws-rh`).
+    pub data_workspace_slug: Option<String>,
+    /// OPUS-027 : obligatoire pour `worker-v2*`, interdit ailleurs.
+    pub worker_launch: Option<WorkerLaunchContextV1>,
 }
 
 impl JobLaunchSpec {
@@ -530,9 +584,30 @@ impl JobLaunchSpec {
                 ));
             }
         }
+        match (&self.worker_launch, self.profile.is_worker_v2()) {
+            (Some(_), false) => {
+                return Err(KubernetesJobError::InvalidSpec(
+                    "profile does not accept a worker launch context".into(),
+                ));
+            }
+            (Some(launch), true) => launch.validate()?,
+            (None, true) => {
+                return Err(KubernetesJobError::SandboxNotQualified(
+                    "worker-v2 profile requires a worker launch context (C12 origin, policy digest)"
+                        .into(),
+                ));
+            }
+            (None, false) => {}
+        }
         if let Some(resume) = &self.resume_context {
             resume.validate()?;
         }
+        crate::aifm::model::validate_optional_data_workspace(
+            self.data_workspace_id,
+            self.data_workspace_slug.as_deref(),
+            false,
+        )
+        .map_err(|msg| KubernetesJobError::InvalidSpec(msg.to_owned()))?;
         Ok(())
     }
 
@@ -576,6 +651,18 @@ impl JobLaunchSpec {
                 "value": if self.resume_context.is_some() { "resume" } else { "initial" }
             }),
         ];
+        if let Some(dws_id) = self.data_workspace_id {
+            mission_env_items.push(json!({
+                "name": "AIGUARD_DATA_WORKSPACE_ID",
+                "value": dws_id.to_string()
+            }));
+        }
+        if let Some(dws_slug) = &self.data_workspace_slug {
+            mission_env_items.push(json!({
+                "name": "AIGUARD_DATA_WORKSPACE_SLUG",
+                "value": dws_slug
+            }));
+        }
         if let Some(resume) = &self.resume_context {
             mission_env_items.push(json!({
                 "name": "AIGUARD_RESUMED_FROM_OPERATION_ID",
@@ -732,6 +819,34 @@ impl JobLaunchSpec {
             }));
         }
 
+        if self.profile.is_worker_v2() {
+            // OPUS-027 : champs de lancement de `unleash worker mission` que Guard est seul à connaître.
+            mission_env_items.push(json!({
+                "name": "AIGUARD_INSTALLATION_ID",
+                "value": self.installation_id.to_string()
+            }));
+            if let Some((_, hex)) = self.image.split_once("@sha256:") {
+                mission_env_items.push(json!({
+                    "name": "AIGUARD_IMAGE_DIGEST",
+                    "value": format!("sha256:{hex}")
+                }));
+            }
+            mission_env_items.push(json!({
+                "name": "AIGUARD_ACTIVE_DEADLINE_SECONDS",
+                "value": self.active_deadline_seconds.to_string()
+            }));
+            if let Some(launch) = &self.worker_launch {
+                mission_env_items.push(json!({
+                    "name": "AIGUARD_C12_BASE_URL",
+                    "value": launch.c12_base_url
+                }));
+                mission_env_items.push(json!({
+                    "name": "AIGUARD_POLICY_DIGEST",
+                    "value": launch.policy_digest
+                }));
+            }
+        }
+
         let mission_env = Value::Array(mission_env_items);
 
         let mut pod_spec = json!({
@@ -763,6 +878,16 @@ impl JobLaunchSpec {
                 }
             ]
         });
+
+        // OPUS-027 : le CMD `auto-entrypoint` de l'image Unleash refuse toute mission (exit 2).
+        if self.profile.is_worker_v2()
+            && let Some(worker) = pod_spec
+                .get_mut("containers")
+                .and_then(|containers| containers.get_mut(0))
+                .and_then(Value::as_object_mut)
+        {
+            worker.insert("args".into(), json!(["worker", "mission"]));
+        }
 
         if let Some(init_containers) = bootstrap_init
             && let Some(obj) = pod_spec.as_object_mut()
@@ -824,6 +949,16 @@ impl JobLaunchSpec {
             ),
         ]);
         let mut annotations = serde_json::Map::new();
+        if let Some(dws_id) = self.data_workspace_id {
+            job_labels.insert(
+                "ovpt.io/data-workspace-id".into(),
+                json!(dws_id.to_string()),
+            );
+            pod_labels.insert(
+                "ovpt.io/data-workspace-id".into(),
+                json!(dws_id.to_string()),
+            );
+        }
         if let Some(egress_mode) = self.profile.worker_v2_egress_mode() {
             job_labels.insert("ai-guard.ovpt.io/egress-mode".into(), json!(egress_mode));
             pod_labels.insert("ai-guard.ovpt.io/egress-mode".into(), json!(egress_mode));
@@ -1497,6 +1632,9 @@ mod tests {
             worker_mtls_identity: None,
             active_deadline_seconds: 300,
             resume_context: None,
+            data_workspace_id: None,
+            data_workspace_slug: None,
+            worker_launch: None,
         };
         let manifest = base_spec.render_job_manifest().unwrap();
         let pod_spec = &manifest["spec"]["template"]["spec"];
@@ -1631,6 +1769,8 @@ mod tests {
             generation: 2,
             installation_id: Uuid::new_v4(),
             tenant_id,
+            data_workspace_id: None,
+            data_workspace_slug: None,
             image: "registry.internal/aifm/unleash-worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
             service_account_name: "unleash-worker".into(),
             profile: MissionResourceProfileV1::BootstrapAbcV1,
@@ -1652,6 +1792,7 @@ mod tests {
                 checkpoint_sha256: ckpt.into(),
                 checkpoint_generation: 1,
             }),
+            worker_launch: None,
         };
 
         let manifest = spec.render_job_manifest().expect("valid resume manifest");
@@ -1753,6 +1894,8 @@ mod tests {
                 generation: 1,
                 installation_id: Uuid::new_v4(),
                 tenant_id: Uuid::new_v4(),
+                data_workspace_id: None,
+                data_workspace_slug: None,
                 image: "registry.internal/aifm/unleash-worker@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".into(),
                 service_account_name: "unleash-worker".into(),
                 profile,
@@ -1772,6 +1915,11 @@ mod tests {
                 }),
                 active_deadline_seconds: profile.active_deadline_seconds(),
                 resume_context: None,
+                worker_launch: Some(WorkerLaunchContextV1::from_c12_endpoint(
+                    "c12-orchestrator.ovpt-aifm.svc.cluster.local",
+                    8446,
+                    &format!("sha256:{}", "a".repeat(64)),
+                )),
             };
 
             let manifest = spec
@@ -2027,11 +2175,167 @@ mod tests {
                 }),
                 active_deadline_seconds: 120,
                 resume_context: None,
+                data_workspace_id: None,
+                data_workspace_slug: None,
+                worker_launch: None,
             };
             assert!(matches!(
                 bad_spec.render_job_manifest(),
                 Err(KubernetesJobError::InvalidSpec(_))
             ));
         }
+    }
+
+    // ---- OPUS-027 : contrat de lancement Job worker-v2* -> `unleash worker mission` ----
+    fn opus_027_worker_v2_spec(resume: bool) -> JobLaunchSpec {
+        JobLaunchSpec {
+            cluster_id: "cluster-recette".into(),
+            namespace: "aifm-recette".into(),
+            job_name: "aig-m-abcdef0123456789abcdef01".into(),
+            mission_id: Uuid::new_v4(),
+            attempt_id: Uuid::new_v4(),
+            operation_id: Uuid::new_v4(),
+            generation: if resume { 2 } else { 1 },
+            installation_id: Uuid::parse_str("00000000-0000-4000-8000-000000000027").unwrap(),
+            tenant_id: Uuid::new_v4(),
+            image: format!("registry.internal/aifm/unleash@sha256:{}", "c".repeat(64)),
+            service_account_name: "unleash-worker".into(),
+            profile: MissionResourceProfileV1::WorkerV2,
+            runtime_class_name: Some("gvisor".into()),
+            runtime_class_handler: Some("runsc".into()),
+            projected_token: Some(ProjectedTokenSpec {
+                volume_name: "identite-aifm".into(),
+                mount_path: "/run/aifm/identity".into(),
+                path: "token".into(),
+                audience: "aifm-c12".into(),
+                expiration_seconds: 600,
+            }),
+            worker_mtls_identity: Some(WorkerMtlsIdentitySpec {
+                volume_name: "identite-mtls-worker".into(),
+                secret_name: "unleash-worker-mtls".into(),
+                mount_path: "/run/aifm/mtls".into(),
+            }),
+            active_deadline_seconds: 600,
+            resume_context: resume.then(|| JobResumeContextV1 {
+                resumed_from_operation_id: Uuid::new_v4(),
+                approval_request_id: "appr_v1_opus_027".into(),
+                checkpoint_sha256: format!("sha256:{}", "d".repeat(64)),
+                checkpoint_generation: 1,
+                previous_pod_uid: None,
+            }),
+            data_workspace_id: None,
+            data_workspace_slug: None,
+            worker_launch: Some(WorkerLaunchContextV1::from_c12_endpoint(
+                "c12-orchestrator.ovpt-aifm.svc.cluster.local",
+                8446,
+                &format!("sha256:{}", "a".repeat(64)),
+            )),
+        }
+    }
+
+    #[test]
+    fn opus_027_worker_v2_container_invokes_explicit_mission_command() {
+        for resume in [false, true] {
+            let manifest = opus_027_worker_v2_spec(resume)
+                .render_job_manifest()
+                .expect("worker-v2 manifest");
+            let worker = &manifest["spec"]["template"]["spec"]["containers"][0];
+            assert_eq!(
+                worker["args"],
+                json!(["worker", "mission"]),
+                "worker-v2 (resume={resume}) doit invoquer `unleash worker mission`, pas le CMD auto-entrypoint"
+            );
+            assert!(
+                worker.get("command").is_none(),
+                "ENTRYPOINT de l'image conservé"
+            );
+            let env = worker["env"].as_array().unwrap();
+            let get = |name: &str| {
+                env.iter()
+                    .find(|e| e["name"] == name)
+                    .map(|e| e["value"].clone())
+            };
+            assert_eq!(
+                get("AIGUARD_INSTALLATION_ID"),
+                Some(json!("00000000-0000-4000-8000-000000000027"))
+            );
+            assert_eq!(
+                get("AIGUARD_IMAGE_DIGEST"),
+                Some(json!(format!("sha256:{}", "c".repeat(64))))
+            );
+            assert_eq!(get("AIGUARD_ACTIVE_DEADLINE_SECONDS"), Some(json!("600")));
+        }
+    }
+
+    #[test]
+    fn opus_027_non_worker_v2_profiles_keep_image_default_command() {
+        let mut spec = opus_027_worker_v2_spec(false);
+        spec.profile = MissionResourceProfileV1::J05;
+        spec.projected_token = None;
+        spec.worker_mtls_identity = None;
+        spec.worker_launch = None;
+        spec.active_deadline_seconds = 300;
+        let manifest = spec.render_job_manifest().expect("j05 manifest");
+        let worker = &manifest["spec"]["template"]["spec"]["containers"][0];
+        assert!(worker.get("args").is_none());
+        assert!(
+            worker["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["name"] != "AIGUARD_IMAGE_DIGEST")
+        );
+    }
+
+    #[test]
+    fn opus_027_worker_launch_context_is_rendered_and_validated() {
+        let spec = opus_027_worker_v2_spec(false);
+        let launch = spec.worker_launch.clone().unwrap();
+        let manifest = spec.render_job_manifest().expect("worker-v2 + launch");
+        let env = manifest["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(env.iter().any(|e| {
+            e["name"] == "AIGUARD_C12_BASE_URL"
+                && e["value"] == "https://c12-orchestrator.ovpt-aifm.svc.cluster.local:8446"
+        }));
+        assert!(
+            env.iter()
+                .any(|e| e["name"] == "AIGUARD_POLICY_DIGEST" && e["value"] == launch.policy_digest)
+        );
+        for (url, digest) in [
+            ("http://c12:8446", launch.policy_digest.as_str()),
+            ("https://c12:8446/internal", launch.policy_digest.as_str()),
+            ("https://c12:8446", "sha256:XYZ"),
+        ] {
+            let mut bad = spec.clone();
+            bad.worker_launch = Some(WorkerLaunchContextV1 {
+                c12_base_url: url.into(),
+                policy_digest: digest.into(),
+            });
+            assert!(
+                matches!(
+                    bad.render_job_manifest(),
+                    Err(KubernetesJobError::InvalidSpec(_))
+                ),
+                "{url} {digest}"
+            );
+        }
+        let mut none = spec.clone();
+        none.worker_launch = None;
+        assert!(matches!(
+            none.render_job_manifest(),
+            Err(KubernetesJobError::SandboxNotQualified(_))
+        ));
+        let mut j05 = spec.clone();
+        j05.profile = MissionResourceProfileV1::J05;
+        j05.projected_token = None;
+        j05.worker_mtls_identity = None;
+        j05.active_deadline_seconds = 300;
+        assert!(matches!(
+            j05.render_job_manifest(),
+            Err(KubernetesJobError::InvalidSpec(_))
+        ));
     }
 }

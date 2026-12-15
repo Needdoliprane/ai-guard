@@ -119,6 +119,14 @@ test.describe("Palier 1 — Simple : Prise en main 1–2 min (Profil réseau Éq
     );
     await page.keyboard.press("Escape");
 
+    await demo.oracle.probe(
+      "backend",
+      "level1_balanced_policy_and_simulator_allow",
+      "simulation valid=true, balanced policy persisted, and simulator allows api.github.com:443",
+      () => ({ simOk: simOk.valid, simAllow: simAllow.verdict }),
+      (v) => v.simOk === true && v.simAllow === "allow",
+    );
+
     await demo.finish({
       title: "Palier 1 (Simple) — Prise en main rapide : profil réseau Équilibré & simulateur 1 clic",
       promise:

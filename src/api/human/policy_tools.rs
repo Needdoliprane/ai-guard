@@ -1500,6 +1500,15 @@ fn matches_kill_switch(
                 && t == tenant_id
                 && subject_key.is_some_and(|req_sk| req_sk == format!("mission:{mission_id}"))
         }
+        KillSwitchScope::DataWorkspace {
+            tenant_id: t,
+            data_workspace_id,
+        } => {
+            is_admin
+                && t == tenant_id
+                && subject_key
+                    .is_some_and(|req_sk| req_sk == format!("data_workspace:{data_workspace_id}"))
+        }
     }
 }
 
@@ -1741,6 +1750,8 @@ fn evaluate_action_dry_run(
         skill_version: None,
         target_scope: "global".into(),
         project_id: None,
+        data_workspace_id: None,
+        data_workspace_slug: None,
         resource_count: resources.len() as u64,
         resources,
         policy_digest: "dry-run".into(),

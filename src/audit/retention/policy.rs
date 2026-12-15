@@ -129,4 +129,18 @@ mod tests {
             policy(86_401, both).fingerprint()
         );
     }
+
+    #[test]
+    fn workload_read_is_a_canonical_class_listed_last() {
+        let listed: AuditRetentionPolicyV1 = serde_json::from_str(
+            r#"{"version":1,"min_age_seconds":86400,"keep_recent_events":10,"max_segment_events":1000,"classes":["ordinary","human_read","workload_read"]}"#,
+        )
+        .unwrap();
+        assert!(listed.validate().is_ok());
+        let reversed: AuditRetentionPolicyV1 = serde_json::from_str(
+            r#"{"version":1,"min_age_seconds":86400,"keep_recent_events":10,"max_segment_events":1000,"classes":["workload_read","ordinary"]}"#,
+        )
+        .unwrap();
+        assert!(reversed.validate().is_err());
+    }
 }

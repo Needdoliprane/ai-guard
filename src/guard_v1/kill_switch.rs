@@ -33,6 +33,13 @@ pub enum KillSwitchScope {
     },
     /// Revoke an entire tenant's active missions, evaluations, and egress permits.
     Tenant { tenant_id: String },
+    /// Revoke all ephemeral runs, persistent workspaces, UI proxy sessions/WebSockets,
+    /// and GuardPort actions bound to one `(tenant_id, data_workspace_id)` without
+    /// disrupting sibling data workspaces of the same tenant (`ovpt.workspaces.v1`).
+    DataWorkspace {
+        tenant_id: String,
+        data_workspace_id: Uuid,
+    },
     /// Revoke a specific egress session/worker pair (e.g., on Pod 1 destruction).
     WorkerEgress {
         tenant_id: String,
@@ -48,7 +55,17 @@ impl KillSwitchScope {
             | Self::Subject { tenant_id, .. }
             | Self::ProjectSubject { tenant_id, .. }
             | Self::Tenant { tenant_id }
+            | Self::DataWorkspace { tenant_id, .. }
             | Self::WorkerEgress { tenant_id, .. } => tenant_id,
+        }
+    }
+
+    pub fn data_workspace_id(&self) -> Option<Uuid> {
+        match self {
+            Self::DataWorkspace {
+                data_workspace_id, ..
+            } => Some(*data_workspace_id),
+            _ => None,
         }
     }
 }
@@ -91,6 +108,7 @@ pub type KillSwitchCallback = Arc<dyn Fn(&KillSwitchRecord, &[String]) + Send + 
 #[derive(Default)]
 struct KillSwitchState {
     revoked_tenants: HashMap<String, KillSwitchRecord>,
+    revoked_data_workspaces: HashMap<(String, Uuid), KillSwitchRecord>,
     revoked_missions: HashMap<(String, Uuid), KillSwitchRecord>,
     revoked_subjects: HashMap<(String, String), KillSwitchRecord>,
     /// Project-scoped subject revocations keyed by `(tenant_id, project_id, subject_key)`.
@@ -298,6 +316,21 @@ impl KillSwitchCoordinator {
                         .insert(tenant_id.clone(), record.clone());
                     state.revoked_subjects.insert(
                         (tenant_id.clone(), format!("tenant:{tenant_id}")),
+                        record.clone(),
+                    );
+                }
+                KillSwitchScope::DataWorkspace {
+                    tenant_id,
+                    data_workspace_id,
+                } => {
+                    state
+                        .revoked_data_workspaces
+                        .insert((tenant_id.clone(), *data_workspace_id), record.clone());
+                    state.revoked_subjects.insert(
+                        (
+                            tenant_id.clone(),
+                            format!("data_workspace:{data_workspace_id}"),
+                        ),
                         record.clone(),
                     );
                 }
@@ -518,6 +551,25 @@ impl KillSwitchCoordinator {
         state.revoked_tenants.get(tenant_id).cloned()
     }
 
+    /// Check if a specific business data workspace (or its parent tenant) is revoked.
+    /// Fails closed if the internal lock is poisoned.
+    pub fn is_data_workspace_revoked(
+        &self,
+        tenant_id: &str,
+        data_workspace_id: Uuid,
+    ) -> Option<KillSwitchRecord> {
+        let Ok(state) = self.inner.read() else {
+            return Some(Self::poisoned_lock_record(tenant_id));
+        };
+        if let Some(rec) = state.revoked_tenants.get(tenant_id) {
+            return Some(rec.clone());
+        }
+        state
+            .revoked_data_workspaces
+            .get(&(tenant_id.to_owned(), data_workspace_id))
+            .cloned()
+    }
+
     /// Check if a mission is revoked in the live kill-switch for `tenant_id`.
     /// Fails closed if the internal lock is poisoned.
     pub fn is_mission_revoked(
@@ -639,6 +691,7 @@ impl KillSwitchCoordinator {
         for rec in state
             .revoked_tenants
             .values()
+            .chain(state.revoked_data_workspaces.values())
             .chain(state.revoked_missions.values())
             .chain(state.revoked_subjects.values())
             .chain(state.revoked_project_subjects.values())

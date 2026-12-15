@@ -735,6 +735,8 @@ pub struct NormalizedEvaluateInput {
     pub skill_version: Option<u64>,
     pub target_scope: String,
     pub project_id: Option<String>,
+    pub data_workspace_id: Option<uuid::Uuid>,
+    pub data_workspace_slug: Option<String>,
     pub resources: Vec<String>,
     pub resource_count: u64,
     pub policy_digest: String,
@@ -781,6 +783,77 @@ fn validate_guard_intent_digest(raw: &str) -> Result<(), WireValidationError> {
         ));
     }
     Ok(())
+}
+
+fn parse_optional_data_workspace_id_str(
+    raw: Option<&str>,
+) -> Result<Option<uuid::Uuid>, WireValidationError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    let parsed = uuid::Uuid::parse_str(trimmed).map_err(|_| {
+        WireValidationError::InvalidRequest("invalid data_workspace_id: must be canonical UUID")
+    })?;
+    if parsed.is_nil() || parsed.to_string() != trimmed {
+        return Err(WireValidationError::InvalidRequest(
+            "invalid data_workspace_id: must be canonical non-nil UUID",
+        ));
+    }
+    Ok(Some(parsed))
+}
+
+fn parse_optional_data_workspace_slug_str(
+    raw: Option<&str>,
+) -> Result<Option<String>, WireValidationError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if !crate::aifm::valid_data_workspace_slug(trimmed) {
+        return Err(WireValidationError::InvalidRequest(
+            "invalid data_workspace_slug: must match [a-z0-9][a-z0-9-]{0,62}",
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn resolve_data_workspace_scope(
+    subject_id: Option<&str>,
+    subject_slug: Option<&str>,
+    attributes: &BTreeMap<String, String>,
+) -> Result<(Option<uuid::Uuid>, Option<String>), WireValidationError> {
+    let sid = parse_optional_data_workspace_id_str(subject_id)?;
+    let aid = parse_optional_data_workspace_id_str(
+        attributes.get("data_workspace_id").map(String::as_str),
+    )?;
+    if let (Some(a), Some(b)) = (sid, aid)
+        && a != b
+    {
+        return Err(WireValidationError::InvalidRequest(
+            "subject.data_workspace_id and attributes.data_workspace_id must match",
+        ));
+    }
+    let resolved_id = sid.or(aid);
+
+    let sslug = parse_optional_data_workspace_slug_str(subject_slug)?;
+    let aslug = parse_optional_data_workspace_slug_str(
+        attributes.get("data_workspace_slug").map(String::as_str),
+    )?;
+    if let (Some(a), Some(b)) = (&sslug, &aslug)
+        && a != b
+    {
+        return Err(WireValidationError::InvalidRequest(
+            "subject.data_workspace_slug and attributes.data_workspace_slug must match",
+        ));
+    }
+    let resolved_slug = sslug.or(aslug);
+    if resolved_slug.is_some() && resolved_id.is_none() {
+        return Err(WireValidationError::InvalidRequest(
+            "data_workspace_slug requires data_workspace_id",
+        ));
+    }
+    Ok((resolved_id, resolved_slug))
 }
 
 impl NormalizedEvaluateInput {
@@ -905,6 +978,8 @@ impl NormalizedEvaluateInput {
 
         // Optional Phase 2 approval fields encoded in v1 attributes.
         let approval_resolution = parse_v1_approval_attributes(&req.attributes)?;
+        let (data_workspace_id, data_workspace_slug) =
+            resolve_data_workspace_scope(None, None, &req.attributes)?;
 
         let semantic = serde_json::json!({
             "action_id": req.action_id,
@@ -939,6 +1014,8 @@ impl NormalizedEvaluateInput {
             skill_id,
             skill_version,
             project_id: validated_target_project(&req.target_scope)?,
+            data_workspace_id,
+            data_workspace_slug,
             target_scope: req.target_scope.clone(),
             resources,
             resource_count,
@@ -1039,6 +1116,11 @@ impl NormalizedEvaluateInput {
         if let Some(approval) = &req.approval_resolution {
             validate_approval_resolution(approval, redactor)?;
         }
+        let (data_workspace_id, data_workspace_slug) = resolve_data_workspace_scope(
+            req.subject.data_workspace_id.as_deref(),
+            req.subject.data_workspace_slug.as_deref(),
+            &req.attributes,
+        )?;
 
         let semantic = serde_json::json!({
             "authorization_evaluation_id": req.authorization_evaluation_id,
@@ -1081,6 +1163,8 @@ impl NormalizedEvaluateInput {
             skill_id: req.attributes.get("skill_id").cloned(),
             skill_version: attribute_version(&req.attributes, "skill_version")?,
             project_id: validated_target_project(&req.target_scope)?,
+            data_workspace_id,
+            data_workspace_slug,
             target_scope: req.target_scope.clone(),
             resources: req.resources.clone(),
             resource_count: req.resource_count,
@@ -1143,6 +1227,9 @@ impl NormalizedEvaluateInput {
         keys.insert(format!("principal:{}", self.principal_id));
         if let Some(agent) = &self.agent_id {
             keys.insert(format!("agent:{agent}"));
+        }
+        if let Some(dws_id) = self.data_workspace_id {
+            keys.insert(format!("data_workspace:{dws_id}"));
         }
         if self.subject_kind == "invocation"
             && let Some(inv) = &self.invocation_id

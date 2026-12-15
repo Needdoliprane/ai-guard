@@ -399,6 +399,9 @@ struct SupervisionOrigin {
     conversation_offers: conversation_capability::ConversationOffers,
     state: Mutex<SupervisionLease>,
     capacity: Mutex<capacity::Cache>,
+    /// Relay messages already disclosed to each verified worker identity
+    /// (memory only: a restart audits a pending page once more; OPUS-192).
+    relay_disclosed: Mutex<std::collections::HashMap<String, std::collections::BTreeSet<String>>>,
     positive_bindings: arc_swap::ArcSwap<metadata::PositiveBindings>,
     invalidated: AtomicBool,
     suspended: AtomicBool,
@@ -1377,6 +1380,7 @@ impl Store {
         let supervision_lease = Arc::new(SupervisionOrigin {
             conversation_offers: Default::default(),
             capacity: Mutex::new(capacity),
+            relay_disclosed: Mutex::default(),
             positive_bindings: arc_swap::ArcSwap::from_pointee(positive_bindings),
             state: Mutex::new(SupervisionLease {
                 backing: backing.identity_key(),
@@ -2845,6 +2849,14 @@ impl Store {
         self.verify_diagnostic_backing(&db)?;
         Ok(db.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))?)
     }
+    #[cfg(test)]
+    pub(crate) fn head_for_test(&self) -> anyhow::Result<i64> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
+        Ok(db.query_row("SELECT COALESCE(MAX(seq),0) FROM events", [], |r| r.get(0))?)
+    }
     pub fn events(&self, q: &EventQuery) -> anyhow::Result<Vec<StoredEvent>> {
         q.validated_dates()?;
         let mut sql =
@@ -2861,6 +2873,10 @@ impl Store {
                 sql.push_str(&format!(" AND {col}=?"));
                 args.push(v.clone().into());
             }
+        }
+        if let Some(dws) = &q.data_workspace_id {
+            sql.push_str(" AND json_extract(payload,'$.data.data_workspace_id')=?");
+            args.push(dws.clone().into());
         }
         if let Some(seq) = q.before {
             sql.push_str(" AND seq < ?");

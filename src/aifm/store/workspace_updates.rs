@@ -1,0 +1,91 @@
+//! Ordering rules for the summary stored alongside the immutable workspace history.
+
+pub(super) const CHECKPOINT: &str = "UPDATE persistent_workspaces
+    SET (latest_checkpoint_sha256, latest_checkpoint_bytes) = (
+        SELECT sha256, size_bytes FROM persistent_workspace_checkpoints
+        WHERE workspace_id = ?3 AND installation_id = ?4 AND tenant_id = ?5
+        ORDER BY created_at DESC, audit_seq DESC LIMIT 1
+    ), storage_bytes_used = MAX(storage_bytes_used, ?1), updated_at = MAX(updated_at, ?2)
+    WHERE workspace_id = ?3 AND installation_id = ?4 AND tenant_id = ?5";
+
+#[test]
+fn latest_checkpoint_follows_capture_time_then_audit_order() {
+    use rusqlite::{Connection, params};
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE persistent_workspaces (
+            workspace_id, installation_id, tenant_id, latest_checkpoint_sha256,
+            latest_checkpoint_bytes, storage_bytes_used, updated_at);
+         INSERT INTO persistent_workspaces VALUES ('w','i','t',NULL,NULL,0,10);
+         CREATE TABLE persistent_workspace_checkpoints (
+            workspace_id, installation_id, tenant_id, sha256, size_bytes, created_at, audit_seq);",
+    )
+    .unwrap();
+    for (seq, at, size, hash, latest, bytes) in [
+        (1, 200, 9, "first", "first", 9),
+        (2, 100, 8, "late", "first", 9),
+        (3, 200, 6, "same-second", "same-second", 6),
+    ] {
+        db.execute(
+            "INSERT INTO persistent_workspace_checkpoints VALUES ('w','i','t',?1,?2,?3,?4)",
+            params![hash, size, at, seq],
+        )
+        .unwrap();
+        db.execute(CHECKPOINT, params![size, at, "w", "i", "t"])
+            .unwrap();
+        let summary: (String, i64, i64, i64) = db
+            .query_row(
+                "SELECT latest_checkpoint_sha256, latest_checkpoint_bytes,
+                    storage_bytes_used, updated_at FROM persistent_workspaces",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(summary, (latest.to_owned(), bytes, 9, 200));
+    }
+}
+
+pub(super) const REQUEST_KILL: &str = "UPDATE persistent_workspaces
+    SET generation = ?1, internal_ui_endpoint = NULL, updated_at = ?2, kill_reason = ?3
+    WHERE workspace_id = ?4 AND state <> 'KILLED'";
+pub(super) const CONFIRM_KILL: &str = "UPDATE persistent_workspaces
+    SET state = ?1, generation = ?2, internal_ui_endpoint = NULL,
+        updated_at = ?3, killed_at = ?3, kill_reason = ?4
+    WHERE workspace_id = ?5 AND installation_id = ?6 AND tenant_id = ?7 AND state <> 'KILLED'";
+
+#[test]
+fn repeated_kill_preserves_the_first_confirmation() {
+    use rusqlite::{Connection, params};
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE persistent_workspaces (
+            workspace_id, installation_id, tenant_id, state, generation, internal_ui_endpoint,
+            updated_at, killed_at, kill_reason);
+         INSERT INTO persistent_workspaces VALUES ('w','i','t','RUNNING',1,'ui',10,NULL,NULL);",
+    )
+    .unwrap();
+    for (generation, time, reason) in [(2, 300, "first"), (4, 400, "retry")] {
+        db.execute(REQUEST_KILL, params![generation, time, reason, "w"])
+            .unwrap();
+        let pending: String = db
+            .query_row("SELECT kill_reason FROM persistent_workspaces", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(pending, "first");
+        db.execute(
+            CONFIRM_KILL,
+            params!["KILLED", generation + 1, time, reason, "w", "i", "t"],
+        )
+        .unwrap();
+        let row: (i64, i64, i64, String) = db
+            .query_row(
+                "SELECT generation, updated_at, killed_at, kill_reason FROM persistent_workspaces
+             WHERE state = 'KILLED' AND internal_ui_endpoint IS NULL",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (3, 300, 300, "first".into()));
+    }
+}

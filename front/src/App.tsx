@@ -110,6 +110,10 @@ function WorkspaceApp() {
     localeRef.current = locale;
   }, [locale]);
   const toast = useToast();
+  // UX-14: Never carry stale toasts across locale switches (prevents French alerts stuck on English views).
+  useEffect(() => {
+    toast.clear();
+  }, [locale, toast]);
 
   // Theme with system-preference change listener per Modern Web Guidance
   const [dark, setDark] = useState<boolean>(() =>
@@ -194,6 +198,7 @@ function WorkspaceApp() {
   }, [identity]);
 
   const teardownSession = useCallback((notice?: string, tone: "error" | "info" = "error") => {
+    toast.clear();
     capsAbortRef.current?.abort();
     apiRef.current?.close();
     apiRef.current = null;
@@ -208,7 +213,7 @@ function WorkspaceApp() {
     setEgressAutoDraft(null);
     setSessionAutoWizard(false);
     if (notice) setLoginNotice({ text: notice, tone });
-  }, []);
+  }, [toast]);
 
   // Ensure SSE streams & OIDC timers close cleanly when unloading the page
   useEffect(() => {
@@ -238,8 +243,14 @@ function WorkspaceApp() {
       })
       .catch((err) => {
         if (controller.signal.aborted || err instanceof HumanSuperseded) return;
-        // Graceful fallback if endpoint is absent on older backend build (never invent fake true flags).
-        setRuntimeCaps(null);
+        // Preserve already-verified runtime capabilities across transient 429/5xx/timeout hiccups;
+        // clear only if the endpoint explicitly reports absence/4xx refusal or contract mismatch.
+        const isTransient =
+          (err instanceof HumanApiError && (err.status === 429 || err.status >= 500)) ||
+          (err instanceof DOMException && err.name === "TimeoutError");
+        if (!isTransient) {
+          setRuntimeCaps(null);
+        }
       });
     return () => controller.abort();
   }, [context, refreshSignal]);
@@ -353,6 +364,7 @@ function WorkspaceApp() {
   }, []);
 
   const handleSignOut = async () => {
+    toast.clear();
     const oidc = oidcRef.current;
     oidcRef.current = null;
     capsAbortRef.current?.abort();
@@ -402,6 +414,7 @@ function WorkspaceApp() {
     if (!api) return;
     try {
       const selected = api.selectContext(next.id);
+      toast.clear();
       setContext(selected);
       navigateView(can(selected, "summary_read") ? "overview" : "sessions", true);
     } catch (err) {
@@ -625,6 +638,20 @@ function WorkspaceApp() {
     return list;
   }, [allNavItems, context, dark, identity, locale, navigateView, runtimeCaps, t, toggleLocale]);
 
+  // UX-12 (WCAG 2.2 AA 2.4.2 Page Titled): keep browser tab title synced with the active view and locale.
+  useEffect(() => {
+    if (!identity) {
+      document.title = `${t("signInTitle")} — ai-guard`;
+      return;
+    }
+    if (!context || view === "contexts") {
+      document.title = `${t("chooseWorkspace")} — ai-guard`;
+      return;
+    }
+    const activeItem = allNavItems.find((item) => item.id === view);
+    document.title = activeItem ? `${activeItem.label} — ai-guard` : "ai-guard";
+  }, [allNavItems, context, identity, t, view]);
+
   // Unauthenticated view
   if (!identity || !apiRef.current) {
     return (
@@ -644,6 +671,14 @@ function WorkspaceApp() {
 
   return (
     <div className="min-h-dvh flex flex-col bg-[var(--bg)] text-[var(--ink)]">
+      {/* UX-10 (WCAG 2.2 AA 2.4.1 Bypass Blocks): keyboard skip link straight to main content */}
+      <a
+        href="#main-content"
+        data-testid="skip-to-main"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-lg focus:bg-[var(--primary)] focus:px-3 focus:py-2 focus:text-xs focus:font-semibold focus:text-[var(--primary-ink)] focus:shadow-[var(--shadow-md)]"
+      >
+        {t("skipToMain")}
+      </a>
       {/* Top Bar */}
       <header className="sticky top-0 z-30 border-b border-[var(--border)] bg-[var(--bg)]/90 backdrop-blur-md">
         <div className="mx-auto flex h-15 max-w-7xl items-center justify-between gap-2.5 px-4 sm:px-6">
@@ -654,7 +689,7 @@ function WorkspaceApp() {
                 onClick={() => setMobileMenuOpen(true)}
                 aria-label={t("menuOpen")}
                 data-testid="mobile-menu-open"
-                className="flex lg:hidden h-9 w-9 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] cursor-pointer"
+                className="flex lg:hidden shrink-0 h-9 w-9 items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface)] text-[var(--ink)] cursor-pointer"
               >
                 <Menu className="h-4 w-4" aria-hidden="true" />
               </button>
@@ -667,7 +702,7 @@ function WorkspaceApp() {
                 <button
                   type="button"
                   data-testid="header-identity-trigger"
-                  className="inline-flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 sm:px-3 py-1.5 text-xs font-medium text-[var(--ink)] shadow-[var(--shadow-xs)] hover:border-[var(--border-strong)] cursor-pointer max-w-[165px] sm:max-w-xs min-w-0"
+                  className="inline-flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 sm:px-3 py-1.5 text-xs font-medium text-[var(--ink)] shadow-[var(--shadow-xs)] hover:border-[var(--border-strong)] cursor-pointer max-w-[180px] sm:max-w-xs min-w-[110px]"
                 >
                   <span
                     aria-hidden="true"
@@ -678,7 +713,7 @@ function WorkspaceApp() {
                   />
                   <span className="truncate font-semibold">{identity.display_name}</span>
                   {context ? (
-                    <span className="hidden sm:inline text-[var(--ink-muted)] truncate">
+                    <span className="hidden lg:inline text-[var(--ink-muted)] truncate">
                       · {context.mode === "administration" ? t("adminMode") : t("personalMode")}
                     </span>
                   ) : null}
@@ -743,8 +778,8 @@ function WorkspaceApp() {
               className="hidden md:inline-flex h-9 items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 text-xs text-[var(--ink-muted)] hover:border-[var(--border-strong)] hover:text-[var(--ink)] cursor-pointer"
             >
               <Search className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{t("searchShortcut")}</span>
-              <kbd className="rounded border border-[var(--border)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-sans">
+              <span className="hidden lg:inline">{t("searchShortcut")}</span>
+              <kbd className="hidden lg:inline rounded border border-[var(--border)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-sans">
                 ⌘K
               </kbd>
             </button>
@@ -780,7 +815,7 @@ function WorkspaceApp() {
               data-testid="header-signout-btn"
             >
               <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">{t("signOut")}</span>
+              <span className="hidden lg:inline">{t("signOut")}</span>
             </Button>
           </div>
         </div>
@@ -1020,7 +1055,7 @@ function WorkspaceApp() {
       </NativeDialog>
 
       {/* Main Content Area */}
-      <main className="flex-1 mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 sm:py-8">
+      <main id="main-content" tabIndex={-1} className="flex-1 mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 sm:py-8 focus:outline-none">
         {!context || view === "contexts" ? (
           <ContextsView
             identity={identity}
@@ -1068,6 +1103,7 @@ function WorkspaceApp() {
             autoOpenWizard={sessionAutoWizard}
             onClearAutoOpenWizard={() => setSessionAutoWizard(false)}
             onSwitchContexts={identity.contexts.length > 1 ? () => navigateView("contexts") : undefined}
+            onNavigate={(v) => navigateView(v as ViewId)}
           />
         ) : view === "egress" ? (
           <EgressView

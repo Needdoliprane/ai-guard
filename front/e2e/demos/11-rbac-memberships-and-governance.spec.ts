@@ -71,6 +71,20 @@ test.describe("Demo 11 — Gouvernance RBAC 360°, Gestion des membres, Quotas &
     await page.keyboard.press("Escape");
     await demo.pause(800);
 
+    await demo.oracle.probe(
+      "backend",
+      "rbac_usage_view_and_unauthenticated_memberships_refused",
+      "usage-view rendered for authorized admin and unauthenticated membership read fails closed (401)",
+      async () => {
+        const unauth = await page.request.get(`${DEMO_LIVE_URL}/api/v1/human/admin/memberships`);
+        return {
+          usageVisible: await page.getByTestId("usage-view").isVisible(),
+          unauthStatus: unauth.status(),
+        };
+      },
+      (v) => v.usageVisible && v.unauthStatus === 401,
+    );
+
     await demo.finish({
       title: "11 — Gouvernance RBAC 360°, Gestion des membres, Quotas & Palette `Cmd+K`",
       promise:

@@ -428,3 +428,80 @@ test("persistent actions skip refresh when the client cancels an in-flight reque
     assert.equal(reads, 1);
   } finally { client.close(); }
 });
+
+test("switching between sessions on the same epoch preserves each session draft independently", async () => {
+  const ui = await dashboard({});
+  ui.get("session-instruction-input").onChange({ target: { value: "Draft for A" } });
+  ui.render();
+  ui.get(secondUuid).onClick();
+  ui.render(); await ui.settle();
+  assert.equal(ui.get("session-instruction-input").value, "");
+  ui.get("session-instruction-input").onChange({ target: { value: "Draft for B" } });
+  ui.render();
+  ui.get(uuid).onClick();
+  ui.render(); await ui.settle();
+  assert.equal(ui.get("session-instruction-input").value, "Draft for A");
+  ui.get(secondUuid).onClick();
+  ui.render(); await ui.settle();
+  assert.equal(ui.get("session-instruction-input").value, "Draft for B");
+});
+
+test("resources read failure surfaces a visible error alert with retry instead of pretending empty", async () => {
+  let reads = 0;
+  const ui = await dashboard({
+    resources: async () => {
+      reads++;
+      if (reads === 1) throw new HumanApiError(503, "unavailable", "Gateway temporarily unavailable");
+      return { items: [resource(uuid)] };
+    },
+  });
+  const alert = ui.get("sessions-load-error");
+  assert.ok(alert, "missing sessions-load-error alert when resources() fails");
+  assert.equal(alert.role, "alert");
+  alert.children.find(child => child.props?.onClick).props.onClick();
+  await ui.settle();
+  assert.equal(ui.get("sessions-load-error"), undefined);
+  assert.ok(ui.get(uuid));
+});
+
+test("persistent workspace row exposes safe UI proxy link when RUNNING and structured inspection drawer", async () => {
+  const ws = {
+    workspace_id: uuid,
+    label: "Workspace Unleash Alpha",
+    owner_display_name: "Alice Martin",
+    generation: 2,
+    state: "RUNNING",
+    runtime_kind: "docker",
+    ui_base_path: `/ui-proxy/workspaces/${uuid}/`,
+    ui_origin: `https://w-${uuid.replaceAll("-", "")}.ws.ai-guard.example.test`,
+    latest_checkpoint_sha256: "b".repeat(64),
+    volume_name: "ai-guard-pw-vol-alpha",
+    workload_name: "ai-guard-pw-alpha",
+    created_at: 1765620000,
+    updated_at: 1765620300,
+    resources: { cpu_millicores: 500, memory_mib: 1024, storage_gib: 10, pids_limit: 128 },
+  };
+  const ui = await dashboard({
+    listPersistentWorkspaces: async () => [ws],
+  });
+  const openUi = ui.get(`pw-open-ui-${uuid}`);
+  assert.ok(openUi, "missing UI proxy link on RUNNING workspace");
+  assert.equal(openUi.href, `${ws.ui_origin}/ui-proxy/workspaces/${uuid}/`);
+  assert.equal(openUi.rel, "noopener noreferrer");
+  const withoutOrigin = await dashboard({
+    listPersistentWorkspaces: async () => [{ ...ws, ui_origin: undefined }],
+  });
+  assert.equal(
+    withoutOrigin.get(`pw-open-ui-${uuid}`),
+    undefined,
+    "OPUS-033: must not render relative link on dashboard origin when ui_origin is absent",
+  );
+  const inspectBtn = ui.get(`pw-inspect-${uuid}`);
+  assert.ok(inspectBtn, "missing inspect button on persistent workspace row");
+  inspectBtn.onClick();
+  ui.render();
+  const drawer = ui.get("pw-inspection-drawer");
+  assert.equal(drawer.open, true);
+  assert.equal(drawer.summary.primaryRefId, uuid);
+  assert.ok(drawer.techEntries.some(e => e.value === "b".repeat(64)));
+});

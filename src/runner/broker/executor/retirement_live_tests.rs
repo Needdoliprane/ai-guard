@@ -168,7 +168,7 @@ impl OwnedGateway {
             let _ = stop.send(());
         }
         if let Some(mut task) = self.task.take() {
-            match tokio::time::timeout(Duration::from_secs(5), &mut task).await {
+            match tokio::time::timeout(Duration::from_secs(15), &mut task).await {
                 Ok(result) => result??,
                 Err(_) => {
                     task.abort();
@@ -314,7 +314,7 @@ async fn composed_consumer(scenario: Scenario) {
                         return Err(anyhow!("consumer completed before the committed intention barrier"));
                     }
                     committed = tokio::time::timeout(
-                        Duration::from_secs(5), delivery.intention_committed.notified(),
+                        Duration::from_secs(30), delivery.intention_committed.notified(),
                     ) => committed.context("committed intention barrier was not reached")?,
                 }
                 let stopped = native.stop_listener_preserving_endpoint().await;

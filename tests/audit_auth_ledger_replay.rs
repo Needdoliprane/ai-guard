@@ -212,6 +212,7 @@ async fn build_with_plan(
             revision: "mapping-1".into(),
             default_capabilities: BTreeSet::from([HumanCapabilityV1::ReadMetadata]),
             rules: vec![],
+            ..Default::default()
         },
     };
     let router = router(store.clone(), audit.clone(), config.clone());

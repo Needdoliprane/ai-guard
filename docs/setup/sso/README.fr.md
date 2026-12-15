@@ -297,7 +297,7 @@ La reprise V2 lie inode/propriétaire de création conservés et namespace prév
 | Composant | Responsabilité |
 |---|---|
 | Gateway Rust | Possède les transactions PKCE Web, valide les réponses du fournisseur et les access tokens API, admet les sessions, applique mapping et permissions du contrôle, puis conserve l’audit d’authentification. |
-| Dashboard Rust | Sert le frontend compilé et relaie uniquement des routes d’authentification fixes vers son gateway configuré. Aucun cookie de session métier n’authentifie l’utilisateur. |
+| Dashboard Rust | Sert le frontend compilé, relaie les routes Web fixes et, avec son proxy OIDC en mode owned, les quatre routes CLI natives ; il n’ajoute jamais d’en-tête `Origin` et aucun cookie de session métier n’authentifie l’utilisateur. |
 | Navigateur | Utilise le client Web public. Conserve les access/refresh tokens en mémoire après leur remise unique par le gateway. `POST /auth/oidc/start` émet toujours un cookie opaque neuf à durée brève (jamais pré-posé par `/status`) et un `correlation_token` éphémère conservé le temps du redirect dans `sessionStorage` lié à l'origine complète puis effacé dès `redeem()`/`close()` ; aucun ne contient de token ni de vérificateur PKCE. |
 | CLI humain | Utilise un client public distinct, un navigateur externe et un listener loopback éphémère. Possède son échange PKCE ; le gateway valide et admet indépendamment l’access token. |
 | Broker et worker | Gardent leurs identités d’exécution distinctes. Une connexion SSO humaine ne fournit aucun credential `runner` et ne place aucun token humain dans un worker. |
@@ -475,6 +475,8 @@ connexions anonymes et la porte de renouvellement.
 | Borne dans un gateway en cours d'exécution | Plafond |
 |---|---|
 | Connexions anonymes, échanges/remises en attente compris | 224 opérations retenues |
+| Starts non vérifiés retenus par seau anonyme | 28 starts retenus ; au-delà, recyclage FIFO du plus ancien start non vérifié du seau lui-même (jamais d'un autre seau) |
+| Starts anonymes par seau et par fenêtre d'une seconde | 4 starts (clé client de relais de confiance si activée, sinon le pair TCP) |
 | Refresh CLI natifs vérifiés | 32 opérations retenues |
 | Deux classes réunies | 256 opérations retenues |
 | Départs dans une même fenêtre d'une seconde | 8 anonymes + 8 natifs vérifiés ; 16 au total |
@@ -742,7 +744,7 @@ Activer le proxy fixe du dashboard en `--human-source-mode owned_sources` avec l
  "--oidc-web-origin", "https://guard.example.invalid"]
 ```
 
-Adapter l’upstream au vrai trajet interne gateway et vérifier le chemin des assets compilés de votre image. `--shared-tenants` est obligatoire pour le dashboard V1 `owned_sources` (l’ancien mode à jeton fixe viewer est supprimé en V1) ; il n’accorde pas tous les tenants aux utilisateurs. En DEMO locale, donner à `--oidc-web-origin` la valeur `http://127.0.0.1:4000`. Le dashboard a seulement besoin de son trajet gateway fixe, pas d’un accès direct à l’IdP. Aucun des deux services n’a besoin d’un socket moteur ou du projet exécuté monté.
+Adapter l’upstream au vrai trajet interne gateway et vérifier le chemin des assets compilés de votre image. `--shared-tenants` est obligatoire pour le dashboard V1 `owned_sources` (l’ancien mode à jeton fixe viewer est supprimé en V1) ; il n’accorde pas tous les tenants aux utilisateurs. En DEMO locale, donner à `--oidc-web-origin` la valeur `http://127.0.0.1:4000`. Le dashboard a seulement besoin de son trajet gateway fixe, pas d’un accès direct à l’IdP. Derrière un reverse proxy et l’`ingress` ai-guard (par exemple Kubernetes), activer `--oidc-trust-relay-client-key` sur `gateway`, `--trust-ingress-client-key` sur `dashboard` et `--trusted-forwarder <CIDR,…>` sur `ingress` afin que l’équité OIDC anonyme soit indexée sur la clé client relayée plutôt que sur l’IP d’un Pod partagé ; chaque drapeau n’est valable que si une NetworkPolicy restreint les pairs du listener concerné (les trois restent désactivés par défaut en Compose). Aucun des deux services n’a besoin d’un socket moteur ou du projet exécuté monté.
 
 Les listeners Rust sont HTTP ; une origine publique HTTPS ne crée pas de terminaison TLS. Préparez et qualifiez le transport approuvé avant l’exposition de l’installation. Le [guide Keycloak existant](../keycloak/README.fr.md) couvre projet fournisseur, DNS et comptes publics DEMO. Les anciens Compose du socle ne raccordent pas le gateway au réseau d’identité. Les fichiers SSO autonomes ci-dessus le font via le réseau externe explicitement inspecté. Pour un déploiement manuel, préparez ce raccordement gateway restreint en conservant le même issuer et en laissant dashboard/workers hors de ce réseau ; une topologie déclarée ne prouve pas une interopérabilité réussie.
 
@@ -788,6 +790,8 @@ Exécutez le CLI de confiance sur le poste utilisateur, vers l’**origine gatew
 ```sh
 AIGUARD_BIN="$(pwd)/target/debug/agentsandbox"
 "$AIGUARD_BIN" human sso --gateway https://guard-api.example.invalid
+# En Kubernetes homelab (origine publiée du dashboard avec la CA publique homelab-ca, jamais une clé) :
+"$AIGUARD_BIN" human sso --gateway https://ai-guard.<env>.k8s.home.arpa --gateway-ca-file <homelab-ca.pem>
 ```
 
 Utilisez l’adresse réelle du gateway. Un gateway local isolé peut employer `http://127.0.0.1:8787`. Le CLI vérifie HTTPS, désactive proxies ambiants, redirects et retries automatiques ; HTTP est limité à une IP loopback littérale. Si le lanceur navigateur système pris en charge est indisponible, recommencez explicitement avec `--browser manual`. Cette option affiche une URL d’autorisation transitoire à ouvrir dans un navigateur externe ; ce n’est pas un flux headless/device/mot de passe. Gardez cette URL privée et hors des logs. Le navigateur doit revenir au listener éphémère de ce même poste.

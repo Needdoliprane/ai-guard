@@ -62,7 +62,8 @@ export interface HumanEvent {
   metadata: { id: string; timestamp: string; received_at: string; kind: string; source: string;
     provenance: "observed" | "declared" | "inferred"; coverage: "native" | "observed" | "generic" | "partial";
     resource: ResourceRef; decision: "allow" | "deny" | "review" | null;
-    actor_display_name?: string; resource_display_name?: string };
+    actor_display_name?: string; resource_display_name?: string;
+    data_workspace_id?: string; data_workspace_slug?: string };
   content: { command: unknown; decision: unknown; result: unknown; data: unknown } | null;
 }
 export interface HumanEventPage extends HumanPage<HumanEvent> {
@@ -246,11 +247,13 @@ function boundedJson(value: unknown) {
 export function parseHumanEvent(value: unknown, view: HumanView): HumanEvent {
   requireContract(object(value) && object(value.metadata));
   const metadata = value.metadata;
-  requireContract(Object.keys(metadata).every((key) => ["id", "timestamp", "received_at", "kind", "source", "provenance", "coverage", "resource", "decision", "actor_display_name", "resource_display_name"].includes(key)) &&
+  requireContract(Object.keys(metadata).every((key) => ["id", "timestamp", "received_at", "kind", "source", "provenance", "coverage", "resource", "decision", "actor_display_name", "resource_display_name", "data_workspace_id", "data_workspace_slug"].includes(key)) &&
     uuid(metadata.id) && timestamp(metadata.timestamp) && timestamp(metadata.received_at) && boundedText(metadata.kind, 256) &&
     !metadata.kind.startsWith("control.identity.") && boundedText(metadata.source, 1024) &&
     (metadata.actor_display_name === undefined || boundedText(metadata.actor_display_name, 160)) &&
     (metadata.resource_display_name === undefined || boundedText(metadata.resource_display_name, 160)) &&
+    (metadata.data_workspace_id === undefined || uuid(metadata.data_workspace_id)) &&
+    (metadata.data_workspace_slug === undefined || boundedText(metadata.data_workspace_slug, 64)) &&
     ["observed", "declared", "inferred"].includes(String(metadata.provenance)) &&
     ["native", "observed", "generic", "partial"].includes(String(metadata.coverage)) &&
     (metadata.decision === null || ["allow", "deny", "review"].includes(String(metadata.decision))));
@@ -262,7 +265,9 @@ export function parseHumanEvent(value: unknown, view: HumanView): HumanEvent {
     kind: metadata.kind, source: metadata.source, provenance: metadata.provenance as HumanEvent["metadata"]["provenance"],
     coverage: metadata.coverage as HumanEvent["metadata"]["coverage"], resource: resource(metadata.resource), decision: metadata.decision as HumanEvent["metadata"]["decision"],
     ...(typeof metadata.actor_display_name === "string" ? { actor_display_name: metadata.actor_display_name } : {}),
-    ...(typeof metadata.resource_display_name === "string" ? { resource_display_name: metadata.resource_display_name } : {}) },
+    ...(typeof metadata.resource_display_name === "string" ? { resource_display_name: metadata.resource_display_name } : {}),
+    ...(typeof metadata.data_workspace_id === "string" ? { data_workspace_id: metadata.data_workspace_id } : {}),
+    ...(typeof metadata.data_workspace_slug === "string" ? { data_workspace_slug: metadata.data_workspace_slug } : {}) },
     content: content === null ? null : { command: (content as Record<string, unknown>).command,
       decision: (content as Record<string, unknown>).decision, result: (content as Record<string, unknown>).result, data: (content as Record<string, unknown>).data } };
 }

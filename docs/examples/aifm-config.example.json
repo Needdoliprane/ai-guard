@@ -81,5 +81,6 @@
     "allow_http_port_80": false,
     "max_redirect_hops": 5,
     "max_browser_permit_ttl_seconds": 3600
-  }
+  },
+  "ui_proxy_origin": "https://{workspace}.ws.ai-guard.example.test"
 }

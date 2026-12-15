@@ -2,6 +2,7 @@ import { defineConfig, devices } from "@playwright/test";
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { resolvePinnedLocalSpkiArgs } from "./e2e/helpers/local-tls-spki.ts";
 
 /**
  * Resolves a local Chromium executable when Playwright's pinned revision is not
@@ -39,6 +40,7 @@ function resolveChromiumExecutable(): string | undefined {
 
 const baseURL = process.env.AI_GUARD_BASE_URL || "https://127.0.0.1:18444";
 const executablePath = resolveChromiumExecutable();
+const spkiArgs = resolvePinnedLocalSpkiArgs(baseURL);
 
 export default defineConfig({
   testDir: "./e2e",
@@ -66,6 +68,7 @@ export default defineConfig({
     video: "off",
     launchOptions: {
       ...(executablePath ? { executablePath } : {}),
+      ...(spkiArgs.length > 0 ? { args: spkiArgs } : {}),
     },
   },
   projects: [

@@ -135,6 +135,7 @@ async fn fixture_with_plan(
                         revision: "capacity-red-1".into(),
                         default_capabilities: BTreeSet::from([HumanCapabilityV1::ReadMetadata]),
                         rules: vec![],
+                        ..Default::default()
                     },
                 },
                 audit,
@@ -1094,8 +1095,8 @@ async fn v13_single_anonymous_client_cannot_starve_or_evict_legitimate_web_or_cl
     assert_eq!(legit_second, StatusCode::OK);
 
     // 3. Even across repeated windows and rotating User-Agent headers, the single
-    //    attacker IP caps at ANONYMOUS_BUCKET_SLOTS (28) and is rejected with 429
-    //    without evicting the legitimate Web or CLI logins.
+    //    attacker IP never holds more than ANONYMOUS_BUCKET_SLOTS (28): its next
+    //    start recycles its own oldest intent (OPUS-028), never a legitimate login.
     for idx in usize::from(ANONYMOUS_BUCKET_STARTS)..ANONYMOUS_BUCKET_SLOTS {
         reset_start_window(oidc);
         let rotated_ua = format!("attacker-rotated-slot-{idx}");
@@ -1118,7 +1119,15 @@ async fn v13_single_anonymous_client_cannot_starve_or_evict_legitimate_web_or_cl
         Some("attacker-rotated-slot-overflow"),
     )
     .await;
-    assert_eq!(attacker_slot_cap, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(attacker_slot_cap, StatusCode::OK);
+    assert!(
+        oidc.registry
+            .lock()
+            .unwrap()
+            .native
+            .contains_key(&legit_intent),
+        "a saturated bucket recycles only its own intents"
+    );
 
     // 4. Even a multi-IP native-intent flood saturating all 112 Native slots
     //    NEVER evicts the legitimate Web transaction (separate 112-slot channel).
@@ -1213,4 +1222,152 @@ async fn v14_oidc_start_uses_cached_discovery_without_refetching_or_contending_u
         before_requests,
         "warm /auth/oidc/start must not bypass the discovery/JWKS cache"
     );
+}
+
+/// OPUS-028 : un start Web tel que le relaie un Pod dashboard (même pair TCP
+/// pour tous les navigateurs), avec la clé client facultative du relais.
+async fn relayed_web_start(
+    router: &axum::Router,
+    peer: [u8; 4],
+    client_key: Option<&str>,
+) -> StatusCode {
+    let mut request = Request::post("/auth/oidc/start")
+        .header("content-type", "application/json")
+        .header("origin", "http://127.0.0.1:18100")
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-mode", "cors");
+    if let Some(key) = client_key {
+        request = request.header("x-aiguard-client-key", key);
+    }
+    let mut request = request
+        .body(Body::from(json!({"version":1}).to_string()))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            peer, 40_000,
+        ))));
+    router.clone().oneshot(request).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn opus_028_shared_relay_bucket_recycles_its_oldest_start_instead_of_locking_out() {
+    const DASHBOARD_POD: [u8; 4] = [10, 0, 0, 9];
+    let fixture = fixture().await;
+    let oidc = fixture.state.oidc.as_ref().unwrap();
+    let router = gateway_router(fixture.state.clone());
+    freeze_admission_clock(oidc);
+    // Un login en attente d'un autre seau ne doit jamais être déplacé.
+    reset_start_window(oidc);
+    assert_eq!(
+        relayed_web_start(&router, [127, 0, 7, 1], None).await,
+        StatusCode::OK
+    );
+    let other: Vec<[u8; 32]> = oidc
+        .registry
+        .lock()
+        .unwrap()
+        .transactions
+        .keys()
+        .copied()
+        .collect();
+    // 28 starts abandonnés relayés par le même Pod (curl + Origin forgé) ;
+    // chacun reste retenu pkce_ttl (300 s).
+    let mut relayed: Vec<[u8; 32]> = Vec::new();
+    for _ in 0..ANONYMOUS_BUCKET_SLOTS {
+        reset_start_window(oidc);
+        assert_eq!(
+            relayed_web_start(&router, DASHBOARD_POD, None).await,
+            StatusCode::OK
+        );
+        let fresh: Vec<[u8; 32]> = oidc
+            .registry
+            .lock()
+            .unwrap()
+            .transactions
+            .keys()
+            .copied()
+            .filter(|key| !other.contains(key) && !relayed.contains(key))
+            .collect();
+        relayed.extend(fresh);
+    }
+    assert_eq!(relayed.len(), ANONYMOUS_BUCKET_SLOTS);
+    // Navigateur suivant derrière le même Pod : au tip, 429 capacity_exhausted
+    // pour tous les tenants jusqu'à l'expiration du premier start.
+    reset_start_window(oidc);
+    assert_eq!(
+        relayed_web_start(&router, DASHBOARD_POD, None).await,
+        StatusCode::OK,
+        "a saturated bucket must recycle its own oldest unverified start"
+    );
+    let registry = oidc.registry.lock().unwrap();
+    assert!(
+        !registry.transactions.contains_key(&relayed[0]),
+        "only the bucket's oldest start is recycled"
+    );
+    assert!(
+        relayed[1..]
+            .iter()
+            .chain(other.iter())
+            .all(|key| registry.transactions.contains_key(key)),
+        "younger starts of the bucket and other buckets stay pending"
+    );
+    assert_eq!(registry.transactions.len(), ANONYMOUS_BUCKET_SLOTS + 1);
+}
+
+#[tokio::test]
+async fn opus_028_trusted_relay_key_separates_browsers_behind_one_dashboard_pod() {
+    const DASHBOARD_POD: [u8; 4] = [10, 0, 0, 9];
+    let fixture = fixture().await;
+    let oidc = fixture.state.oidc.as_ref().unwrap();
+    let router = crate::api::trust_relay_client_key(gateway_router(fixture.state.clone()));
+    freeze_admission_clock(oidc);
+    let attacker = crate::api::client_key_for_ip([192, 168, 1, 66].into());
+    let browser = crate::api::client_key_for_ip([192, 168, 1, 64].into());
+    for _ in 0..usize::from(ANONYMOUS_BUCKET_STARTS) {
+        assert_eq!(
+            relayed_web_start(&router, DASHBOARD_POD, Some(&attacker)).await,
+            StatusCode::OK
+        );
+    }
+    // Same one-second window: the noisy client is held to its own share...
+    assert_eq!(
+        relayed_web_start(&router, DASHBOARD_POD, Some(&attacker)).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // ...while another browser relayed by the same Pod still starts.
+    assert_eq!(
+        relayed_web_start(&router, DASHBOARD_POD, Some(&browser)).await,
+        StatusCode::OK,
+        "the trusted relay key, not the dashboard Pod, names the caller"
+    );
+}
+
+#[tokio::test]
+async fn opus_028_relay_key_is_ignored_without_explicit_trust_or_when_malformed() {
+    let fixture = fixture().await;
+    let oidc = fixture.state.oidc.as_ref().unwrap();
+    freeze_admission_clock(oidc);
+    let plain = gateway_router(fixture.state.clone());
+    let trusted = crate::api::trust_relay_client_key(gateway_router(fixture.state.clone()));
+    for index in 0..usize::from(ANONYMOUS_BUCKET_STARTS) {
+        let forged = crate::api::client_key_for_ip([198, 51, 100, index as u8].into());
+        assert_eq!(
+            relayed_web_start(&plain, [127, 0, 9, 9], Some(&forged)).await,
+            StatusCode::OK
+        );
+    }
+    let rotated = crate::api::client_key_for_ip([198, 51, 100, 200].into());
+    assert_eq!(
+        relayed_web_start(&plain, [127, 0, 9, 9], Some(&rotated)).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "an untrusted listener keys on the TCP peer"
+    );
+    for malformed in ["", "zz", "0123456789ABCDEF0123456789ABCDEF"] {
+        assert_eq!(
+            relayed_web_start(&trusted, [127, 0, 9, 9], Some(malformed)).await,
+            StatusCode::TOO_MANY_REQUESTS,
+            "a malformed key falls back to the TCP peer: {malformed:?}"
+        );
+    }
 }

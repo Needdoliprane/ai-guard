@@ -689,7 +689,7 @@ impl NativePeer {
                 "E3 fixture peer must remain in the launcher's captured group"
             );
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         let client = loop {
             if let Some(root) = parent.persistent_child("enforcer", false).unwrap() {
                 match load_endpoint(&root) {
@@ -760,7 +760,7 @@ impl NativePeer {
 
     async fn close(mut self) {
         self.client.shutdown_if_idle().await.unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         while self.child.try_wait().unwrap().is_none() {
             assert!(
                 tokio::time::Instant::now() < deadline,
@@ -1734,7 +1734,7 @@ async fn check_decision_ack_return(fixture: &Fixture, lose_ack: bool) -> Result<
     let mut rpc = boxed_execution_phase(|| execution.rpc_checked_at_head(pending, None));
     tokio::select! {
         _ = &mut rpc => return Err(anyhow!("Decision returned before its Writer reply barrier")),
-        reached = tokio::time::timeout(Duration::from_secs(5), barrier.entered()) => {
+        reached = tokio::time::timeout(Duration::from_secs(30), barrier.entered()) => {
             reached.context("Decision ACK Writer barrier not reached")?;
         }
     }

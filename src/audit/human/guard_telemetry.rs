@@ -118,6 +118,10 @@ pub(crate) struct HumanApprovalItemV1 {
     pub intent_digest: String,
     pub audit_hash: String,
     pub can_decide: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_slug: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -245,6 +249,7 @@ fn friendly_subject_label(subject_kind: &str, subject_key: &str) -> String {
     };
     let kind_title = match subject_kind {
         "mission" => "Mission",
+        "data_workspace" => "Workspace",
         "agent" => "Agent",
         "principal" => "Principal",
         "session" => "Session",
@@ -500,6 +505,14 @@ impl Store {
                         KillSwitchScope::Mission { mission_id, .. } => (
                             "mission".to_owned(),
                             format!("mission:{mission_id}"),
+                            "global".to_owned(),
+                            None,
+                        ),
+                        KillSwitchScope::DataWorkspace {
+                            data_workspace_id, ..
+                        } => (
+                            "data_workspace".to_owned(),
+                            format!("data_workspace:{data_workspace_id}"),
                             "global".to_owned(),
                             None,
                         ),
@@ -849,12 +862,15 @@ impl Store {
                     }
                 }
                 let mut stmt = tx.prepare(
-                    "SELECT evaluation_id, action_id, reason_code, reason_message,
-                            policy_version, target_scope, intent_digest, expires_at_ms,
-                            observed_at_ms, audit_hash
-                       FROM guard_v1_evaluations
-                      WHERE decision = 'require_approval'
-                      ORDER BY observed_at_ms DESC, audit_seq DESC
+                    "SELECT g.evaluation_id, g.action_id, g.reason_code, g.reason_message,
+                            g.policy_version, g.target_scope, g.intent_digest, g.expires_at_ms,
+                            g.observed_at_ms, g.audit_hash,
+                            json_extract(e.payload,'$.data.data_workspace_id'),
+                            json_extract(e.payload,'$.data.data_workspace_slug')
+                       FROM guard_v1_evaluations g
+                       LEFT JOIN events e ON e.seq = g.audit_seq
+                      WHERE g.decision = 'require_approval'
+                      ORDER BY g.observed_at_ms DESC, g.audit_seq DESC
                       LIMIT ?1",
                 )?;
                 let mut rows = stmt.query([i64::try_from(MAX_APPROVAL_ITEMS)?])?;
@@ -869,6 +885,8 @@ impl Store {
                     let expires_at_ms: Option<i64> = row.get(7)?;
                     let observed_at_ms: i64 = row.get(8)?;
                     let audit_hash: String = row.get(9)?;
+                    let data_workspace_id: Option<String> = row.get(10)?;
+                    let data_workspace_slug: Option<String> = row.get(11)?;
 
                     let status = match human_decisions.get(&evaluation_id).map(String::as_str) {
                         Some("approve") => "approved",
@@ -916,6 +934,8 @@ impl Store {
                         intent_digest: truncate_chars(&intent_digest, 128),
                         audit_hash: truncate_chars(&audit_hash, 128),
                         can_decide: can_decide && status == "pending",
+                        data_workspace_id,
+                        data_workspace_slug,
                     });
                 }
             }

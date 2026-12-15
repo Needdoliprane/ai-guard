@@ -835,3 +835,53 @@ async fn c17_session_stop_survives_concurrent_write_epoch_contention() -> anyhow
     assert_eq!(fixture.events_of_kind(TENANT_A, STOP_EVENT_KIND)?, 1);
     Ok(())
 }
+
+/// OPUS-030: a Mode 2 mission carries no human owner, so stopping an
+/// ephemeral sandbox takes an administration context holding `stop_session`;
+/// pausing or killing a persistent workspace takes `stop_session` in every
+/// mode. Another administration capability alone, or a personal
+/// `stop_session` on a mission, is refused `403 permission_denied`. This
+/// gateway has no AIFM service: an admitted stop reaches `404 not_found`.
+#[tokio::test]
+async fn opus_030_ownerless_stops_require_stop_session_at_tenant_scope() -> anyhow::Result<()> {
+    let fixture = NativeBrokerFixture::with_activated(FollowUp::ExecutionLifecycle)?;
+    let local = fixture.local.as_ref().expect("ExecutionLifecycle local");
+    // Administration without `stop_session`.
+    let settler = local.a_settler.as_ref().expect("settler");
+    let operator = &local.a_administrator;
+    let stopper = &local.a_unshared_stopper;
+    let (admin, personal) = ("administration", "personal");
+    let human = crate::api::gateway_router(fixture.state.clone());
+    let id = uuid::Uuid::new_v4();
+    let sandbox_kill = format!("/api/v1/human/ephemeral-sandboxes/{id}/kill");
+    let workspace_pause = format!("/api/v1/human/persistent-workspaces/{id}/pause");
+    let workspace_kill = format!("/api/v1/human/persistent-workspaces/{id}/kill");
+    let data_workspace_kill = format!("/api/v1/human/data-workspaces/{id}/kill-switch");
+    let denied = (StatusCode::FORBIDDEN, "permission_denied");
+    let admitted = (StatusCode::NOT_FOUND, "not_found");
+    for (name, caller, mode, path, (status, code)) in [
+        ("settler", settler, admin, &sandbox_kill, denied),
+        ("settler", settler, admin, &workspace_pause, denied),
+        ("settler", settler, admin, &workspace_kill, denied),
+        ("settler", settler, admin, &data_workspace_kill, denied),
+        ("stopper", stopper, personal, &sandbox_kill, denied),
+        ("operator", operator, admin, &sandbox_kill, admitted),
+        ("operator", operator, admin, &workspace_kill, admitted),
+        ("operator", operator, admin, &data_workspace_kill, admitted),
+        ("stopper", stopper, personal, &workspace_kill, admitted),
+    ] {
+        let context = offered_context(&human, caller, TENANT_A, mode).await;
+        let (actual, body) = call(
+            &human,
+            "POST",
+            path,
+            &caller.bearer,
+            Some(&context),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(actual, status, "{name} {mode} {path}: {body}");
+        assert_eq!(body["error"]["code"], code, "{name} {mode} {path}: {body}");
+    }
+    Ok(())
+}

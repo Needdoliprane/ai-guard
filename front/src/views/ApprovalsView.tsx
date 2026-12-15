@@ -1,12 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CheckCircle2, Clock, Eye, ShieldAlert, ShieldCheck, User, XCircle } from "lucide-react";
 import type { HumanApiClient } from "../human-api.ts";
 import { HumanApiError, HumanSuperseded } from "../human-api.ts";
 import type { PendingApprovalItem } from "../guard-telemetry-model.ts";
 import {
+  collectDataWorkspaceOptions,
+  formatDataWorkspaceLabel,
+} from "../data-workspace-display.ts";
+import {
   formatCount,
   humanApprovalActionLabel,
   humanApprovalStatus,
+  humanApprovalSummary,
   humanGuardScopeLabel,
   stripBidiControls,
 } from "../human-display.ts";
@@ -53,6 +58,7 @@ export function ApprovalsView({
   const [inspectItem, setInspectItem] = useState<PendingApprovalItem | null>(null);
   const [reason, setReason] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [workspaceFilter, setWorkspaceFilter] = useState<string>("all");
   const abortRef = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
@@ -111,8 +117,16 @@ export function ApprovalsView({
     }
   };
 
-  const pendingItems = items.filter((i) => i.status === "pending");
-  const historyItems = items.filter((i) => i.status !== "pending");
+  const workspaceOptions = useMemo(() => collectDataWorkspaceOptions(items, locale), [items, locale]);
+  const visibleItems = useMemo(
+    () =>
+      workspaceFilter === "all"
+        ? items
+        : items.filter((i) => i.data_workspace_id === workspaceFilter),
+    [items, workspaceFilter],
+  );
+  const pendingItems = visibleItems.filter((i) => i.status === "pending");
+  const historyItems = visibleItems.filter((i) => i.status !== "pending");
 
   return (
     <div className="space-y-6" data-testid="approvals-view">
@@ -233,12 +247,57 @@ export function ApprovalsView({
         </div>
       ) : null}
 
+      {!loading && workspaceOptions.length > 0 ? (
+        <div
+          className="flex flex-wrap items-center gap-1.5"
+          data-testid="approvals-workspace-filter-bar"
+        >
+          <span className="text-xs font-medium text-[var(--ink-secondary)]">
+            {locale === "fr" ? "Workspace :" : "Workspace:"}
+          </span>
+          <button
+            type="button"
+            aria-pressed={workspaceFilter === "all"}
+            data-testid="approvals-ws-filter-all"
+            onClick={() => setWorkspaceFilter("all")}
+            className={`min-h-7 rounded-full border px-3 py-1 text-xs font-medium cursor-pointer transition-colors tabular-nums ${
+              workspaceFilter === "all"
+                ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-ink)]"
+                : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:text-[var(--ink)]"
+            }`}
+          >
+            {locale === "fr" ? `Tous (${items.length})` : `All (${items.length})`}
+          </button>
+          {workspaceOptions.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              aria-pressed={workspaceFilter === opt.id}
+              data-testid={`approvals-ws-filter-${opt.slug ?? opt.id}`}
+              onClick={() => setWorkspaceFilter(opt.id)}
+              className={`min-h-7 rounded-full border px-3 py-1 text-xs font-medium cursor-pointer transition-colors tabular-nums ${
+                workspaceFilter === opt.id
+                  ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-ink)]"
+                  : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:text-[var(--ink)]"
+              }`}
+            >
+              {opt.label} ({opt.count})
+            </button>
+          ))}
+        </div>
+      ) : null}
+
       {!loading && pendingItems.length > 0 ? (
         <div className="space-y-4">
           {pendingItems.map((item) => {
             const actionLabel = humanApprovalActionLabel(item.action_label, locale);
             const requesterLabel = humanGuardScopeLabel(item.requester_display_name, locale);
             const scopeLabel = humanGuardScopeLabel(item.target_scope_label, locale);
+            const workspaceLabel = formatDataWorkspaceLabel(
+              item.data_workspace_slug,
+              item.data_workspace_id,
+              locale,
+            );
             return (
               <Card key={item.approval_id} data-testid="approval-pending-card" className="p-5 space-y-4">
                 <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
@@ -247,10 +306,15 @@ export function ApprovalsView({
                       <Badge tone="amber" dot>
                         {humanApprovalStatus(item.status, locale)}
                       </Badge>
+                      {workspaceLabel ? (
+                        <Badge tone="indigo" data-testid="approval-workspace-badge">
+                          {workspaceLabel}
+                        </Badge>
+                      ) : null}
                       <h2 className="text-base font-semibold text-[var(--ink)]">{actionLabel}</h2>
                     </div>
                     <p data-audit-user-text="true" className="text-sm text-[var(--ink-secondary)] leading-relaxed">
-                      {stripBidiControls(item.action_summary)}
+                      {humanApprovalSummary(item.action_summary, locale)}
                     </p>
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--ink-muted)]">
                       <span className="inline-flex items-center gap-1.5">
@@ -342,11 +406,23 @@ export function ApprovalsView({
                   {historyItems.map((item) => {
                     const actionLabel = humanApprovalActionLabel(item.action_label, locale);
                     const requesterLabel = humanGuardScopeLabel(item.requester_display_name, locale);
+                    const historyWorkspaceLabel = formatDataWorkspaceLabel(
+                      item.data_workspace_slug,
+                      item.data_workspace_id,
+                      locale,
+                    );
                     return (
                       <tr key={item.approval_id}>
                         <td data-label={t("actions")}>
-                          <p className="font-medium text-[var(--ink)]">{actionLabel}</p>
-                          <p data-audit-user-text="true" className="text-xs text-[var(--ink-muted)] truncate max-w-md">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <p className="font-medium text-[var(--ink)]">{actionLabel}</p>
+                            {historyWorkspaceLabel ? (
+                              <Badge tone="indigo" data-testid="approval-history-workspace-badge">
+                                {historyWorkspaceLabel}
+                              </Badge>
+                            ) : null}
+                          </div>
+                          <p data-audit-user-text="true" className="text-xs text-[var(--ink-muted)] line-clamp-2 max-w-[220px] lg:max-w-md">
                             {stripBidiControls(item.action_summary)}
                           </p>
                         </td>
@@ -429,6 +505,16 @@ export function ApprovalsView({
             ? [
                 { label: "Approval ID", value: inspectItem.approval_id },
                 { label: "Evaluation ID", value: inspectItem.evaluation_id },
+                ...(inspectItem.data_workspace_id
+                  ? [
+                      {
+                        label: "Data Workspace ID",
+                        value: inspectItem.data_workspace_slug
+                          ? `${inspectItem.data_workspace_slug} (${inspectItem.data_workspace_id})`
+                          : inspectItem.data_workspace_id,
+                      },
+                    ]
+                  : []),
                 { label: "Policy Version", value: inspectItem.policy_version },
                 { label: "Reason Code", value: inspectItem.reason_code },
                 { label: "Intent Digest", value: inspectItem.intent_digest },

@@ -1,12 +1,49 @@
 import { expect, type Page, type Response, type Route, type TestInfo } from "@playwright/test";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 
 export const LIVE_BASE_URL = process.env.AI_GUARD_BASE_URL || "https://127.0.0.1:18444";
-export const ADMIN_USER = process.env.AI_GUARD_E2E_ADMIN_USER || "admin-ai-guard";
-export const ADMIN_PASS = process.env.AI_GUARD_E2E_ADMIN_PASS || "admin-ai-guard";
-export const STANDARD_USER = process.env.AI_GUARD_E2E_USER || "user-1";
-export const STANDARD_PASS = process.env.AI_GUARD_E2E_PASS || "user-1";
+
+function lookupQuickTestLocalAccount(username: string): string | null {
+  try {
+    let quickTestPath = resolve(process.cwd(), "..", "QUICK_TEST.local.md");
+    if (!existsSync(quickTestPath)) {
+      const commonDir = execFileSync("git", ["rev-parse", "--git-common-dir"], {
+        cwd: resolve(process.cwd(), ".."),
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      if (commonDir) {
+        quickTestPath = resolve(resolve(process.cwd(), ".."), commonDir, "..", "QUICK_TEST.local.md");
+      }
+    }
+    if (!existsSync(quickTestPath)) return null;
+    const raw = readFileSync(quickTestPath, "utf8");
+    const header = "## 2. Comptes de test — Docker Compose Local";
+    const startIdx = raw.indexOf(header);
+    if (startIdx === -1) return null;
+    const nextIdx = raw.indexOf("\n## ", startIdx + header.length);
+    const section = nextIdx === -1 ? raw.slice(startIdx) : raw.slice(startIdx, nextIdx);
+    const escaped = username.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const m = section.match(new RegExp(`\\|\\s*\`${escaped}\`\\s*\\|\\s*\`([^\`]+)\`\\s*\\|`));
+    return m?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+const localAdminPass = lookupQuickTestLocalAccount("admin-entreprise-a");
+const localUserPass = lookupQuickTestLocalAccount("user1");
+
+export const ADMIN_USER =
+  process.env.AI_GUARD_E2E_ADMIN_USER || (localAdminPass ? "admin-entreprise-a" : "admin-ai-guard");
+export const ADMIN_PASS =
+  process.env.AI_GUARD_E2E_ADMIN_PASS || localAdminPass || "admin-ai-guard";
+export const STANDARD_USER =
+  process.env.AI_GUARD_E2E_USER || (localUserPass ? "user1" : "user-1");
+export const STANDARD_PASS =
+  process.env.AI_GUARD_E2E_PASS || localUserPass || "user-1";
 
 export const BANNED_FACADE_PATTERNS: readonly RegExp[] = [
   /\bowned_sources\b/,
@@ -152,10 +189,10 @@ export async function attachPageWatchdog(page: Page): Promise<PageWatchdog> {
       });
       cspViolations.push(...runtime.csp);
 
+      expect(unexpectedHttpErrors, "Zero unexpected HTTP 404/5xx errors").toEqual([]);
       expect(consoleErrors, "Zero JS console errors").toEqual([]);
       expect(pageErrors, "Zero uncaught page errors").toEqual([]);
       expect(cspViolations, "Zero CSP violations").toEqual([]);
-      expect(unexpectedHttpErrors, "Zero unexpected HTTP 404/5xx errors").toEqual([]);
       expect(runtime.localLen, "Zero secrets/tokens in localStorage").toBe(0);
       expect(runtime.sessionLen, "Zero secrets/tokens in sessionStorage").toBe(0);
 
@@ -338,11 +375,11 @@ export async function loginViaOidc(
   );
 
   // If multiple workspaces are offered, explicitly enter the requested workspace
-  const targetEnter = page.getByTestId(`context-enter-${preferredMode}`);
+  const targetEnter = page.getByTestId(`context-enter-${preferredMode}`).first();
   if (await targetEnter.isVisible({ timeout: 2_000 }).catch(() => false)) {
     await targetEnter.click();
   } else {
-    const fallbackPersonal = page.getByTestId("context-enter-personal");
+    const fallbackPersonal = page.getByTestId("context-enter-personal").first();
     if (await fallbackPersonal.isVisible({ timeout: 1_000 }).catch(() => false)) {
       await fallbackPersonal.click();
     }
@@ -359,8 +396,9 @@ export async function loginViaLocalToken(
   page: Page,
   token: string,
   preferredMode: "administration" | "personal" = "administration",
+  baseUrl: string = LIVE_BASE_URL,
 ): Promise<void> {
-  await page.goto(LIVE_BASE_URL, { waitUntil: "domcontentloaded" });
+  await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
   const tokenInput = page.getByTestId("login-token-input");
   if (!(await tokenInput.isVisible({ timeout: 2_000 }).catch(() => false))) {
     const localToggle = page.getByTestId("login-local-toggle");
@@ -376,7 +414,7 @@ export async function loginViaLocalToken(
     '[data-testid="header-identity-trigger"], [data-testid="context-enter-administration"], [data-testid="context-enter-personal"]',
     { timeout: 20_000 },
   );
-  const targetEnter = page.getByTestId(`context-enter-${preferredMode}`);
+  const targetEnter = page.getByTestId(`context-enter-${preferredMode}`).first();
   if (await targetEnter.isVisible({ timeout: 2_000 }).catch(() => false)) {
     await targetEnter.click();
   }

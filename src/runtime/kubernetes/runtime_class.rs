@@ -206,7 +206,9 @@ fn j05_pod_label(key: &str) -> WorkerV2PodLabel<'static> {
         | "controller-uid"
         | "batch.kubernetes.io/controller-uid"
         | "ai-guard.ovpt.io/mission-id" => WorkerV2PodLabel::DynamicPresent,
-        "ai-guard.ovpt.io/resumed-from-operation-id" => WorkerV2PodLabel::DynamicOptional,
+        "ai-guard.ovpt.io/resumed-from-operation-id" | "ovpt.io/data-workspace-id" => {
+            WorkerV2PodLabel::DynamicOptional
+        }
         _ => WorkerV2PodLabel::Absent,
     }
 }
@@ -341,7 +343,9 @@ fn pod_selector_covers_j05(selector: Option<&Value>) -> bool {
 /// policy with explicit `to` peers and `ports` such as the pinned AIFM C12
 /// mTLS endpoint), and that NO active `NetworkPolicy` covering `worker-v2*`
 /// pods opens wildcard egress (`egress: [{}]`, missing `to`/`ports`,
-/// `0.0.0.0/0`, `::/0`, or unconstrained `namespaceSelector: {}`).
+/// `0.0.0.0/0`, `::/0`, an `ipBlock` wider than `/24` (IPv4) or `/64` (IPv6),
+/// or unconstrained `namespaceSelector: {}`) and NO policy covering `worker-v2*`
+/// pods allows a public `ipBlock` (OPUS-031).
 pub(crate) async fn verify_worker_v2_egress_network_policy(
     transport: &Transport,
     namespace: &str,
@@ -417,6 +421,13 @@ pub(crate) fn parse_worker_v2_egress_network_policy(
                 "namespace {namespace} has an overly permissive wildcard egress NetworkPolicy covering {profile_name}"
             )));
         }
+        // OPUS-031: a worker-v2* Pod reaches only private cluster addresses (C12, mediator).
+        // A public ipBlock would bypass permits, revocation, kill-switch and anti-SSRF.
+        if may_match_profile && network_policy_has_public_ip_block(item.pointer("/spec/egress")) {
+            return Err(RuntimeClassCheckFailure::NotQualified(format!(
+                "namespace {namespace} lets {profile_name} pods reach a public ipBlock directly"
+            )));
+        }
         if explicit_egress_type && covers_profile {
             has_qualified_egress_policy = true;
         }
@@ -428,6 +439,38 @@ pub(crate) fn parse_worker_v2_egress_network_policy(
         )));
     }
     Ok(())
+}
+
+/// OPUS-031: true when the CIDR lies entirely inside RFC 1918 or ULA (`fc00::/7`).
+fn cidr_is_private_cluster_range(raw: &str) -> bool {
+    const PRIVATE: [(IpAddr, u8); 4] = [
+        (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8),
+        (IpAddr::V4(Ipv4Addr::new(172, 16, 0, 0)), 12),
+        (IpAddr::V4(Ipv4Addr::new(192, 168, 0, 0)), 16),
+        (IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)), 7),
+    ];
+    parse_cidr_strict(raw).is_some_and(|(addr, len)| {
+        PRIVATE
+            .iter()
+            .any(|&(net, plen)| len >= plen && cidrs_overlap((addr, len), (net, plen)))
+    })
+}
+
+fn network_policy_has_public_ip_block(egress: Option<&Value>) -> bool {
+    let rules = egress
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    rules.iter().any(|rule| {
+        let peers = rule
+            .get("to")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        peers.iter().any(|peer| {
+            peer.pointer("/ipBlock/cidr")
+                .and_then(Value::as_str)
+                .is_some_and(|cidr| !cidr_is_private_cluster_range(cidr))
+        })
+    })
 }
 
 enum WorkerV2PodLabel<'a> {
@@ -455,7 +498,9 @@ fn worker_v2_pod_label<'a>(
         | "controller-uid"
         | "batch.kubernetes.io/controller-uid"
         | "ai-guard.ovpt.io/mission-id" => WorkerV2PodLabel::DynamicPresent,
-        "ai-guard.ovpt.io/resumed-from-operation-id" => WorkerV2PodLabel::DynamicOptional,
+        "ai-guard.ovpt.io/resumed-from-operation-id" | "ovpt.io/data-workspace-id" => {
+            WorkerV2PodLabel::DynamicOptional
+        }
         _ => WorkerV2PodLabel::Absent,
     }
 }
@@ -646,9 +691,11 @@ fn cidr_is_wildcard_or_forbidden(raw: &str) -> bool {
     let Some((addr, prefix_len)) = parse_cidr_strict(raw) else {
         return true;
     };
+    // A closed allowlist pins endpoints: at most a /24 (IPv4) or a /64 (IPv6),
+    // never a private /8, a cluster Service CIDR or a site-wide ULA prefix.
     match addr {
         IpAddr::V4(_) => {
-            if prefix_len < 8 {
+            if prefix_len < 24 {
                 return true;
             }
             const FORBIDDEN_V4: [(Ipv4Addr, u8); 6] = [
@@ -664,7 +711,7 @@ fn cidr_is_wildcard_or_forbidden(raw: &str) -> bool {
                 .any(|&(net, len)| cidrs_overlap((addr, prefix_len), (IpAddr::V4(net), len)))
         }
         IpAddr::V6(_) => {
-            if prefix_len < 32 {
+            if prefix_len < 64 {
                 return true;
             }
             const FORBIDDEN_V6: [(Ipv6Addr, u8); 7] = [
@@ -764,7 +811,7 @@ fn network_policy_port_is_wildcard(port: &Value) -> bool {
     false
 }
 
-fn network_policy_has_wildcard_egress(egress: Option<&Value>) -> bool {
+pub(crate) fn network_policy_has_wildcard_egress(egress: Option<&Value>) -> bool {
     let rules = match egress {
         None | Some(Value::Null) => return false,
         Some(Value::Array(rules)) => rules,
@@ -1199,7 +1246,7 @@ mod tests {
                         "podSelector": { "matchLabels": { "ai-guard.ovpt.io/profile": "worker-v2" } },
                         "policyTypes": ["Egress"],
                         "egress": [{
-                            "to": [{ "ipBlock": { "cidr": "fd12:3456:789a::/48" } }],
+                            "to": [{ "ipBlock": { "cidr": "fd12:3456:789a::/64" } }],
                             "ports": [{ "protocol": "TCP", "port": 8443, "endPort": 8444 }]
                         }]
                     }
@@ -1296,6 +1343,194 @@ mod tests {
         });
         assert!(
             parse_deny_all_egress_network_policy("aifm-recette", &unrelated_egress_only).is_ok()
+        );
+    }
+
+    #[test]
+    fn opus_108_worker_v2_refuses_wide_ip_block_as_closed_egress() {
+        let policies = |cidr: &str| {
+            json!({
+                "apiVersion": "networking.k8s.io/v1",
+                "kind": "NetworkPolicyList",
+                "items": [{
+                    "metadata": { "name": "allow-internal-services", "namespace": "aifm-recette" },
+                    "spec": {
+                        "podSelector": { "matchLabels": { "ai-guard.ovpt.io/profile": "worker-v2" } },
+                        "policyTypes": ["Egress"],
+                        "egress": [{
+                            "to": [{ "ipBlock": { "cidr": cidr } }],
+                            "ports": [{ "protocol": "TCP", "port": 443 }]
+                        }]
+                    }
+                }]
+            })
+        };
+        for wide in [
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "100.64.0.0/16",
+            "10.96.0.0/12",
+            "11.0.0.0/8",
+            "fd00::/32",
+            "fd12:3456:789a::/48",
+        ] {
+            assert!(
+                matches!(
+                    parse_worker_v2_egress_network_policy(
+                        "aifm-recette",
+                        "worker-v2",
+                        "c12-only",
+                        &policies(wide)
+                    ),
+                    Err(RuntimeClassCheckFailure::NotQualified(_))
+                ),
+                "wide ipBlock {wide} must not qualify as closed worker-v2 egress"
+            );
+        }
+        for pinned in ["10.96.12.10/32", "10.96.12.0/24", "fd12:3456:789a::/64"] {
+            assert!(
+                parse_worker_v2_egress_network_policy(
+                    "aifm-recette",
+                    "worker-v2",
+                    "c12-only",
+                    &policies(pinned)
+                )
+                .is_ok(),
+                "pinned ipBlock {pinned} must stay qualified"
+            );
+        }
+    }
+
+    /// OPUS-004 (annexe, M54) : un wildcard ciblant `ovpt.io/data-workspace-id`, posé sur les
+    /// Pods par job.rs, doit être vu comme pouvant couvrir le Pod (fail-closed).
+    #[test]
+    fn opus_004_data_workspace_label_wildcard_fails_closed() {
+        let list = json!({
+            "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicyList",
+            "items": [
+                { "metadata": { "name": "default-deny-egress", "namespace": "ai-guard" },
+                  "spec": { "podSelector": {}, "policyTypes": ["Egress"], "egress": [] } },
+                { "metadata": { "name": "dws-open", "namespace": "ai-guard" },
+                  "spec": { "podSelector": { "matchLabels": {
+                      "ovpt.io/data-workspace-id": "7f1c1f8e-2a51-4a8e-9d55-0c6f1d1e2b3a" } },
+                    "policyTypes": ["Egress"], "egress": [{}] } }
+            ]
+        });
+        assert!(matches!(
+            parse_worker_v2_egress_network_policy("ai-guard", "worker-v2", "c12-only", &list),
+            Err(RuntimeClassCheckFailure::NotQualified(_))
+        ));
+        assert!(matches!(
+            parse_deny_all_egress_network_policy("ai-guard", &list),
+            Err(RuntimeClassCheckFailure::NotQualified(_))
+        ));
+    }
+
+    /// OPUS-004 : le composant homelab qualifie les 3 profils worker-v2 à côté de la baseline Ops
+    /// (copie JSON de ovtp-ops k8s/keycloak/base/app-networkpolicies.yaml:17-75), seulement si
+    /// cette baseline exclut `ai-guard.ovpt.io/egress-mode`.
+    #[test]
+    fn opus_004_homelab_worker_v2_component_qualifies_next_to_ops_baseline() {
+        let raw = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/deploy/kubernetes/homelab/components/aifm-worker-v2-egress/networkpolicies.yaml"
+        ))
+        .expect("composant aifm-worker-v2-egress absent");
+        let body: String = raw
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let component: Value = serde_json::from_str(&body).expect("manifeste JSON");
+        let baseline = |exclude: bool| {
+            let mut exprs =
+                vec![json!({ "key": "app", "operator": "NotIn", "values": ["gateway"] })];
+            if exclude {
+                exprs.push(
+                    json!({ "key": "ai-guard.ovpt.io/egress-mode", "operator": "DoesNotExist" }),
+                );
+            }
+            json!({ "metadata": { "name": "ovtp-app-baseline", "namespace": "ai-guard" },
+                    "spec": { "podSelector": { "matchExpressions": exprs },
+                              "policyTypes": ["Ingress", "Egress"],
+                              "egress": [ { "to": [ { "podSelector": {} } ] },
+                                          { "to": [ { "ipBlock": { "cidr": "0.0.0.0/0" } } ],
+                                            "ports": [ { "protocol": "TCP", "port": 443 } ] } ] } })
+        };
+        for exclude in [false, true] {
+            let mut items = component["items"].as_array().expect("List").clone();
+            items.push(baseline(exclude));
+            let list = json!({ "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicyList", "items": items });
+            for (profile, mode) in [
+                ("worker-v2", "c12-only"),
+                ("worker-v2-j05", "c12-only"),
+                ("worker-v2-web", "c12-and-web-permits"),
+            ] {
+                let res = parse_worker_v2_egress_network_policy("ai-guard", profile, mode, &list);
+                assert_eq!(
+                    res.is_ok(),
+                    exclude,
+                    "{profile} exclusion={exclude}: {res:?}"
+                );
+            }
+        }
+    }
+
+    /// OPUS-031 : un Pod worker-v2-web ne doit joindre aucune IP publique en direct,
+    /// sinon permits, révocation, kill-switch WorkerEgress et anti-SSRF sont contournés.
+    #[test]
+    fn opus_031_worker_v2_web_refuses_direct_public_ip_block() {
+        let web_policies = |cidr: &str| {
+            json!({
+                "apiVersion": "networking.k8s.io/v1",
+                "kind": "NetworkPolicyList",
+                "items": [
+                    {
+                        "metadata": { "name": "default-deny-egress", "namespace": "aifm-recette" },
+                        "spec": { "podSelector": {}, "policyTypes": ["Egress"], "egress": [] }
+                    },
+                    {
+                        "metadata": { "name": "worker-v2-web-direct", "namespace": "aifm-recette" },
+                        "spec": {
+                            "podSelector": { "matchLabels": { "ai-guard.ovpt.io/egress-mode": "c12-and-web-permits" } },
+                            "policyTypes": ["Egress"],
+                            "egress": [{
+                                "to": [{ "ipBlock": { "cidr": cidr } }],
+                                "ports": [{ "protocol": "TCP", "port": 443 }]
+                            }]
+                        }
+                    }
+                ]
+            })
+        };
+        for cidr in [
+            "93.184.216.0/24",
+            "93.184.216.34/32",
+            "2606:2800:220:1::/64",
+        ] {
+            assert!(
+                matches!(
+                    parse_worker_v2_egress_network_policy(
+                        "aifm-recette",
+                        "worker-v2-web",
+                        "c12-and-web-permits",
+                        &web_policies(cidr)
+                    ),
+                    Err(RuntimeClassCheckFailure::NotQualified(_))
+                ),
+                "public ipBlock {cidr} must not qualify worker-v2-web egress"
+            );
+        }
+        // Témoin positif : un C12 privé épinglé /32 reste qualifié.
+        assert!(
+            parse_worker_v2_egress_network_policy(
+                "aifm-recette",
+                "worker-v2-web",
+                "c12-and-web-permits",
+                &web_policies("10.96.12.10/32")
+            )
+            .is_ok()
         );
     }
 }

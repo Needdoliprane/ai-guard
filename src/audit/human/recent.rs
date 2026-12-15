@@ -118,10 +118,18 @@ impl Store {
         }
         // Same selection as `human_events`, read downwards. The differential
         // test in tests/human_recent_events.rs keeps both in agreement.
-        let sql = format!(
-            "SELECT e.seq,e.payload,e.received_at,r.resource_kind,r.resource_id FROM events e JOIN identity_resources r ON {EVENT_RESOURCE_MATCH} WHERE e.seq<=:upper AND e.kind NOT GLOB 'control.identity.*' AND r.active=1 AND json_extract(r.payload_json,'$.organization_scope')=:organization AND (:resource_kind IS NULL OR r.resource_kind=:resource_kind) AND (:resource_id IS NULL OR r.resource_id=:resource_id) AND {} ORDER BY e.seq DESC LIMIT :limit",
-            predicates.join(" AND ")
-        );
+        let include_guard_v1 = admin_reads_unregistered_guard_v1(&current, filter);
+        let sql = if include_guard_v1 {
+            format!(
+                "SELECT e.seq,e.payload,e.received_at,COALESCE(r.resource_kind,CASE WHEN e.agent_id IS NOT NULL THEN 'agent' ELSE 'project' END),COALESCE(r.resource_id,COALESCE(e.agent_id,e.project_id,json_extract(e.payload,'$.data.target_scope'),json_extract(e.payload,'$.data.subject_key'),e.id)) FROM events e LEFT JOIN identity_resources r ON {EVENT_RESOURCE_MATCH} WHERE e.seq<=:upper AND e.kind NOT GLOB 'control.identity.*' AND ((r.resource_key IS NOT NULL AND r.active=1 AND json_extract(r.payload_json,'$.organization_scope')=:organization AND (:resource_kind IS NULL OR r.resource_kind=:resource_kind) AND (:resource_id IS NULL OR r.resource_id=:resource_id) AND {}) OR (r.resource_key IS NULL AND {GUARD_V1_ADMIN_JOURNAL_KINDS_SQL} AND :principal IS NOT NULL)) ORDER BY e.seq DESC LIMIT :limit",
+                predicates.join(" AND ")
+            )
+        } else {
+            format!(
+                "SELECT e.seq,e.payload,e.received_at,r.resource_kind,r.resource_id FROM events e JOIN identity_resources r ON {EVENT_RESOURCE_MATCH} WHERE e.seq<=:upper AND e.kind NOT GLOB 'control.identity.*' AND r.active=1 AND json_extract(r.payload_json,'$.organization_scope')=:organization AND (:resource_kind IS NULL OR r.resource_kind=:resource_kind) AND (:resource_id IS NULL OR r.resource_id=:resource_id) AND {} ORDER BY e.seq DESC LIMIT :limit",
+                predicates.join(" AND ")
+            )
+        };
         let key = current.principal().key()?;
         let kind = filter
             .resource
@@ -172,6 +180,16 @@ impl Store {
                 };
                 let resource_display_name = Some(format_resource_display_name(&resource));
                 let actor_display_name = event_actor_display_name(tx, &event);
+                let data_workspace_id = event
+                    .data
+                    .get("data_workspace_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                let data_workspace_slug = event
+                    .data
+                    .get("data_workspace_slug")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
                 let mut item = HumanEventItemV1 {
                     metadata: HumanEventMetadataV1 {
                         id: event.id,
@@ -184,6 +202,8 @@ impl Store {
                         resource,
                         actor_display_name,
                         resource_display_name,
+                        data_workspace_id,
+                        data_workspace_slug,
                         decision: event
                             .decision
                             .as_ref()

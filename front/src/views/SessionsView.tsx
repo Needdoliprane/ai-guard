@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   Cpu,
+  ExternalLink,
   Eye,
   Link2,
   MessageSquare,
@@ -35,6 +36,16 @@ import {
   formatWorkspaceResourcesSummary,
   type PersistentWorkspaceRecordV1,
 } from "../persistent-workspaces-model.ts";
+import type {
+  EphemeralSandboxListResponseV1,
+  EphemeralSandboxViewV1,
+} from "../ephemeral-sandboxes-model.ts";
+import { EphemeralSandboxesPanel } from "../components/EphemeralSandboxesPanel.tsx";
+import {
+  collectDataWorkspaceOptions,
+  formatDataWorkspaceLabel,
+  type DataWorkspaceOption,
+} from "../data-workspace-display.ts";
 import { can } from "../access-model.ts";
 import {
   SESSION_PREPARE_TTL_MS,
@@ -115,7 +126,7 @@ function persistentWorkspaceStateLabel(state: PersistentWorkspaceRecordV1["state
     RUNNING: { fr: "Actif", en: "Running" },
     PAUSED: { fr: "En veille", en: "Paused" },
     STOPPED: { fr: "Arrêté", en: "Stopped" },
-    KILLED: { fr: "Révoqué (Kill-Switch)", en: "Killed" },
+    KILLED: { fr: "Révoqué (arrêt d’urgence)", en: "Emergency stopped" },
     ERROR: { fr: "Erreur", en: "Error" },
   };
   return labels[state][locale];
@@ -138,6 +149,7 @@ export function SessionsView({
   autoOpenWizard = false,
   onClearAutoOpenWizard,
   onSwitchContexts,
+  onNavigate,
 }: {
   api: HumanApiClient;
   context: HumanContext;
@@ -147,6 +159,7 @@ export function SessionsView({
   autoOpenWizard?: boolean;
   onClearAutoOpenWizard?: () => void;
   onSwitchContexts?: () => void;
+  onNavigate?: (view: string) => void;
 }) {
   const { t, locale } = useI18n();
   const toast = useToast();
@@ -164,6 +177,7 @@ export function SessionsView({
   const [psDrafts, setPsDrafts] = useState<Map<string, { text: string }>>(() => new Map());
   const psDraft = psSelectedId ? psDrafts.get(psSelectedId) : undefined;
   const psCmdDraft = psDraft?.text ?? "";
+  const [psCmdError, setPsCmdError] = useState<{ sessionId: string; message: string } | null>(null);
   const [psBusyId, setPsBusyId] = useState<string | null>(null);
   const [psLastExec, setPsLastExec] = useState<PersistentSessionExecResultV1 | null>(null);
   const [psLastCheckpoint, setPsLastCheckpoint] = useState<PersistentSessionCheckpointReceiptV1 | null>(null);
@@ -187,6 +201,25 @@ export function SessionsView({
   const [wsKillTarget, setWsKillTarget] = useState<PersistentWorkspaceRecordV1 | null>(null);
   const [wsKillReason, setWsKillReason] = useState("");
   const [wsKillRemoveVolume, setWsKillRemoveVolume] = useState(false);
+  const [wsInspectTarget, setWsInspectTarget] = useState<PersistentWorkspaceRecordV1 | null>(null);
+  const [wsDataWorkspaceFilter, setWsDataWorkspaceFilter] = useState<string>("all");
+  const [dwsKillTarget, setDwsKillTarget] = useState<DataWorkspaceOption | null>(null);
+  const [dwsKillReason, setDwsKillReason] = useState("");
+  const [dwsKillRemoveVolumes, setDwsKillRemoveVolumes] = useState(false);
+  const [dwsKillBusy, setDwsKillBusy] = useState(false);
+
+  // Mode 2 Ephemeral Sandboxes & Isolation Proofs state
+  const [ephemeralSandboxes, setEphemeralSandboxes] = useState<EphemeralSandboxListResponseV1 | null>(null);
+  const [ephReadFailed, setEphReadFailed] = useState(false);
+  const [ephBusyIds, setEphBusyIds] = useState<Set<string>>(() => new Set());
+  function setEphemeralBusy(id: string, busy: boolean) {
+    setEphBusyIds((current) => {
+      const next = new Set(current);
+      if (busy) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }
 
   // Targets & Nominative Launch Journey state
   const [targets, setTargets] = useState<SessionLaunchTarget[]>([]);
@@ -207,15 +240,20 @@ export function SessionsView({
   const [sessions, setSessions] = useState<HumanResource[]>([]);
   const [workers, setWorkers] = useState<HumanWorker[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(true);
+  const [sessionsLoadError, setSessionsLoadError] = useState<string | null>(null);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [loadedConversation, setConversation] = useState<SessionConversationViewV1 | null>(null);
   const conversation = loadedConversation?.session_id === selectedSessionId ? loadedConversation : null;
   const [conversationRevision, refreshConversation] = useState(0);
   const [convLoading, setConvLoading] = useState(false);
   const [convError, setConvError] = useState<string | null>(null);
-  const [instruction, setInstruction] = useState<{ sessionId: string; epoch: number; text: string } | null>(null);
-  const draft = instruction?.sessionId === selectedSessionId && instruction.epoch === conversation?.input_epoch
-    ? instruction.text : "";
+  const [instructionDrafts, setInstructionDrafts] = useState<Map<string, { text: string }>>(() => new Map());
+  const draftKey =
+    conversation && selectedSessionId === conversation.session_id
+      ? `${conversation.session_id}:${conversation.input_epoch}`
+      : null;
+  const currentInstruction = draftKey ? instructionDrafts.get(draftKey) : undefined;
+  const draft = currentInstruction?.text ?? "";
   const [sendingMsg, setSendingMsg] = useState(false);
   const pendingMessages = useRef(new Map<string, SessionMessageJourney>());
   const [lastReceipt, setLastReceipt] = useState<SessionMessageReceipt | null>(null);
@@ -225,6 +263,13 @@ export function SessionsView({
   const [stopping, setStopping] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
+  // UX-13: Stale-while-revalidate flag so background refreshes after exec/checkpoint
+  // never flash already-rendered sibling panels ("Nouvelle session IA", "Canal de consignes")
+  // back into "Chargement...".
+  const hasLoadedOnceRef = useRef(false);
+  useEffect(() => {
+    hasLoadedOnceRef.current = false;
+  }, [context.id]);
 
   useEffect(() => {
     if (autoOpenWizard && persistentEnabled && offers.prepare) {
@@ -252,24 +297,37 @@ export function SessionsView({
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
-    setSessionsLoading(true);
-    if (offers.prepare && context.mode === "personal") setTargetsLoading(true);
-    if (persistentEnabled) setPsLoading(true);
+    if (!hasLoadedOnceRef.current) {
+      setSessionsLoading(true);
+      if (offers.prepare && context.mode === "personal") setTargetsLoading(true);
+      if (persistentEnabled) setPsLoading(true);
+    }
 
-    const [targetsRes, resourcesRes, workersRes, psRes, wsRes] = await Promise.allSettled([
+    const workspacesEnabled = capabilities?.features.aifm_mode2_enabled !== false;
+    setSessionsLoadError(null);
+    const [targetsRes, resourcesRes, workersRes, psRes, wsRes, ephRes] = await Promise.allSettled([
       offers.prepare && context.mode === "personal"
         ? api.sessionTargets(null, controller.signal)
         : Promise.resolve(null),
       api.resources(null, controller.signal, 50),
       canWorkers ? api.workers(null, controller.signal, 50) : Promise.resolve(null),
       persistentEnabled ? api.persistentSessions(controller.signal) : Promise.resolve(null),
-      api.listPersistentWorkspaces(controller.signal),
+      workspacesEnabled && typeof api.listPersistentWorkspaces === "function"
+        ? api.listPersistentWorkspaces(controller.signal)
+        : Promise.resolve([]),
+      workspacesEnabled && typeof api.listEphemeralSandboxes === "function"
+        ? api.listEphemeralSandboxes(controller.signal)
+        : Promise.resolve(null),
     ]);
 
     if (controller.signal.aborted) return;
 
+    let firstSessionErr: string | null = null;
     if (targetsRes.status === "fulfilled" && targetsRes.value) {
       setTargets(targetsRes.value.items);
+    } else if (targetsRes.status === "rejected" && !(targetsRes.reason instanceof HumanSuperseded)) {
+      setTargets([]);
+      firstSessionErr ??= targetsRes.reason instanceof Error ? targetsRes.reason.message : t("unavailable");
     }
     if (resourcesRes.status === "fulfilled" && resourcesRes.value) {
       const onlySessions = resourcesRes.value.items.filter((r) => r.resource.kind === "session");
@@ -279,10 +337,17 @@ export function SessionsView({
           ? prev
           : onlySessions[0]?.resource.resource_id ?? prev,
       );
+    } else if (resourcesRes.status === "rejected" && !(resourcesRes.reason instanceof HumanSuperseded)) {
+      setSessions([]);
+      firstSessionErr ??= resourcesRes.reason instanceof Error ? resourcesRes.reason.message : t("unavailable");
     }
     if (workersRes.status === "fulfilled" && workersRes.value) {
       setWorkers(workersRes.value.items);
+    } else if (workersRes.status === "rejected" && !(workersRes.reason instanceof HumanSuperseded)) {
+      setWorkers([]);
+      firstSessionErr ??= workersRes.reason instanceof Error ? workersRes.reason.message : t("unavailable");
     }
+    setSessionsLoadError(firstSessionErr);
     if (psRes.status === "fulfilled" && psRes.value) {
       const rows = psRes.value;
       setPsReadFailed(false);
@@ -315,24 +380,60 @@ export function SessionsView({
       setPsLastCheckpoint(null);
     }
     if (wsRes.status === "fulfilled" && wsRes.value) {
-      setUnleashWorkspaces(wsRes.value);
+      const wsRows = wsRes.value;
+      setUnleashWorkspaces(wsRows);
       setWsReadFailed(false);
+      setWsInspectTarget((current) =>
+        current ? wsRows.find((row) => row.workspace_id === current.workspace_id) ?? null : null,
+      );
     } else if (wsRes.status === "rejected" && !(wsRes.reason instanceof HumanSuperseded)) {
       setWsReadFailed(true);
       setWsKillTarget(null);
+      setWsInspectTarget(null);
       if (!(wsRes.reason instanceof HumanApiError && wsRes.reason.status >= 500)) {
         setUnleashWorkspaces([]);
       }
     }
+    if (ephRes.status === "fulfilled") {
+      setEphemeralSandboxes(ephRes.value);
+      setEphReadFailed(false);
+    } else if (ephRes.status === "rejected" && !(ephRes.reason instanceof HumanSuperseded)) {
+      setEphReadFailed(true);
+      setEphemeralSandboxes(null);
+    }
+    hasLoadedOnceRef.current = true;
     setTargetsLoading(false);
     setSessionsLoading(false);
     setPsLoading(false);
-  }, [api, canWorkers, context.mode, offers.prepare, persistentEnabled]);
+  }, [api, canWorkers, capabilities?.features.aifm_mode2_enabled, context.mode, offers.prepare, persistentEnabled, t]);
 
   useEffect(() => {
     void loadTargetsAndSessions();
     return () => abortRef.current?.abort();
   }, [loadTargetsAndSessions, refreshSignal]);
+
+  const handleEphemeralSandboxKill = async (sandbox: EphemeralSandboxViewV1, reason: string) => {
+    setEphemeralBusy(sandbox.operation_id, true);
+    try {
+      const receipt = await api.killEphemeralSandbox(sandbox.operation_id, reason);
+      if (receipt.display_status === "DESTROYED") {
+        toast.success(locale === "fr" ? "Destruction de la sandbox confirmée" : "Sandbox destruction confirmed");
+      } else {
+        toast.info(locale === "fr" ? "Arrêt demandé, destruction à confirmer" : "Stop requested, awaiting cleanup");
+      }
+      await loadTargetsAndSessions();
+    } catch (err) {
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : locale === "fr"
+            ? "Impossible d’arrêter la sandbox éphémère."
+            : "Could not stop ephemeral sandbox.",
+      );
+    } finally {
+      setEphemeralBusy(sandbox.operation_id, false);
+    }
+  };
 
   const handleWorkspacePause = async (ws: PersistentWorkspaceRecordV1) => {
     if (wsReadFailed || wsBusyIds.has(ws.workspace_id)) return;
@@ -375,8 +476,8 @@ export function SessionsView({
       );
       toast.success(
         locale === "fr"
-          ? `Kill-Switch activé sur « ${target.label} » (${resp.ui_sessions_revoked} session(s) UI révoquée(s)).`
-          : `Kill-Switch activated on "${target.label}" (${resp.ui_sessions_revoked} UI session(s) revoked).`,
+          ? `Arrêt d’urgence activé sur « ${target.label} » (${resp.ui_sessions_revoked} session(s) UI révoquée(s)).`
+          : `Emergency stop activated on "${target.label}" (${resp.ui_sessions_revoked} UI session(s) revoked).`,
       );
       setWsKillTarget(null);
       setWsKillReason("");
@@ -390,6 +491,36 @@ export function SessionsView({
       }
     } finally {
       setWorkspaceBusy(target.workspace_id, false);
+    }
+  };
+
+  const handleDataWorkspaceKillConfirm = async () => {
+    if (!dwsKillTarget || dwsKillBusy) return;
+    const target = dwsKillTarget;
+    setDwsKillBusy(true);
+    try {
+      const resp = await api.killDataWorkspace(
+        target.id,
+        dwsKillReason || "dashboard_data_workspace_kill_switch",
+        dwsKillRemoveVolumes,
+      );
+      toast.success(
+        locale === "fr"
+          ? `Arrêt d’urgence activé sur « ${target.label} » (${resp.killed_persistent_workspace_ids.length} atelier(s), ${resp.revoked_mission_ids.length} run(s), ${resp.ui_sessions_revoked} session(s) UI révoquée(s)).`
+          : `Emergency stop activated on "${target.label}" (${resp.killed_persistent_workspace_ids.length} workspace(s), ${resp.revoked_mission_ids.length} run(s), ${resp.ui_sessions_revoked} UI session(s) revoked).`,
+      );
+      setDwsKillTarget(null);
+      setDwsKillReason("");
+      setDwsKillRemoveVolumes(false);
+      await loadTargetsAndSessions();
+    } catch (err) {
+      if (!(err instanceof HumanSuperseded)) {
+        setDwsKillTarget(null);
+        toast.error(err instanceof Error ? err.message : String(err));
+        await loadTargetsAndSessions();
+      }
+    } finally {
+      setDwsKillBusy(false);
     }
   };
 
@@ -453,20 +584,19 @@ export function SessionsView({
   const handlePsExec = async (record: PersistentSessionRecordV1) => {
     if (!psDraft || psSelectedId !== record.session_id || psBusyId) return;
     const argv = tokenizeStructuredArgv(psCmdDraft);
+    // Input mistakes stay next to the field (cleared on edit) instead of a sticky error toast.
     if (!argv) {
-      toast.error(
-        locale === "fr"
-          ? "Fermez les guillemets de la commande."
-          : "Close the unmatched quote in the command.",
-      );
+      setPsCmdError({
+        sessionId: record.session_id,
+        message: locale === "fr" ? "Fermez les guillemets de la commande." : "Close the unmatched quote in the command.",
+      });
       return;
     }
     if (!argv[0]?.trim()) {
-      toast.error(
-        locale === "fr"
-          ? "Indiquez le programme à exécuter."
-          : "Enter a program to run.",
-      );
+      setPsCmdError({
+        sessionId: record.session_id,
+        message: locale === "fr" ? "Indiquez le programme à exécuter." : "Enter a program to run.",
+      });
       return;
     }
     setPsBusyId(record.session_id);
@@ -585,7 +715,7 @@ export function SessionsView({
       setLaunchReceipt(receipt);
       setSelectedSessionId(receipt.session_id);
       toast.success(locale === "fr" ? "Session lancée et auditée." : "Session launched and audited.");
-      void loadTargetsAndSessions();
+      await loadTargetsAndSessions();
     } catch (err) {
       const msg = err instanceof Error ? err.message : t("unavailable");
       setLaunchError(msg);
@@ -596,12 +726,14 @@ export function SessionsView({
   };
 
   const handleSendMessage = async () => {
-    if (!conversation || conversation.status !== "active" || sendingMsg) return;
+    if (!conversation || conversation.status !== "active" || sendingMsg || !draftKey) return;
     const problem = messageContentProblem(draft);
     if (problem) {
       toast.error(humanContentProblem(problem, locale));
       return;
     }
+    const sentKey = draftKey;
+    const sentEntry = currentInstruction;
     const intent = JSON.stringify([conversation.session_id, conversation.input_epoch, draft]);
     const messageJourney = pendingMessages.current.get(intent) ?? new SessionMessageJourney();
     if (messageJourney.sending) return;
@@ -625,7 +757,12 @@ export function SessionsView({
         return;
       }
       setLastReceipt(messageJourney.receipt);
-      setInstruction(current => current === instruction ? null : current);
+      setInstructionDrafts((current) => {
+        if (current.get(sentKey) !== sentEntry) return current;
+        const next = new Map(current);
+        next.delete(sentKey);
+        return next;
+      });
       toast.success(locale === "fr" ? "Consigne enregistrée dans l’audit." : "Instruction recorded in audit.");
       refreshConversation(n => n + 1);
     } catch (err) {
@@ -643,7 +780,7 @@ export function SessionsView({
       await api.sessionStop(stopTarget.sessionId, crypto.randomUUID());
       toast.success(t("stopSent"));
       setStopTarget(null);
-      void loadTargetsAndSessions();
+      await loadTargetsAndSessions();
       if (selectedSessionId === stopTarget.sessionId) refreshConversation(n => n + 1);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("unavailable"));
@@ -700,6 +837,277 @@ export function SessionsView({
         ) : null}
       </div>
 
+      {sessionsLoadError ? (
+        <div
+          role="alert"
+          data-testid="sessions-load-error"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--rose-border)] bg-[var(--rose-bg)] px-4 py-3 text-xs text-[var(--rose-ink)]"
+        >
+          <span>{sessionsLoadError}</span>
+          <Button
+            size="sm"
+            variant="secondary"
+            loading={sessionsLoading}
+            onClick={() => void loadTargetsAndSessions()}
+          >
+            {t("retry")}
+          </Button>
+        </div>
+      ) : null}
+
+      {/* Mode 2 Ephemeral Sandboxes & Isolation Proofs */}
+      <EphemeralSandboxesPanel
+        key={ephReadFailed ? "failed" : "ready"}
+        data={ephemeralSandboxes}
+        loading={sessionsLoading}
+        readFailed={ephReadFailed}
+        canStop={context.mode === "administration"}
+        busyIds={ephBusyIds}
+        locale={locale}
+        onRefresh={() => void loadTargetsAndSessions()}
+        onKill={handleEphemeralSandboxKill}
+        onKillDataWorkspace={(opt) => {
+          setDwsKillTarget(opt);
+          setDwsKillReason("");
+          setDwsKillRemoveVolumes(false);
+        }}
+        onNavigateApprovals={onNavigate ? () => onNavigate("approvals") : undefined}
+      />
+
+      {/* Mode 2 Persistent Unleash Workspaces — prioritized immediately below Ephemeral Sandboxes above the fold */}
+      {wsReadFailed ? (
+        <div
+          role="alert"
+          data-testid="pw-load-error"
+          className="flex flex-wrap items-center gap-3 rounded-xl border border-[var(--rose-border)] bg-[var(--rose-bg)]/50 px-4 py-3 text-xs text-[var(--rose-ink)]"
+        >
+          <span>
+            {locale === "fr" ? "Lecture des workspaces impossible." : "Could not load workspaces."}
+            {unleashWorkspaces.length > 0 &&
+              (locale === "fr"
+                ? " Les dernières données affichées peuvent être périmées."
+                : " The last available data may be out of date.")}
+          </span>
+          <Button
+            size="sm"
+            variant="secondary"
+            loading={sessionsLoading}
+            onClick={() => void loadTargetsAndSessions()}
+          >
+            {locale === "fr" ? "Réessayer" : "Retry"}
+          </Button>
+        </div>
+      ) : null}
+      {unleashWorkspaces.length > 0 ? (() => {
+        const wsOptions = collectDataWorkspaceOptions(unleashWorkspaces, locale);
+        const selectedWsOption = wsOptions.find((opt) => opt.id === wsDataWorkspaceFilter) ?? null;
+        const visibleWorkspaces =
+          wsDataWorkspaceFilter === "all"
+            ? unleashWorkspaces
+            : unleashWorkspaces.filter((ws) => ws.data_workspace_id === wsDataWorkspaceFilter);
+        return (
+        <Card data-testid="persistent-unleash-workspaces-card">
+          <CardHeader
+            title={
+              locale === "fr"
+                ? "Workspaces Unleash (Persistants)"
+                : "Persistent Unleash Workspaces"
+            }
+            subtitle={
+              locale === "fr"
+                ? "Workspaces interactifs confinés sans secret, supervisés en direct par ai-guard."
+                : "Zero-secret confined interactive workspaces supervised live by ai-guard."
+            }
+            action={
+              <Badge tone="indigo">
+                {visibleWorkspaces.filter((ws) => ws.state === "RUNNING").length} /{" "}
+                {visibleWorkspaces.length} {locale === "fr" ? "actif(s)" : "running"}
+              </Badge>
+            }
+          />
+          {wsOptions.length > 0 ? (
+            <div
+              className="mx-5 mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg)]/60 px-3 py-2"
+              data-testid="pw-data-workspace-filter-bar"
+            >
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-medium text-[var(--ink-secondary)]">
+                  {locale === "fr" ? "Workspace :" : "Workspace:"}
+                </span>
+                <button
+                  type="button"
+                  aria-pressed={wsDataWorkspaceFilter === "all"}
+                  data-testid="pw-ws-filter-all"
+                  onClick={() => setWsDataWorkspaceFilter("all")}
+                  className={cn(
+                    "min-h-7 rounded-full border px-3 py-1 text-xs font-medium cursor-pointer transition-colors tabular-nums",
+                    wsDataWorkspaceFilter === "all"
+                      ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-ink)]"
+                      : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:text-[var(--ink)]",
+                  )}
+                >
+                  {locale === "fr" ? `Tous (${unleashWorkspaces.length})` : `All (${unleashWorkspaces.length})`}
+                </button>
+                {wsOptions.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={wsDataWorkspaceFilter === opt.id}
+                    data-testid={`pw-ws-filter-${opt.slug ?? opt.id}`}
+                    onClick={() => setWsDataWorkspaceFilter(opt.id)}
+                    className={cn(
+                      "min-h-7 rounded-full border px-3 py-1 text-xs font-medium cursor-pointer transition-colors tabular-nums",
+                      wsDataWorkspaceFilter === opt.id
+                        ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-ink)]"
+                        : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:text-[var(--ink)]",
+                    )}
+                  >
+                    {opt.label} ({opt.count})
+                  </button>
+                ))}
+              </div>
+              {selectedWsOption ? (
+                <Button
+                  variant="danger"
+                  size="sm"
+                  data-testid="pw-data-workspace-kill-switch-btn"
+                  onClick={() => {
+                    setDwsKillTarget(selectedWsOption);
+                    setDwsKillReason("");
+                    setDwsKillRemoveVolumes(false);
+                  }}
+                >
+                  <OctagonX className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>
+                    {locale === "fr"
+                      ? `Arrêt d’urgence · ${selectedWsOption.label}`
+                      : `Emergency stop · ${selectedWsOption.label}`}
+                  </span>
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+          <div className="overflow-x-auto">
+            <table className="ag-table ag-table-stack">
+              <thead>
+                <tr>
+                  <th>{locale === "fr" ? "Workspace" : "Workspace"}</th>
+                  <th>{locale === "fr" ? "Propriétaire" : "Owner"}</th>
+                  <th>{t("status")}</th>
+                  <th>{locale === "fr" ? "Ressources" : "Resources"}</th>
+                  <th>Runtime</th>
+                  <th className="text-right">{locale === "fr" ? "Actions" : "Actions"}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visibleWorkspaces.map((ws) => {
+                  const busy = wsReadFailed || wsBusyIds.has(ws.workspace_id);
+                  const canPause = ws.state === "RUNNING";
+                  const canKill = ws.state !== "KILLED";
+                  const dataWsLabel = formatDataWorkspaceLabel(
+                    ws.data_workspace_slug,
+                    ws.data_workspace_id,
+                    locale,
+                  );
+                  return (
+                    <tr key={ws.workspace_id} data-testid={`pw-row-${ws.workspace_id}`}>
+                      <td data-label="Workspace">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium text-[var(--ink)]">{ws.label}</span>
+                          {dataWsLabel ? (
+                            <Badge tone="indigo" data-testid="persistent-workspace-data-badge">
+                              {dataWsLabel}
+                            </Badge>
+                          ) : null}
+                        </div>
+                        <div className="text-xs text-[var(--ink-muted)]">
+                          {locale === "fr" ? `Génération #${ws.generation}` : `Generation #${ws.generation}`}
+                          {ws.latest_checkpoint_sha256
+                            ? ` · ${locale === "fr" ? "Snapshot vérifié" : "Verified checkpoint"}`
+                            : ""}
+                        </div>
+                      </td>
+                      <td data-label={locale === "fr" ? "Propriétaire" : "Owner"} className="text-sm text-[var(--ink-secondary)]">
+                        {ws.owner_display_name}
+                      </td>
+                      <td data-label={t("status")}>
+                        <Badge tone={persistentWorkspaceStateTone(ws.state)} dot>
+                          {persistentWorkspaceStateLabel(ws.state, locale)}
+                        </Badge>
+                      </td>
+                      <td data-label={locale === "fr" ? "Ressources" : "Resources"} className="tabular-nums text-xs text-[var(--ink-secondary)]">
+                        {formatWorkspaceResourcesSummary(ws.resources)}
+                      </td>
+                      <td data-label="Runtime" className="text-xs text-[var(--ink-secondary)]">
+                        {ws.runtime_kind === "kubernetes" ? "Kubernetes" : "Docker"}
+                      </td>
+                      <td data-label="Actions">
+                        <div className="flex flex-wrap justify-end gap-2">
+                          {ws.state === "RUNNING" &&
+                          typeof ws.ui_origin === "string" &&
+                          ws.ui_origin.length > 0 &&
+                          typeof ws.ui_base_path === "string" &&
+                          ws.ui_base_path.startsWith("/ui-proxy/workspaces/") ? (
+                            <a
+                              href={`${ws.ui_origin}${ws.ui_base_path}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              data-testid={`pw-open-ui-${ws.workspace_id}`}
+                              className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--ink)] hover:bg-[var(--surface-hover)]"
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>{locale === "fr" ? "Ouvrir l’UI" : "Open UI"}</span>
+                            </a>
+                          ) : null}
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            data-testid={`pw-inspect-${ws.workspace_id}`}
+                            onClick={() => setWsInspectTarget(ws)}
+                          >
+                            <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{t("inspect")}</span>
+                          </Button>
+                          {canPause ? (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={busy}
+                              data-testid={`pw-pause-${ws.workspace_id}`}
+                              onClick={() => void handleWorkspacePause(ws)}
+                            >
+                              <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                              {locale === "fr" ? "Mettre en veille" : "Pause"}
+                            </Button>
+                          ) : null}
+                          {canKill ? (
+                            <Button
+                              variant="danger"
+                              size="sm"
+                              disabled={busy}
+                              data-testid={`pw-kill-${ws.workspace_id}`}
+                              onClick={() => {
+                                setWsKillTarget(ws);
+                                setWsKillReason("");
+                                setWsKillRemoveVolume(false);
+                              }}
+                            >
+                              <OctagonX className="h-3.5 w-3.5" aria-hidden="true" />
+                              {t("emergencyStopAction")}
+                            </Button>
+                          ) : null}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+        );
+      })() : null}
+
       {/* Persistent Long Sessions Deck (when enabled on gateway) */}
       {persistentEnabled ? (
         <Card data-testid="persistent-sessions-section">
@@ -747,23 +1155,39 @@ export function SessionsView({
                   : "Loading isolated sessions…"}
               </p>
             ) : persistentSessions.length === 0 ? (
-              <EmptyState
-                icon={<Terminal className="h-6 w-6" />}
-                title={locale === "fr" ? "Aucune session isolée active" : "No active isolated sessions"}
-                description={
-                  locale === "fr"
-                    ? "Lancez une session isolée confinée avec le wizard guidé en 3 étapes."
-                    : "Launch a confined isolated session using the 3-step guided wizard."
-                }
-                action={
-                  offers.prepare ? (
-                    <Button variant="primary" size="sm" onClick={() => setPsWizardOpen(true)}>
+              unleashWorkspaces.length > 0 && context.mode === "administration" ? (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/50 px-4 py-3 text-xs text-[var(--ink-secondary)]">
+                  <span>
+                    {locale === "fr"
+                      ? "Aucune session isolée CLI active. Les workspaces Unleash ci-dessus sont supervisés en direct."
+                      : "No active CLI isolated sessions. The Unleash workspaces above are supervised live."}
+                  </span>
+                  {offers.prepare ? (
+                    <Button variant="secondary" size="sm" onClick={() => setPsWizardOpen(true)}>
                       <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>{t("newPersistentSession")}</span>
                     </Button>
-                  ) : undefined
-                }
-              />
+                  ) : null}
+                </div>
+              ) : (
+                <EmptyState
+                  icon={<Terminal className="h-6 w-6" />}
+                  title={locale === "fr" ? "Aucune session isolée active" : "No active isolated sessions"}
+                  description={
+                    locale === "fr"
+                      ? "Lancez une session isolée confinée avec le wizard guidé en 3 étapes."
+                      : "Launch a confined isolated session using the 3-step guided wizard."
+                  }
+                  action={
+                    offers.prepare ? (
+                      <Button variant="primary" size="sm" onClick={() => setPsWizardOpen(true)}>
+                        <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{t("newPersistentSession")}</span>
+                      </Button>
+                    ) : undefined
+                  }
+                />
+              )
             ) : (
               <div className="space-y-3">
                 {persistentSessions.length >= 2 ? (
@@ -906,14 +1330,18 @@ export function SessionsView({
 
                       {/* Structured argv command bar when selected & running */}
                       {selected && ps.state === "running" && canMessage ? (
-                        <div className="flex flex-col gap-2 sm:flex-row border-t border-[var(--border)] pt-3">
+                        <div className="border-t border-[var(--border)] pt-3 space-y-1.5">
+                        <div className="flex flex-col gap-2 sm:flex-row">
                           <input
                             type="text"
                             value={psCmdDraft}
                             onChange={(e) => {
                               const text = e.target.value;
+                              setPsCmdError(null);
                               setPsDrafts((current) => new Map(current).set(ps.session_id, { text }));
                             }}
+                            aria-invalid={psCmdError?.sessionId === ps.session_id}
+                            aria-describedby={psCmdError?.sessionId === ps.session_id ? `ps-exec-error-${ps.session_id}` : undefined}
                             data-testid="ps-exec-input"
                             placeholder={
                               locale === "fr"
@@ -934,6 +1362,16 @@ export function SessionsView({
                             <Send className="h-3.5 w-3.5" aria-hidden="true" />
                             <span>{locale === "fr" ? "Exécuter" : "Run"}</span>
                           </Button>
+                        </div>
+                        {psCmdError?.sessionId === ps.session_id ? (
+                          <p
+                            id={`ps-exec-error-${ps.session_id}`}
+                            data-testid="ps-exec-error"
+                            className="text-xs text-[var(--rose-ink)]"
+                          >
+                            {psCmdError.message}
+                          </p>
+                        ) : null}
                         </div>
                       ) : null}
                     </div>
@@ -1407,9 +1845,16 @@ export function SessionsView({
                     <textarea
                       rows={3}
                       value={draft}
-                      onChange={(e) => setInstruction({
-                        sessionId: conversation.session_id, epoch: conversation.input_epoch, text: e.target.value,
-                      })}
+                      onChange={(e) => {
+                        const key = `${conversation.session_id}:${conversation.input_epoch}`;
+                        const value = e.target.value;
+                        setInstructionDrafts((current) => {
+                          const next = new Map(current);
+                          if (value) next.set(key, { text: value });
+                          else next.delete(key);
+                          return next;
+                        });
+                      }}
                       data-testid="session-instruction-input"
                       placeholder={t("instructionPlaceholder")}
                       aria-label={t("instructionPlaceholder")}
@@ -1515,133 +1960,6 @@ export function SessionsView({
         </Card>
       ) : null}
 
-      {/* Mode 2 Persistent Unleash Workspaces (Mandat 41) */}
-      {wsReadFailed ? (
-        <div
-          role="alert"
-          data-testid="pw-load-error"
-          className="flex flex-wrap items-center gap-3 rounded-xl border border-[var(--rose-border)] bg-[var(--rose-bg)]/50 px-4 py-3 text-xs text-[var(--rose-ink)]"
-        >
-          <span>
-            {locale === "fr" ? "Lecture des workspaces impossible." : "Could not load workspaces."}
-            {unleashWorkspaces.length > 0 &&
-              (locale === "fr"
-                ? " Les dernières données affichées peuvent être périmées."
-                : " The last available data may be out of date.")}
-          </span>
-          <Button
-            size="sm"
-            variant="secondary"
-            loading={sessionsLoading}
-            onClick={() => void loadTargetsAndSessions()}
-          >
-            {locale === "fr" ? "Réessayer" : "Retry"}
-          </Button>
-        </div>
-      ) : null}
-      {unleashWorkspaces.length > 0 ? (
-        <Card data-testid="persistent-unleash-workspaces-card">
-          <CardHeader
-            title={
-              locale === "fr"
-                ? "Workspaces Unleash (Persistants)"
-                : "Persistent Unleash Workspaces"
-            }
-            subtitle={
-              locale === "fr"
-                ? "Workers interactifs confinés (Zero-Secret, GuardPort v1.1 + Relais C14) supervisés par AI-Guard."
-                : "Confined interactive workers (Zero-Secret, GuardPort v1.1 + C14 Relay) supervised by AI-Guard."
-            }
-            action={
-              <Badge tone="indigo">
-                {unleashWorkspaces.filter((ws) => ws.state === "RUNNING").length} /{" "}
-                {unleashWorkspaces.length} {locale === "fr" ? "actif(s)" : "running"}
-              </Badge>
-            }
-          />
-          <div className="overflow-x-auto">
-            <table className="ag-table ag-table-stack">
-              <thead>
-                <tr>
-                  <th>{locale === "fr" ? "Workspace" : "Workspace"}</th>
-                  <th>{locale === "fr" ? "Propriétaire" : "Owner"}</th>
-                  <th>{t("status")}</th>
-                  <th>{locale === "fr" ? "Ressources" : "Resources"}</th>
-                  <th>Runtime</th>
-                  <th className="text-right">{locale === "fr" ? "Actions" : "Actions"}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {unleashWorkspaces.map((ws) => {
-                  const busy = wsReadFailed || wsBusyIds.has(ws.workspace_id);
-                  const canPause = ws.state === "RUNNING";
-                  const canKill = ws.state !== "KILLED";
-                  return (
-                    <tr key={ws.workspace_id} data-testid={`pw-row-${ws.workspace_id}`}>
-                      <td data-label="Workspace">
-                        <div className="font-medium text-[var(--ink)]">{ws.label}</div>
-                        <div className="text-xs text-[var(--ink-muted)]">
-                          {locale === "fr" ? `Génération #${ws.generation}` : `Generation #${ws.generation}`}
-                          {ws.latest_checkpoint_sha256
-                            ? ` · ${locale === "fr" ? "Snapshot vérifié" : "Verified checkpoint"}`
-                            : ""}
-                        </div>
-                      </td>
-                      <td data-label={locale === "fr" ? "Propriétaire" : "Owner"} className="text-sm text-[var(--ink-secondary)]">
-                        {ws.owner_display_name}
-                      </td>
-                      <td data-label={t("status")}>
-                        <Badge tone={persistentWorkspaceStateTone(ws.state)} dot>
-                          {persistentWorkspaceStateLabel(ws.state, locale)}
-                        </Badge>
-                      </td>
-                      <td data-label={locale === "fr" ? "Ressources" : "Resources"} className="tabular-nums text-xs text-[var(--ink-secondary)]">
-                        {formatWorkspaceResourcesSummary(ws.resources)}
-                      </td>
-                      <td data-label="Runtime" className="text-xs text-[var(--ink-secondary)]">
-                        {ws.runtime_kind === "kubernetes" ? "Kubernetes" : "Docker"}
-                      </td>
-                      <td data-label="Actions">
-                        <div className="flex flex-wrap justify-end gap-2">
-                          {canPause ? (
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              disabled={busy}
-                              data-testid={`pw-pause-${ws.workspace_id}`}
-                              onClick={() => void handleWorkspacePause(ws)}
-                            >
-                              <Pause className="h-3.5 w-3.5" aria-hidden="true" />
-                              {locale === "fr" ? "Mettre en veille" : "Pause"}
-                            </Button>
-                          ) : null}
-                          {canKill ? (
-                            <Button
-                              variant="danger"
-                              size="sm"
-                              disabled={busy}
-                              data-testid={`pw-kill-${ws.workspace_id}`}
-                              onClick={() => {
-                                setWsKillTarget(ws);
-                                setWsKillReason("");
-                                setWsKillRemoveVolume(false);
-                              }}
-                            >
-                              <OctagonX className="h-3.5 w-3.5" aria-hidden="true" />
-                              Kill-Switch
-                            </Button>
-                          ) : null}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </Card>
-      ) : null}
-
       {/* Structured Inspection Drawer for Persistent Sessions */}
       <InspectionDrawer
         open={psInspectRecord !== null}
@@ -1738,15 +2056,15 @@ export function SessionsView({
         dataTestId="pw-kill-dialog"
         title={
           locale === "fr"
-            ? `Activer le Kill-Switch — ${wsKillTarget?.label ?? ""}`
-            : `Activate Kill-Switch — ${wsKillTarget?.label ?? ""}`
+            ? `Arrêt d’urgence — ${wsKillTarget?.label ?? ""}`
+            : `Emergency stop — ${wsKillTarget?.label ?? ""}`
         }
         body={
           locale === "fr"
             ? "Révoque immédiatement toutes les sessions Web UI et WebSockets actifs et détruit le conteneur/Pod."
             : "Immediately revokes all active Web UI sessions and WebSockets and destroys the container/Pod."
         }
-        confirmLabel="Kill-Switch"
+        confirmLabel={t("emergencyStopAction")}
         confirmVariant="danger"
       >
         <div className="space-y-3">
@@ -1780,6 +2098,106 @@ export function SessionsView({
           </label>
         </div>
       </ConfirmDialog>
+
+      <ConfirmDialog
+        open={dwsKillTarget !== null}
+        onClose={() => setDwsKillTarget(null)}
+        onConfirm={() => void handleDataWorkspaceKillConfirm()}
+        loading={dwsKillBusy}
+        dataTestId="dws-kill-dialog"
+        title={
+          locale === "fr"
+            ? `Arrêt d’urgence Workspace — ${dwsKillTarget?.label ?? ""}`
+            : `Workspace emergency stop — ${dwsKillTarget?.label ?? ""}`
+        }
+        body={
+          locale === "fr"
+            ? "Révoque immédiatement tous les ateliers persistants, WebSockets/SSE actifs et runs éphémères de ce workspace métier sans affecter les autres workspaces du tenant."
+            : "Immediately revokes all persistent workspaces, active WebSockets/SSE streams, and ephemeral runs in this business workspace without affecting sibling workspaces in the tenant."
+        }
+        confirmLabel={t("emergencyStopAction")}
+        confirmVariant="danger"
+      >
+        <div className="space-y-3">
+          <div className="space-y-1.5">
+            <label htmlFor="dws-kill-reason" className="block text-xs font-semibold text-[var(--ink)]">
+              {t("decisionReasonLabel")}
+            </label>
+            <textarea
+              id="dws-kill-reason"
+              rows={2}
+              maxLength={256}
+              value={dwsKillReason}
+              onChange={(e) => setDwsKillReason(e.target.value)}
+              data-testid="dws-kill-reason-input"
+              placeholder={
+                locale === "fr" ? "Motif de l’arrêt d’urgence workspace…" : "Reason for workspace emergency stop…"
+              }
+              className="w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--ink)] resize-none"
+            />
+          </div>
+          <label className="flex items-center gap-2 text-xs text-[var(--ink-secondary)]">
+            <input
+              type="checkbox"
+              checked={dwsKillRemoveVolumes}
+              onChange={(e) => setDwsKillRemoveVolumes(e.target.checked)}
+              data-testid="dws-kill-remove-volumes"
+            />
+            {locale === "fr"
+              ? "Supprimer définitivement les volumes persistants /workspace de ce workspace"
+              : "Permanently delete persistent /workspace volumes for this workspace"}
+          </label>
+        </div>
+      </ConfirmDialog>
+
+      {/* Structured Inspection Drawer for Persistent Unleash Workspaces */}
+      <InspectionDrawer
+        open={wsInspectTarget !== null}
+        onClose={() => setWsInspectTarget(null)}
+        title={wsInspectTarget?.label ?? (locale === "fr" ? "Détail du workspace" : "Workspace details")}
+        subtitle={wsInspectTarget ? formatWorkspaceResourcesSummary(wsInspectTarget.resources) : undefined}
+        dataTestId="pw-inspection-drawer"
+        summary={
+          wsInspectTarget
+            ? {
+                who: wsInspectTarget.owner_display_name,
+                what: `${wsInspectTarget.label} · ${wsInspectTarget.runtime_kind === "kubernetes" ? "Kubernetes" : "Docker"}`,
+                decisionLabel: persistentWorkspaceStateLabel(wsInspectTarget.state, locale),
+                decisionTone: persistentWorkspaceStateTone(wsInspectTarget.state),
+                reason:
+                  locale === "fr"
+                    ? `Génération #${wsInspectTarget.generation} · ${formatWorkspaceResourcesSummary(wsInspectTarget.resources)} · sans secret`
+                    : `Generation #${wsInspectTarget.generation} · ${formatWorkspaceResourcesSummary(wsInspectTarget.resources)} · zero-secret`,
+                timestampIso: new Date(wsInspectTarget.updated_at * 1000).toISOString(),
+                primaryRefId: wsInspectTarget.workspace_id,
+              }
+            : { who: "", what: "", decisionLabel: "", decisionTone: "neutral", reason: "" }
+        }
+        techEntries={
+          wsInspectTarget
+            ? [
+                { label: "Workspace ID", value: wsInspectTarget.workspace_id },
+                ...(wsInspectTarget.data_workspace_id
+                  ? [
+                      {
+                        label: "Data Workspace ID",
+                        value: wsInspectTarget.data_workspace_slug
+                          ? `${wsInspectTarget.data_workspace_slug} (${wsInspectTarget.data_workspace_id})`
+                          : wsInspectTarget.data_workspace_id,
+                      },
+                    ]
+                  : []),
+                { label: "UI Proxy Path", value: wsInspectTarget.ui_base_path },
+                { label: "Volume Name", value: wsInspectTarget.volume_name },
+                { label: "Workload Name", value: wsInspectTarget.workload_name },
+                ...(wsInspectTarget.latest_checkpoint_sha256
+                  ? [{ label: "Latest Checkpoint SHA-256", value: wsInspectTarget.latest_checkpoint_sha256 }]
+                  : []),
+              ]
+            : []
+        }
+        rawJson={wsInspectTarget ?? undefined}
+      />
     </div>
   );
 }

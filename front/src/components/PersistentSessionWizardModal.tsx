@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, CheckCircle2, Cpu, GlobeLock, Lock, Play, ShieldCheck } from "lucide-react";
 import type { HumanApiClient } from "../human-api.ts";
 import type { HumanCapabilitiesV1 } from "../capabilities-model.ts";
@@ -7,6 +7,7 @@ import {
   type PersistentSessionRecordV1,
 } from "../persistent-sessions-model.ts";
 import { humanPersistentSessionState } from "../human-display.ts";
+import { translateControlError } from "../human-messages.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { NativeDialog } from "../ui/Dialog.tsx";
 import { Combobox, type ComboboxOption } from "../ui/Combobox.tsx";
@@ -83,11 +84,13 @@ export function PersistentSessionWizardModal({
   const [cpuMillis, setCpuMillis] = useState("1000");
   const [pidsLimit, setPidsLimit] = useState("128");
   const [launching, setLaunching] = useState(false);
+  const launchingRef = useRef(false);
   const [created, setCreated] = useState<PersistentSessionRecordV1 | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
+    launchingRef.current = false;
     setStep(1);
     setCreated(null);
     setError(null);
@@ -96,7 +99,8 @@ export function PersistentSessionWizardModal({
   }, [imageOptions, open, providerOptions]);
 
   const handleLaunch = async () => {
-    if (launching || !imageRef.trim()) return;
+    if (launchingRef.current || launching || !imageRef.trim()) return;
+    launchingRef.current = true;
     setLaunching(true);
     setError(null);
     try {
@@ -123,10 +127,16 @@ export function PersistentSessionWizardModal({
       );
       onLaunched(record);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : t("unavailable");
+      const msg =
+        locale === "fr"
+          ? translateControlError(err)
+          : err instanceof Error
+            ? err.message
+            : t("unavailable");
+      // UX-17/UX-18: Surface localized modal errors inline via role="alert" inside <dialog>.
       setError(msg);
-      toast.error(msg);
     } finally {
+      launchingRef.current = false;
       setLaunching(false);
     }
   };
@@ -366,7 +376,11 @@ export function PersistentSessionWizardModal({
             </div>
 
             {error ? (
-              <div role="alert" className="rounded-xl border border-[var(--rose-border)] bg-[var(--rose-bg)] px-3.5 py-2.5 text-xs text-[var(--rose-ink)]">
+              <div
+                role="alert"
+                data-testid="ps-wizard-inline-error"
+                className="rounded-xl border border-[var(--rose-border)] bg-[var(--rose-bg)] px-3.5 py-2.5 text-xs text-[var(--rose-ink)]"
+              >
                 {error}
               </div>
             ) : null}

@@ -161,10 +161,10 @@ impl Retained {
         self.status_filtered(policy, now, limit, |_| Ok(true))
     }
 
-    /// Diagnostic projection at `now`, scoping `senders`, `grants`, and
-    /// `prunable` details strictly to rows admitted by `include_detail` so
-    /// intra-tenant owned brokers never observe another broker's worker IDs,
-    /// grant IDs, channel names, or message IDs.
+    /// Diagnostic projection at `now` over the rows admitted by
+    /// `include_detail` only, `tenant` aggregates included, so intra-tenant
+    /// owned brokers never observe another broker's worker IDs, grant IDs,
+    /// channel names, message IDs, volumes, or expiry instants (OPUS-194).
     pub(super) fn status_filtered(
         &self,
         policy: &RelayRetentionPolicyV1,
@@ -180,12 +180,12 @@ impl Retained {
         let mut prunable = Vec::new();
         for body in &self.bodies {
             let message = &body.metadata;
+            if !include_detail(message)? {
+                continue;
+            }
             tenant.add(body, now);
             if message.acknowledged {
                 count(&mut acknowledged, body);
-            }
-            if !include_detail(message)? {
-                continue;
             }
             senders
                 .entry(&message.source.worker_id)

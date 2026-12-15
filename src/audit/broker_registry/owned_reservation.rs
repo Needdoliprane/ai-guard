@@ -2163,6 +2163,9 @@ fn relay_step_outcome<T>(outcome: Result<T, RelayStep>) -> OwnedChecked<Result<T
 impl Store {
     /// Grant one directed worker relay channel between two workers owned by the
     /// authenticated broker incarnation (`RelayGrant` member, native R5).
+    /// Revalidates both workers' current session attribution (broker, binding,
+    /// active initiator with `LaunchSession`, live OIDC admission, egress policy)
+    /// and enforces a common session owner and matching egress policy (OPUS-193).
     pub(crate) fn owned_relay_grant(
         &self,
         access: &HumanSourceAccess<'_>,
@@ -2170,6 +2173,7 @@ impl Store {
         facts: &OwnedRetainedSourceFacts,
         identity: &BrokerIdentityV1,
         input: &RelayGrantV1,
+        oidc: Option<owned_admission::OidcInitiatorAdmits<'_>>,
     ) -> OwnedChecked<Result<RelayReceiptV1, ExecutionCode>> {
         let proof = OwnedProof::Windowed(window, identity);
         relay_step_outcome(self.owned_business_with::<RelayReceiptV1, RelayStep>(
@@ -2203,6 +2207,26 @@ impl Store {
                         .map_err(|error| relay_step_failure(self, &error))?;
                 if src_stopped || dst_stopped {
                     return Err(RelayStep::Refused(ExecutionCode::StateConflict));
+                }
+                // OPUS-193: revalidate both sessions' initiators (active account/membership,
+                // LaunchSession, live OIDC, target, egress) and require common owner & egress.
+                owned_admission::require_current(tx, &engaged.tenant_id, &src, clock.at(), oidc)
+                    .map_err(|error| relay_step_failure(self, &error))?;
+                owned_admission::require_current(tx, &engaged.tenant_id, &dst, clock.at(), oidc)
+                    .map_err(|error| relay_step_failure(self, &error))?;
+                let src_grant =
+                    owned_admission::current_session_grant(tx, &engaged.tenant_id, &src.session_id)
+                        .map_err(|error| relay_step_failure(self, &error))?
+                        .ok_or(RelayStep::Refused(ExecutionCode::Forbidden))?;
+                let dst_grant =
+                    owned_admission::current_session_grant(tx, &engaged.tenant_id, &dst.session_id)
+                        .map_err(|error| relay_step_failure(self, &error))?
+                        .ok_or(RelayStep::Refused(ExecutionCode::Forbidden))?;
+                if src_grant.owner != dst_grant.owner
+                    || src.egress_tenant_policy_digest != dst.egress_tenant_policy_digest
+                    || src.egress_session_policy_digest != dst.egress_session_policy_digest
+                {
+                    return Err(RelayStep::Refused(ExecutionCode::Forbidden));
                 }
                 let result = self
                     .relay_grant_in(tx, clock, input, crate::audit::relay::Origin::OwnedBroker)
@@ -2294,11 +2318,12 @@ impl Store {
     }
 
     /// Read metadata-only relay retention diagnostics on an owned tenant
-    /// (`RelayRetention` member, native R5). `senders`, `grants`, and
-    /// `prunable` are strictly scoped to workers attributed to the
-    /// authenticated `(broker_id, incarnation_id)` so one broker can never
+    /// (`RelayRetention` member, native R5). `tenant` aggregates, `senders`,
+    /// `grants`, and `prunable` are strictly scoped to workers attributed to
+    /// the authenticated `(broker_id, incarnation_id)` so one broker can never
     /// observe another intra-tenant broker's worker IDs, grant IDs, channel
-    /// names, or message IDs.
+    /// names, message IDs, volumes, or expiry instants. `tenant.limit` stays
+    /// the tenant policy ceiling.
     pub(crate) fn owned_relay_retention(
         &self,
         access: &HumanSourceAccess<'_>,

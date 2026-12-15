@@ -567,6 +567,8 @@ impl RestartableLot2Harness {
                 policy_digest: self.policy_sha256.clone(),
                 image_digest: IMAGE_DIGEST.into(),
                 expires_at: BASE_NOW + 600,
+                data_workspace_id: None,
+                data_workspace_slug: None,
             },
             workflow_digest: WORKFLOW_DIGEST.into(),
             expected_policy_generation: 1,
@@ -753,6 +755,7 @@ async fn lot2_cold_sqlite_restart_between_suspend_for_approval_and_resume() {
         checkpoint_generation: 1,
         approval_expires_at: Some(BASE_NOW + 600),
         reason: Some("waiting_human_approval_across_restart".into()),
+        data_workspace_id: None,
     };
     let (st_susp, val_susp) = h
         .send(
@@ -793,6 +796,7 @@ async fn lot2_cold_sqlite_restart_between_suspend_for_approval_and_resume() {
         checkpoint_sha256: ckpt_sha,
         checkpoint_generation: 1,
         expires_at: BASE_NOW + 600,
+        data_workspace_id: None,
     };
     let (st_res, val_res) = h
         .send(
@@ -854,6 +858,7 @@ async fn lot2_kill_switch_revocation_survives_cold_gateway_restart_across_aifm_g
                     checkpoint_generation: 1,
                     approval_expires_at: Some(BASE_NOW + 600),
                     reason: None,
+                    data_workspace_id: None,
                 })
                 .unwrap(),
             ),
@@ -916,6 +921,7 @@ async fn lot2_kill_switch_revocation_survives_cold_gateway_restart_across_aifm_g
                     checkpoint_sha256: ckpt_sha,
                     checkpoint_generation: 1,
                     expires_at: BASE_NOW + 600,
+                    data_workspace_id: None,
                 })
                 .unwrap(),
             ),
@@ -1346,6 +1352,7 @@ async fn lot2_k8s_delete_failure_on_suspend_never_releases_quota_and_cancel_stay
                     checkpoint_generation: 1,
                     approval_expires_at: Some(BASE_NOW + 600),
                     reason: None,
+                    data_workspace_id: None,
                 })
                 .unwrap(),
             ),
@@ -1407,6 +1414,7 @@ async fn lot2_k8s_delete_failure_on_suspend_never_releases_quota_and_cancel_stay
                     job_uid: obs1.job_uid.clone(),
                     pod_uid: obs1.pod_uid.clone(),
                     reason: Some("operator cancel".into()),
+                    data_workspace_id: None,
                 })
                 .unwrap(),
             ),
@@ -2615,6 +2623,7 @@ async fn lot2_resume_job_manifest_carries_execution_mode_resume_and_checkpoint_w
                     checkpoint_generation: 1,
                     approval_expires_at: Some(BASE_NOW + 600),
                     reason: Some("manifest_verification".into()),
+                    data_workspace_id: None,
                 })
                 .unwrap(),
             ),
@@ -2648,6 +2657,7 @@ async fn lot2_resume_job_manifest_carries_execution_mode_resume_and_checkpoint_w
                     checkpoint_sha256: ckpt_sha.clone(),
                     checkpoint_generation: 1,
                     expires_at: BASE_NOW + 600,
+                    data_workspace_id: None,
                 })
                 .unwrap(),
             ),
@@ -4027,6 +4037,7 @@ async fn aud_guard_003_and_005_http_browser_permits_suspended_mission_c12_truth_
         checkpoint_generation: 1,
         approval_expires_at: Some(BASE_NOW + 600),
         reason: Some("approval_pause".into()),
+        data_workspace_id: None,
     };
     let (st_susp, val_susp) = h
         .send(

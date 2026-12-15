@@ -22,10 +22,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
-BIN=""
-for b in "${TARGET_DIR}/debug/agentsandbox" "${TARGET_DIR}/release/agentsandbox" "${ROOT_DIR}/target/debug/agentsandbox" "${ROOT_DIR}/target/release/agentsandbox"; do
-  if [ -x "$b" ]; then BIN="$b"; break; fi
-done
+BIN="${AI_GUARD_BIN:-}"
+if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
+  BIN=""
+  for b in "${TARGET_DIR}/release/agentsandbox" "${TARGET_DIR}/debug/agentsandbox" "${ROOT_DIR}/target/release/agentsandbox" "${ROOT_DIR}/target/debug/agentsandbox"; do
+    if [ -x "$b" ]; then BIN="$b"; break; fi
+  done
+fi
 if [ -z "$BIN" ]; then
   CARGO_TARGET_DIR="$TARGET_DIR" cargo build --locked --offline --bin agentsandbox
   BIN="${TARGET_DIR}/debug/agentsandbox"
@@ -126,9 +129,10 @@ GW_PID="$!"
 DB_PID="$!"
 
 READY=0
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-  if curl -sf --max-time 1 "http://127.0.0.1:${GW_PORT}/healthz" >/dev/null 2>&1 \
-     && curl -sf --max-time 1 "http://127.0.0.1:${DB_PORT}/healthz" >/dev/null 2>&1; then
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  if curl -sf --max-time 2 "http://127.0.0.1:${GW_PORT}/healthz" >/dev/null 2>&1 \
+     && curl -sf --max-time 2 "http://127.0.0.1:${DB_PORT}/healthz" >/dev/null 2>&1 \
+     && curl -sf --max-time 2 "http://127.0.0.1:${DB_PORT}/auth/oidc/status" >/dev/null 2>&1; then
     READY=1
     break
   fi

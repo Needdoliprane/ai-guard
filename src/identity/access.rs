@@ -76,6 +76,15 @@ pub struct HumanReadProfilesV1 {
 mod read_profile_tests {
     use super::*;
     #[test]
+    fn uuid_tenants_are_never_disguised_as_words() {
+        let uuid = "00000001-0000-4000-8000-000000000013";
+        assert_eq!(format_tenant_display_name(uuid), uuid);
+        assert_eq!(
+            format_tenant_display_name("entreprise-a_demo"),
+            "Entreprise A Demo"
+        );
+    }
+    #[test]
     fn read_profiles_are_closed_and_preserve_historical_values() {
         let value = serde_json::json!({"broker_registry":"human_broker_registry_owned_v1", "worker_registry":"human_worker_registry_owned_v1"});
         let profiles: HumanReadProfilesV1 = serde_json::from_value(value.clone()).unwrap();
@@ -131,11 +140,20 @@ pub struct HumanEventMetadataV1 {
     pub actor_display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource_display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_slug: Option<String>,
     pub decision: Option<crate::model::Outcome>,
 }
 
 /// Produce a bounded human-friendly display label for a tenant identifier.
+/// A UUID tenant has no human name: it stays intact so presentation layers recognise it as opaque
+/// and fall back to the organisation name instead of showing a disguised identifier.
 pub(crate) fn format_tenant_display_name(tenant_id: &str) -> String {
+    if uuid::Uuid::parse_str(tenant_id).is_ok() {
+        return tenant_id.to_owned();
+    }
     let words: Vec<String> = tenant_id
         .split(['-', '_'])
         .filter(|part| !part.is_empty())
