@@ -1101,6 +1101,54 @@ fn publish_oci_control_workflow_enforces_supply_chain_attestations_oat_and_scout
 }
 
 #[test]
+fn publish_oci_control_isolates_docker_scout_cache_and_docker_config_per_run() {
+    let wf = workflow("publish-oci-control.yaml");
+    let job_lines = job(&wf, "publish-control-amd64");
+    let runs = run_blocks(&job_lines);
+
+    // CI NAS multi-runner invariant (#5): every step invoking `docker scout cves`
+    // must isolate TMPDIR and DOCKER_SCOUT_CACHE_DIR under $RUNNER_TEMP so shared
+    // `/tmp/docker-scout` directories owned by another runner UID never cause EACCES.
+    let scout_steps: Vec<&String> = runs
+        .iter()
+        .filter(|step| step.contains("docker scout cves"))
+        .collect();
+    assert!(
+        scout_steps.len() >= 2,
+        "expected pre-publish and post-push Docker Scout steps, got {}",
+        scout_steps.len()
+    );
+    for step in scout_steps {
+        assert!(
+            step.contains("TMPDIR=\"$RUNNER_TEMP/docker-scout-tmp\""),
+            "Docker Scout step must isolate TMPDIR under $RUNNER_TEMP:\n{step}"
+        );
+        assert!(
+            step.contains("DOCKER_SCOUT_CACHE_DIR=\"$RUNNER_TEMP/docker-scout-cache\""),
+            "Docker Scout step must isolate DOCKER_SCOUT_CACHE_DIR under $RUNNER_TEMP:\n{step}"
+        );
+    }
+
+    // CI NAS multi-runner invariant (#8): isolate DOCKER_CONFIG per run under
+    // $RUNNER_TEMP before docker/login-action so Docker Hub OAT credentials never
+    // leak into persistent $HOME/.docker/config.json across runs.
+    let isolate_pos = wf
+        .find("DOCKER_CONFIG=$RUNNER_TEMP/.docker")
+        .expect("per-run DOCKER_CONFIG isolation via GITHUB_ENV");
+    let login_pos = wf
+        .find("uses: docker/login-action@")
+        .expect("docker/login-action step");
+    assert!(
+        isolate_pos < login_pos,
+        "DOCKER_CONFIG isolation must run before docker/login-action"
+    );
+    assert!(
+        wf.contains("docker image rm -f \"${{ steps.meta.outputs.image_ref }}\""),
+        "publish-control-amd64 must clean up local scan image with if: always()"
+    );
+}
+
+#[test]
 fn publish_oci_control_meta_step_validates_tags_triggers_and_oat_credentials() {
     let wf = workflow("publish-oci-control.yaml");
     let steps = run_blocks(&job(&wf, "publish-control-amd64"));

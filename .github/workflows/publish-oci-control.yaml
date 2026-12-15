@@ -193,6 +193,15 @@ jobs:
             printf 'dockerhub_enabled=%s\n' "$dockerhub_enabled"
           } >>"$GITHUB_OUTPUT"
 
+      - name: Isolate DOCKER_CONFIG per run
+        run: |
+          set -euo pipefail
+          mkdir -p -m 0700 "$RUNNER_TEMP/.docker"
+          if [[ -d "${HOME}/.docker/cli-plugins" ]]; then
+            ln -s "${HOME}/.docker/cli-plugins" "$RUNNER_TEMP/.docker/cli-plugins"
+          fi
+          printf '%s\n' "DOCKER_CONFIG=$RUNNER_TEMP/.docker" >>"$GITHUB_ENV"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
@@ -265,6 +274,9 @@ jobs:
             chmod 0700 "$scout_cfg"
             trap 'rm -rf "$scout_cfg"' EXIT
             ln -s "$RUNNER_TEMP/scout-cli-plugins" "$scout_cfg/cli-plugins"
+            export TMPDIR="$RUNNER_TEMP/docker-scout-tmp"
+            export DOCKER_SCOUT_CACHE_DIR="$RUNNER_TEMP/docker-scout-cache"
+            mkdir -p -m 0700 "$TMPDIR" "$DOCKER_SCOUT_CACHE_DIR"
             DOCKER_CONFIG="$scout_cfg" docker scout version
             DOCKER_CONFIG="$scout_cfg" \
               DOCKER_SCOUT_HUB_USER="$scout_user" \
@@ -557,6 +569,9 @@ jobs:
           ln -s "$RUNNER_TEMP/scout-cli-plugins" "$scout_cfg/cli-plugins"
           cp "${DOCKER_CONFIG:-${HOME}/.docker}/config.json" "$scout_cfg/config.json" 2>/dev/null || true
           chmod 0600 "$scout_cfg/config.json" 2>/dev/null || true
+          export TMPDIR="$RUNNER_TEMP/docker-scout-tmp"
+          export DOCKER_SCOUT_CACHE_DIR="$RUNNER_TEMP/docker-scout-cache"
+          mkdir -p -m 0700 "$TMPDIR" "$DOCKER_SCOUT_CACHE_DIR"
           DOCKER_CONFIG="$scout_cfg" \
             DOCKER_SCOUT_HUB_USER="$scout_user" \
             DOCKER_SCOUT_HUB_PASSWORD="$scout_token" \
@@ -628,3 +643,7 @@ jobs:
           name: ghcr-control-amd64-receipt
           path: ${{ runner.temp }}/receipt/ghcr-control-amd64.txt
           retention-days: 14
+
+      - name: Remove local scan image
+        if: always() && steps.meta.outputs.image_ref != ''
+        run: docker image rm -f "${{ steps.meta.outputs.image_ref }}" >/dev/null 2>&1 || true
