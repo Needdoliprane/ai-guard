@@ -80,7 +80,11 @@ jobs:
     # workflow_dispatch from an arbitrary feature branch is refused fail-closed.
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     environment: oci-publish
-    runs-on: ${{ vars.CI_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
+    # CDX-GUARD-015 requires `push-by-digest=true` (untagged candidate verified before
+    # tagging), which Buildx only implements in the `docker-container` driver (unsupported
+    # on the NAS `docker` driver). `ci-gate` still runs on NAS runners via `vars.CI_RUNS_ON`;
+    # this protected `main`/`v*`-only release publish job runs on `ubuntu-24.04` (invariant #2).
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - name: Check out revision
