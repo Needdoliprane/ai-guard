@@ -951,6 +951,116 @@
       "api_route": "GET /api/v1/human/events/recent",
       "f5_persistence": "Hidden in local_compose OSS mode; filters signed audit trail & scopes Markdown exports",
       "spec": "e2e/16-data-workspaces-scoping-filters-badges-and-surgical-killswitch.spec.ts"
+    },
+    {
+      "id": "approvals.empty_sim_cta",
+      "view": "ApprovalsView",
+      "label": "CTA état vide Validations ouvrant directement le Simulateur d'action",
+      "selector": "[data-testid=\"approvals-empty-sim-btn\"]",
+      "modes": ["local_compose", "enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard", "user-1"],
+      "api_route": "Opens ActionSimulatorModal",
+      "f5_persistence": "Guided empty state shown cleanly when 0 approvals pending",
+      "spec": "e2e/demos/56-m74-owned-session-launch-send-instruction-simulator-handoff-and-journal-pagination.spec.ts"
+    },
+    {
+      "id": "simulator.apply_to_egress",
+      "view": "ActionSimulatorModal",
+      "label": "Passerelle 1 clic Simulateur d'action → Assistant Egress pré-rempli",
+      "selector": "[data-testid=\"simulator-apply-to-egress-btn\"]",
+      "modes": ["local_compose", "enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard"],
+      "api_route": "POST /api/v1/human/policy/explain -> opens EgressPolicyWizardModal",
+      "f5_persistence": "auto_applied=false; requires explicit confirmation in Egress wizard, then persists across F5 & 2nd session",
+      "spec": "e2e/demos/56-m74-owned-session-launch-send-instruction-simulator-handoff-and-journal-pagination.spec.ts"
+    },
+    {
+      "id": "egress.wizard_remove_dest",
+      "view": "EgressPolicyWizardModal",
+      "label": "Retirer une destination brouillon dans l'assistant Egress",
+      "selector": "[data-testid=\"egress-wizard-remove-dest-1\"]",
+      "modes": ["local_compose", "enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard"],
+      "api_route": "Client draft mutation before POST /api/v1/human/policy/simulate",
+      "f5_persistence": "Removed destination never sent to server on commit",
+      "spec": "e2e/demos/56-m74-owned-session-launch-send-instruction-simulator-handoff-and-journal-pagination.spec.ts"
+    },
+    {
+      "id": "egress.empty_open_wizard",
+      "view": "EgressView",
+      "label": "CTA état vide Accès réseau (refus par défaut) ouvrant l'assistant Egress",
+      "selector": "[data-testid=\"egress-empty-open-wizard\"]",
+      "modes": ["local_compose", "enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard"],
+      "api_route": "Opens EgressPolicyWizardModal",
+      "f5_persistence": "Visible immediately after revoking last active rule",
+      "spec": "e2e/demos/56-m74-owned-session-launch-send-instruction-simulator-handoff-and-journal-pagination.spec.ts"
+    },
+    {
+      "id": "journal.trend_windows",
+      "view": "JournalView",
+      "label": "Sélecteurs de fenêtre de tendance du Journal (1h / 24h / 7j)",
+      "selector": "[data-testid=\"journal-trend-24h\"]",
+      "modes": ["local_compose", "enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard", "user-1"],
+      "api_route": "GET /api/v1/human/events/trends",
+      "f5_persistence": "Re-queries durable Store15 trend buckets per selected time window",
+      "spec": "e2e/demos/56-m74-owned-session-launch-send-instruction-simulator-handoff-and-journal-pagination.spec.ts"
+    },
+    {
+      "id": "journal.load_older",
+      "view": "JournalView",
+      "label": "Pagination curseur du Journal (Charger les événements plus anciens)",
+      "selector": "[data-testid=\"journal-load-older\"]",
+      "modes": ["local_compose", "enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard", "user-1"],
+      "api_route": "GET /api/v1/human/events/recent?cursor=...",
+      "f5_persistence": "Appends next Store15 audit page (> 100 events) cleanly via opaque cursor",
+      "spec": "e2e/demos/56-m74-owned-session-launch-send-instruction-simulator-handoff-and-journal-pagination.spec.ts"
+    },
+    {
+      "id": "sessions.advanced_target_toggle",
+      "view": "SessionsView",
+      "label": "Déplier la saisie manuelle avancée de cible de session owned",
+      "selector": "[data-testid=\"session-advanced-toggle\"]",
+      "modes": ["local_compose", "enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard", "user-1"],
+      "api_route": "Reveals manual target UUID & revision inputs",
+      "f5_persistence": "Collapsed by default per progressive disclosure (aria-expanded synced)",
+      "spec": "e2e/demos/56-m74-owned-session-launch-send-instruction-simulator-handoff-and-journal-pagination.spec.ts"
+    },
+    {
+      "id": "sessions.prepare_launch",
+      "view": "SessionsView",
+      "label": "Préparer un lancement de session IA owned (LaunchSession)",
+      "selector": "[data-testid=\"session-prepare-btn\"]",
+      "modes": ["local_compose", "enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard", "user-1"],
+      "api_route": "POST /api/v1/human/owned/sessions/prepare",
+      "f5_persistence": "Bound to exact preparation receipt & input_hash before confirmLaunch",
+      "spec": "e2e/demos/56-m74-owned-session-launch-send-instruction-simulator-handoff-and-journal-pagination.spec.ts"
+    },
+    {
+      "id": "sessions.empty_ps_wizard_cta",
+      "view": "SessionsView",
+      "label": "CTA état vide Sessions isolées ouvrant l'assistant de lancement",
+      "selector": "[data-testid=\"sessions-empty-ps-wizard-btn\"]",
+      "modes": ["local_compose", "enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard", "user-1"],
+      "api_route": "Opens PersistentSessionWizardModal",
+      "f5_persistence": "Guided empty state shown cleanly when 0 isolated sessions active",
+      "spec": "e2e/demos/56-m74-owned-session-launch-send-instruction-simulator-handoff-and-journal-pagination.spec.ts"
+    },
+    {
+      "id": "data_workspaces.kill_remove_volumes",
+      "view": "SessionsView",
+      "label": "Case à cocher suppression définitive des volumes lors d'un Kill-Switch Workspace",
+      "selector": "[data-testid=\"dws-kill-remove-volumes\"]",
+      "modes": ["enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard"],
+      "api_route": "POST /api/v1/human/data-workspaces/{data_workspace_id}/kill-switch",
+      "f5_persistence": "Unchecked by default; explicit opt-in purges workspace volumes on server",
+      "spec": "e2e/demos/44-m58-surgical-killswitch-dual-live-proxy-sessions-b-cut-d-alive-checkpoints.spec.ts"
     }
   ]
 }

@@ -7,6 +7,7 @@ import {
   type PersistentSessionRecordV1,
 } from "../persistent-sessions-model.ts";
 import { humanPersistentSessionState } from "../human-display.ts";
+import { translateControlError } from "../human-messages.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { NativeDialog } from "../ui/Dialog.tsx";
 import { Combobox, type ComboboxOption } from "../ui/Combobox.tsx";
@@ -126,8 +127,13 @@ export function PersistentSessionWizardModal({
       );
       onLaunched(record);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : t("unavailable");
-      // UX-17: Surface modal errors inline via role="alert" inside <dialog> (never behind inert backdrop).
+      const msg =
+        locale === "fr"
+          ? translateControlError(err)
+          : err instanceof Error
+            ? err.message
+            : t("unavailable");
+      // UX-17/UX-18: Surface localized modal errors inline via role="alert" inside <dialog>.
       setError(msg);
     } finally {
       launchingRef.current = false;

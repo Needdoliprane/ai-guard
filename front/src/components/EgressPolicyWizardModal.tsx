@@ -32,6 +32,7 @@ import type {
   EgressPolicySelectorV1,
 } from "../guard-telemetry-model.ts";
 import { humanHostCategoryLabel, humanSimulationLayerLabel } from "../human-display.ts";
+import { translateControlError } from "../human-messages.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { NativeDialog } from "../ui/Dialog.tsx";
 import { Combobox, type ComboboxOption } from "../ui/Combobox.tsx";
@@ -445,7 +446,7 @@ export function EgressPolicyWizardModal({
             : "Sensitive secret detected and refused (zero-secret policy).",
         );
       } else {
-        setSimError(err instanceof Error ? err.message : t("unavailable"));
+        setSimError(locale === "fr" ? translateControlError(err) : err instanceof Error ? err.message : t("unavailable"));
       }
       setStep(2);
     } finally {
@@ -474,7 +475,7 @@ export function EgressPolicyWizardModal({
       });
       setExplanation(res);
     } catch (err) {
-      setExplainError(err instanceof Error ? err.message : t("unavailable"));
+      setExplainError(locale === "fr" ? translateControlError(err) : err instanceof Error ? err.message : t("unavailable"));
     } finally {
       explainingRef.current = false;
       setExplaining(false);
@@ -506,7 +507,7 @@ export function EgressPolicyWizardModal({
       });
       setSimulation(res);
     } catch (err) {
-      setSimError(err instanceof Error ? err.message : t("unavailable"));
+      setSimError(locale === "fr" ? translateControlError(err) : err instanceof Error ? err.message : t("unavailable"));
     } finally {
       setSimulating(false);
     }
@@ -633,7 +634,7 @@ export function EgressPolicyWizardModal({
       onClose();
       await onCommitted();
     } catch (err) {
-      setModalError(err instanceof Error ? err.message : t("unavailable"));
+      setModalError(locale === "fr" ? translateControlError(err) : err instanceof Error ? err.message : t("unavailable"));
     } finally {
       committingRef.current = false;
       setCommitting(false);

@@ -1110,3 +1110,20 @@ Sur `0cd9ca1f`, `cargo fmt --check` 0, `cargo clippy --locked --lib --bins -- -D
 1. **`OPUS-028` (C5)** : ne jamais appliquer les nouveaux drapeaux CLI (`--oidc-trust-relay-client-key`, `--trust-ingress-client-key`, `--trusted-forwarder`) sur les overlays live DEV/QA avant que l'image `ai-guard-control` compilée depuis cette branche soit construite, signée, scannée et épinglée sur le cluster.
 2. **`OPUS-033` (C2b, arbitrage verrouillé A1)** : le contrôle au démarrage du gateway refuse désormais un `ui_proxy_origin` partageant l'hôte de `oidc.web_origin`. Mettre à jour `Secret/ai-guard-aifm-config` sur DEV et QA vers l'origine dédiée `https://ws-ai-guard.{dev,qa}.k8s.home.arpa` (jamais retrait A2) **avant** de déployer l'image issue de cette branche sur DEV/QA.
 3. **`OPUS-033` (C11)** : retrait définitif des anciens chemins mono-origine explicitement différé après migration DEV/QA vers les origines template par workspace.
+
+---
+
+## 41. Mandat Actif 74 — Retournage Intégral 100 % Frais de la Campagne Vidéo 1080p (`60/60` Démos + `5/5` Reels), Comblement de 100 % des Trous (`12/12`), `UX-18` & `UX-19` OVPT §0 (`2026-12-15`)
+
+- **Horodatage (UTC)** : `2026-12-15T09:20:00Z`
+- **Branche unique / worktree dédié** : `feat/m74-full-video-campaign-refresh` synchronisée sur `origin/dev@17af982d5` (nettoyage systématique post-merge).
+- **SHA Git exact de la campagne vidéo fraîche** : `e15ea9fc47fcea7cb843e7f705d881a1f221245c` (`e15ea9fc4` — **zéro recyclage**, 100 % des `60` démos et `5` reels purgés puis retournés à neuf sur code & image OCI frais).
+- **Répertoire dédié** : `/Volumes/Home/MacStudioData/demo/ai-guard/` (8/8 fichiers maîtres synchronisés, `0` dossier horodaté parasite, `0` `.webm`, `0` `.DS_Store`, `0` secret).
+
+| Indicateur Mandat 74 | Valeur vérifiée | Preuve / Statut |
+|---|---|---|
+| **Vidéos 1080p fraîchement retournées** | **`60/60` démos + `5/5` reels = `65/65` MP4** (`3567.2 s` total) | **100 % PASS** (`ffprobe` indépendant : `1920×1080`, `h264`, `yuv420p`, `30 fps`, `+faststart`, `min=16.9 s`, `max=303.1 s`, **`0` échec `ffprobe`**) |
+| **Trous comblés (`gaps-audit.md`)** | **`12/12` (100 %)** (`GAP-FUNC-01..04`, `GAP-FRESH-01..04`, `GAP-TECH-01..02`, `UX-18`, `UX-19`) | **COMBLÉ** — Nouvelle **Démo 56** + extension `interactive-coverage.json` **`85 → 95/95` contrôles (100 %)** + `F39` (`39/39` `F01..F39 × B1..B6`) |
+| **Bugs / frictions UI-UX corrigés (`RED → GREEN`)** | **`UX-18`**, **`UX-19`** (`19/19` frictions UX) + **`GAP-TECH-02`** (résolution worktree `.env`/`QUICK_TEST.local.md` en RAM) | `UX-18` : traduction FR contrôlée dans `PersistentSessionWizardModal` / `EgressPolicyWizardModal` / `ActionSimulatorModal` (prouvée photo sur `53/thumbnail.png`) ; `UX-19` : palette sombre alignée au pixel sur OVPT §0 `#151713 / #1C1F19 / #272B23 / #393A34 / #F2F4EB / #E2F471 / #8A8AFF` (prouvée DOM + photos `14`, `30`, `56`) ; `front npm test` **`465/472` PASS (`0` fail, `7` skipped)** |
+| **Couverture Quadruple-Oracle & Live E2E** | **`323/323` sondes** · **`240/240` vues géométriques** · **`494` PNGs** · **`19/19` E2E live PASS** | `0 test.skip` sur les `60` démos, `0 page.route` mock backend, `0` secret détecté, `0` conteneur Podman orphelin |
+| **Gates locaux Rust / Front / CI NAS** | `fmt` · `cargo deny` · `clippy -D warnings` · `front test` (`465`) · `typecheck:e2e` · `build` · `run_rust_wire` (`4/4`) · `WORKFLOW_DIFF=0` | **LOCAL PASS · `EN ATTENTE CI`** (aucune attente passive CI NAS ; promotion `dev → main` conditionnée au vert CI NAS + Docker Scout `0C/0H` fixable + QA PASS ; **zéro tag `v*`** sans accord Louis ; tampon V1 non accordé) |

@@ -69,6 +69,45 @@ export interface DemoSessionHandle {
   }) => Promise<void>;
 }
 
+let cachedGitSha: string | null = null;
+export function resolveCurrentGitSha(): string {
+  if (cachedGitSha) return cachedGitSha;
+  try {
+    const out = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: resolve(process.cwd(), ".."),
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (/^[0-9a-f]{40}$/i.test(out)) {
+      cachedGitSha = out;
+      return out;
+    }
+  } catch {
+    // fallback below
+  }
+  return process.env.AI_GUARD_BUILD_REVISION || "unknown";
+}
+
+export function resolveSharedRepoFile(filename: string): string | null {
+  const localCandidate = resolve(process.cwd(), "..", filename);
+  if (existsSync(localCandidate)) return localCandidate;
+  try {
+    const commonDir = execFileSync("git", ["rev-parse", "--git-common-dir"], {
+      cwd: resolve(process.cwd(), ".."),
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (commonDir) {
+      const commonRoot = resolve(resolve(process.cwd(), ".."), commonDir, "..");
+      const sharedCandidate = join(commonRoot, filename);
+      if (existsSync(sharedCandidate)) return sharedCandidate;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 /**
  * Resolves credentials strictly in memory (env var first, then local gitignored
  * QUICK_TEST.local.md if present on workstation, then documented discovery defaults).
@@ -82,8 +121,8 @@ export function resolveDemoCredentials(
   const envPass = process.env[`AI_GUARD_DEMO_${envKey.toUpperCase()}_${upperUser}_PASS`];
   if (envPass) return { username, password: envPass };
 
-  const quickTestPath = resolve(process.cwd(), "..", "QUICK_TEST.local.md");
-  if (existsSync(quickTestPath)) {
+  const quickTestPath = resolveSharedRepoFile("QUICK_TEST.local.md");
+  if (quickTestPath && existsSync(quickTestPath)) {
     const raw = readFileSync(quickTestPath, "utf8");
     const sectionHeader =
       envKey === "local"
@@ -892,16 +931,32 @@ function createSessionHandle(args: {
     ];
     writeFileSync(join(args.outDir, "youtube-description.md"), ytLines.join("\n"), "utf8");
 
+    const gitSha = resolveCurrentGitSha();
+    const recordedIso = new Date().toISOString();
+    const probesFile = join(args.outDir, "backend-probes.json");
+    if (existsSync(probesFile)) {
+      try {
+        const probeDoc = JSON.parse(readFileSync(probesFile, "utf8")) as Record<string, unknown>;
+        probeDoc.git_sha = gitSha;
+        probeDoc.recorded_at = recordedIso;
+        writeFileSync(probesFile, `${JSON.stringify(probeDoc, null, 2)}\n`, "utf8");
+      } catch {
+        // leave original probes file intact
+      }
+    }
+
     const lines: string[] = [
       `# ${meta.title}`,
       "",
       `- **Slug** : \`${args.slug}\``,
+      `- **Statut** : \`${verdict.pass ? "PASS" : "FAIL"}\``,
+      `- **SHA Git** : \`${gitSha}\``,
       `- **Promesse cliente** : ${meta.promise}`,
       `- **Mode de déploiement** : ${meta.deploymentMode}`,
       `- **Cible réelle** : \`${meta.targetUrl}\``,
       `- **Vidéo YouTube 1080p** : [demo.mp4](./demo.mp4) (\`1920×1080\`, H.264 High CRF 18, 30 fps, \`yuv420p\`, \`+faststart\`, vitesse humaine \`slowMo: 600ms\`, déjà connecté — zéro écran de login)`,
       `- **Kit YouTube** : [thumbnail.png](./thumbnail.png) · [chapters.txt](./chapters.txt) · [subtitles.fr.srt](./subtitles.fr.srt) · [youtube-description.md](./youtube-description.md)`,
-      `- **Date d’enregistrement** : \`${new Date().toISOString()}\``,
+      `- **Date d’enregistrement** : \`${recordedIso}\``,
       `- **Watchdog sécurité** : \`0\` erreur JS, \`0\` violation CSP \`style-src 'self'\`, \`localStorage === 0 && sessionStorage === 0\`, \`0\` secret`,
       `- **Commande de rejeu** : \`cd front && npx playwright test --config=playwright.demos.config.ts e2e/demos/${args.slug}.spec.ts\``,
       "",
@@ -2444,7 +2499,7 @@ export async function startNativePersistentDemoStack(opts: {
   let openaiKeyFile: string | null = null;
   let jevKeyFile: string | null = null;
   if (opts.enableOpenAiAssistant || opts.enableRealJev) {
-    const dotenvPath = join(repoRoot, ".env");
+    const dotenvPath = resolveSharedRepoFile(".env") ?? join(repoRoot, ".env");
     if (existsSync(dotenvPath)) {
       for (const line of readFileSync(dotenvPath, "utf8").split(/\r?\n/)) {
         const trimmed = line.trim();

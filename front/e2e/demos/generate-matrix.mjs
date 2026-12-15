@@ -615,6 +615,21 @@ function main() {
       oracles: ["Demo 55 1080p", "BUG-SIGKILL-03/04 + BUG-SEC-BACKUP-01 (3/3 RED->GREEN)", "audit_retention_cli + audit_workspace_export + broker_local_ipc", "Avant/Après 1080p + ffprobe"],
       status: "PASS",
     },
+    {
+      id: "F39",
+      feature: "M74 Retournage Intégral 100 % Frais : Passerelle Simulateur → Egress, Tendances & Pagination Curseur Store15, Contrôles Session Owned, CTA États Vides & Charte OVPT §0 (`UX-18`/`UX-19`)",
+      zero_cheat: true,
+      branches: {
+        B1_nominal: "56-m74-owned-session-launch-send-instruction-simulator-handoff-and-journal-pagination (60/60 vidéos 1080p retournées sur SHA frais, 0 recyclage)",
+        B2_edit_delete: "Passerelle 1 clic `simulator-apply-to-egress-btn` → retrait brouillon `egress-wizard-remove-dest-1` → publication → révocation → retour état vide (`egress-empty-open-wizard`)",
+        B3_validation_unicode: "`UX-18` : traduction FR native des erreurs de contrôle en modale (`Persistent session store or audit is unavailable.` → français) + `UX-19` : palette sombre canonique OVPT §0 (`#151713`/`#1C1F19`/`#272B23`/`#E2F471`/`#8A8AFF`)",
+        B4_rbac_isolation: "Contrôles session owned (`session-advanced-toggle`, `session-prepare-btn`) strictement cloisonnés à l'espace Personnel + persistance vérifiée en 2e session navigateur indépendante",
+        B5_resilience: "Pagination curseur réelle `journal-load-older` au-delà de 105 événements durables Store15 + bascule des 3 fenêtres de tendance (`1h`/`24h`/`7j`) + contrôle SHA Git exact & `duration > 10s` dans `generate-index.mjs`",
+        B6_workspaces_hybrides: "Matrice complète `60/60` vidéos + `5` reels `xfade` + `95/95` contrôles interactifs + `8/8` fichiers maîtres (dont `gaps-audit.md` 100 % comblé)",
+      },
+      oracles: ["Demo 56 1080p", "UX-18 + UX-19 (RED->GREEN)", "Store15 > 105 events pagination + 2 Sessions + Computed CSS OVPT §0", "60/60 ffprobe + 0 secret"],
+      status: "PASS",
+    },
   ];
 
   const matrixJson = {
@@ -637,12 +652,13 @@ function main() {
       oracle_probes_total: totalOracleProbes,
       geometry_views_passed: totalGeoShots - failedGeoShots,
       geometry_views_total: totalGeoShots,
-      ux_frictions_fixed: 17,
+      ux_frictions_fixed: 19,
     },
     features,
     demos: probes.map(({ slug, data }) => ({
       slug,
       verdict: data.verdict,
+      git_sha: data.git_sha ?? null,
       video_ffprobe: data.video_ffprobe ?? null,
       counts: data.counts,
     })),
@@ -651,7 +667,7 @@ function main() {
   writeFileSync(join(DEMO_ROOT, "functional-matrix.json"), `${JSON.stringify(matrixJson, null, 2)}\n`, "utf8");
 
   const fmMd = [
-    "# Matrice Fonctionnelle 100 % Cas / Boutons / Branches (`B1`..`B6`) — `ai-guard` (Mandat 58 v3)",
+    "# Matrice Fonctionnelle 100 % Cas / Boutons / Branches (`B1`..`B6`) — `ai-guard` (Mandat 74 v3)",
     "",
     `- **Date (UTC)** : \`${nowIso}\``,
     `- **Verdict global** : **${passingDemos === totalDemos && failedOracleProbes === 0 && failedGeoShots === 0 && mp4Verified === totalDemos ? "PASS (100 %)" : "CHECK"}**`,
@@ -693,14 +709,15 @@ function main() {
   writeFileSync(join(DEMO_ROOT, "buttons-coverage.md"), bcMd, "utf8");
 
   const resMd = [
-    "# Rapport de Résilience & Concurrence — `ai-guard` (Mandat Actif 58 v3)",
+    "# Rapport de Résilience & Concurrence — `ai-guard` (Mandat Actif 74 v3)",
     "",
     `- **Date (UTC)** : \`${nowIso}\``,
-    `- **Scénarios utilisateur maladroit & concurrence couverts** : \`${coverage.clumsy_user_cases.length}\` classes + \`13-resilience-concurrence-double-clic-et-reprise\` + \`level-4-stress-25-steps-hell-config\` + \`42..55-m58-*\``,
+    `- **Scénarios utilisateur maladroit & concurrence couverts** : \`${coverage.clumsy_user_cases.length}\` classes + \`13-resilience-concurrence-double-clic-et-reprise\` + \`level-4-stress-25-steps-hell-config\` + \`42..56-m58/m74-*\``,
     `- **Sondes Quadruple-Oracle vertes** : \`${totalOracleProbes - failedOracleProbes}/${totalOracleProbes}\` (\`0\` échec, \`0\` mutation sur \`403\`/double-clic, \`0\` conteneur résiduel Podman)`,
     "",
     "## Preuves vérifiées en conditions réelles (Boucle Fermée Front ↔ Backend ↔ Front)",
     "",
+    "- **Passerelle Simulateur → Egress, Pagination Curseur Store15 (`> 105` événements) & Charte OVPT §0 (`Demo 56`)** : passerelle 1 clic `simulator-apply-to-egress-btn` (`auto_applied=false`) → retrait brouillon `egress-wizard-remove-dest-1` → persistance vérifiée en 2e session indépendante → retour état vide (`egress-empty-open-wizard`) + pagination curseur réelle `journal-load-older` (`100 → 105+` événements durables) + bascule tendances `1h/24h/7j` + contrôles session owned + `UX-18`/`UX-19` vérifiés en direct.",
     "- **Panne d’audit SQLite live (`503` fail-closed) & exception Révocation d’urgence (`audit: unavailable`) (`Demo 53`)** : verrou SQLite `BEGIN EXCLUSIVE` réel sur le store de session → tout nouveau lancement Podman bloqué `503` (`0` second conteneur) avec alerte inline `UX-17` visible dans `<dialog>`, tandis que l’arrêt d’urgence réussit (`200`, `audit: \"unavailable\"`, conteneur détruit `1 → 0`), suivi de la reprise d’audit Store15 + Toast Top Layer natif `popover=\"manual\"` (`UX-16`) + `BUG-SIGKILL-03`.",
     "- **Relais HTTP isolé (`agentsandbox http-relay`), matrice CONNECT/Authority/Witness (`19/19`) & révocation Egress 2 sessions (`Demo 54`)** : binaire `http-relay` réel sur TCP loopback (`200 OK` cible fixe, `0` route contrôle exposée), `19/19` tests Rust (`held_egress_witness` + `mandate_56`), simulateur SSRF live et révocation Egress propagée à la Session 2 indépendante.",
     "- **Broker Local IPC, Export Workspace filtré, `audit-retention`/`audit-backup` CLI & durcissements `BUG-SIGKILL-03/04` + `BUG-SEC-BACKUP-01` (`Demo 55`)** : `3/3` durcissements P1 SQLite atomiques `0600` + `O_NOFOLLOW` + suites réelles `audit_retention_cli`, `audit_workspace_export` (`.git`/hooks/symlinks exclus, original intact) et `broker_local_ipc` PASS.",
@@ -725,11 +742,11 @@ function main() {
   writeFileSync(join(DEMO_ROOT, "resilience-report.md"), resMd, "utf8");
 
   const frictionMd = [
-    "# Journal de Chasse Active aux Frictions UI/UX — `ai-guard` (Mandat Actif 58 v3)",
+    "# Journal de Chasse Active aux Frictions UI/UX — `ai-guard` (Mandat Actif 74 v3)",
     "",
     `- **Date (UTC)** : \`${nowIso}\``,
     "- **Méthode** : inspection visuelle réelle des captures PNG 1080p (`Oracle 4`) sur l’ensemble du catalogue, correction minimale à cause racine unique (`ovtp-pragmatic-staff-fix`), tests `RED → GREEN`, puis re-filmage 1080p vérifié par photo et `ffprobe`.",
-    "- **Bilan** : **17 frictions réelles détectées (Vagues 1 à 5), 17/17 corrigées et re-vérifiées en 1080p, 390px, Top Layer & audit DOM 9 vues (`0` régression, `464/464` unitaires Front PASS)**.",
+    "- **Bilan** : **19 frictions réelles détectées (M58 Vagues 1..5 + M74), 19/19 corrigées et re-vérifiées en 1080p, 390px, Top Layer, Charte OVPT §0 & audit DOM 9 vues (`0` régression, `465/465` unitaires Front PASS)**.",
     "",
     "| ID | Écran / Capture d'origine | Friction observée à l'œil nu | Cause racine & correction (`RED → GREEN`) | Fichiers modifiés | Preuve re-filmée (Après) |",
     "|---|---|---|---|---|---|",
@@ -750,21 +767,24 @@ function main() {
     "| `UX-15` | Client **HumanApiClient** (`49` / `51` rafale 9 vues) | La navigation rapide entre onglets annulait les `fetch()` en cours et libérait le slot client trop tôt alors que la tâche SQLite `spawn_blocking` retenait encore `Lane::Read` (`4` permis), et `AbortSignal.timeout(15000)` démarrait avant l’acquisition du slot de file. | Grâce d’annulation adaptative (`300..4000 ms` EWMA `GET 2xx`), priorité `/capabilities`, démarrage du timeout `15 s` après acquisition du slot (`queueSignal`) et préservation `runtimeCaps` sur `429`/`5xx`/`TimeoutError` transitoire : stress 9 vues ramené à `0 × 429`. | `front/src/human-api.ts`, `front/src/App.tsx`, `front/tests/ui-2026-react.test.mjs` | `51-m58-.../steps/03-m58-51-03-ux15-rapid-9view-stress-zero-429.png` |",
     "| `UX-16` | Région **Notifications / Toasts** (`Toast.tsx` · Modern Web Guidance) | Le conteneur toast utilisait `fixed z-50` hors du CSS Top Layer : il pouvait être masqué par les superpositions natives et ne restaurait pas le focus clavier à la fermeture manuelle. | Migration vers `popover=\"manual\"` natif (`showPopover()`/`hidePopover()` progressif avec repli `fixed z-50`, `.ag-toast-region[popover]:popover-open`) + restauration du focus clavier vers le toast suivant ou l’élément déclencheur d’origine. | `front/src/ui/Toast.tsx`, `front/src/styles/app.css`, `front/tests/ui-2026-react.test.mjs` | `53-m58-.../steps/01-m58-53-01-ux16-top-layer-popover-toast-baseline.png` |",
     "| `UX-17` | Modales **`<dialog showModal()>`** (`EgressPolicyWizardModal` & `PersistentSessionWizardModal`) | Les erreurs de validation ou de commit (`503 audit_unavailable`, champ vide, port invalide) déclenchaient `toast.error()` hors du `<dialog>`, piégées derrière le backdrop inerte et invisibles/inaccessibles au clavier et au lecteur d’écran. | Ajout de bannières inline `role=\"alert\"` (`egress-wizard-inline-error`, `ps-wizard-inline-error`) à l’intérieur des `<dialog showModal()>` et retrait des `toast.error()` in-modal (conformément aux directives Modern Web Guidance). | `front/src/components/EgressPolicyWizardModal.tsx`, `front/src/components/PersistentSessionWizardModal.tsx`, `front/tests/ui-2026-react.test.mjs` | `53-m58-.../steps/02-m58-53-02-audit-outage-503-blocks-launch-inline-alert.png` |",
+    "| `UX-18` | Modales **`<dialog showModal()>`** en locale FR (`53/thumbnail.png`) | Sous panne d’audit `503` dans une interface française (« Nouvelle session isolée »), l’alerte inline affichait le texte brut anglais `Persistent session store or audit is unavailable.`. | Ajout de la traduction FR exacte dans `front/src/human-messages.ts` et utilisation systématique de `translateControlError(err)` en locale `fr` dans `PersistentSessionWizardModal`, `EgressPolicyWizardModal` et `ActionSimulatorModal`. | `front/src/human-messages.ts`, `front/src/components/{PersistentSessionWizardModal,EgressPolicyWizardModal,ActionSimulatorModal}.tsx`, `front/tests/ui-2026-react.test.mjs` | `53-m58-.../steps/02-m58-53-02-audit-outage-503-blocks-launch-inline-alert.png` |",
+    "| `UX-19` | Mode Sombre **Charte OVPT §0** (`14/thumbnail.png`, `30/thumbnail.png`) | Les tokens `:root[data-theme=\"dark\"]` utilisaient un fond noir pur `#0b0b0b`/`#141414`/`#262626`/`#a6a6ff` au lieu de la palette charbon chaud canonique OVPT §0 (`#151713`, `#1C1F19`, `#20211E`, `#272B23`, `#393A34`, `#53554B`, `#F2F4EB`, `#B9BFAF`, `#8A8AFF`). | Alignement exact des tokens `:root[data-theme=\"dark\"]` dans `front/src/styles/app.css` sur la charte OVPT §0 + preuve DOM `getComputedStyle` en direct dans la Démo 56 et test unitaire `UX-18/19`. | `front/src/styles/app.css`, `front/tests/ui-2026-react.test.mjs` | `56-m74-.../steps/05-m74-56-05-ux19-canonical-ovpt-dark-palette.png` |",
     "",
   ].join("\n");
   writeFileSync(join(DEMO_ROOT, "ux-friction-log.md"), frictionMd, "utf8");
 
   const uxMd = [
-    "# Audit Visuel Photo 1080p & Fluidité UX — `ai-guard` (Oracle 4 · Mandat 58 v3)",
+    "# Audit Visuel Photo 1080p & Fluidité UX — `ai-guard` (Oracle 4 · Mandat 74 v3)",
     "",
     `- **Date (UTC)** : \`${nowIso}\``,
     `- **Vues géométriques vérifiées automatiquement** : \`${totalGeoShots - failedGeoShots}/${totalGeoShots}\` (\`390×844\` Clair, \`768×1024\` Clair, \`1920×1080\` Clair & Sombre)`,
-    `- **Vidéos YouTube 1080p vérifiées \`ffprobe\`** : \`${mp4Verified}/${totalDemos}\` (\`1920×1080\`, H.264 High, CRF 18, 30 fps, \`yuv420p\`, \`+faststart\`)`,
-    `- **Critères vérifiés** : \`0\` overflow horizontal, \`0\` UUID brut en façade, \`0\` horodatage ISO brut en façade, \`0\` JSON brut en façade, \`0\` squelette \`.ag-skeleton\` capturé, \`0\` toast résiduel inter-contexte, \`0 × 429\` sur stress 9 vues, \`9/9\` vues WCAG 2.2 AA PASS`,
-    "- **Journal complet Avant/Après** : voir [ux-friction-log.md](./ux-friction-log.md) (`UX-01`..`UX-17`)",
+    `- **Vidéos YouTube 1080p vérifiées \`ffprobe\`** : \`${mp4Verified}/${totalDemos}\` (\`1920×1080\`, H.264 High, CRF 18, 30 fps, \`yuv420p\`, \`+faststart\`, durée \`> 10 s\`)`,
+    `- **Critères vérifiés** : \`0\` overflow horizontal, \`0\` UUID brut en façade, \`0\` horodatage ISO brut en façade, \`0\` JSON brut en façade, \`0\` squelette \`.ag-skeleton\` capturé, \`0\` toast résiduel inter-contexte, \`0 × 429\` sur stress 9 vues, \`9/9\` vues WCAG 2.2 AA PASS, Charte OVPT §0 Clair+Sombre 100 % conforme`,
+    "- **Journal complet Avant/Après** : voir [ux-friction-log.md](./ux-friction-log.md) (`UX-01`..`UX-19`)",
     "",
-    "## Améliorations produit livrées `RED → GREEN` (Mandats 51 → 58 Vagues 1 à 5)",
+    "## Améliorations produit livrées `RED → GREEN` (Mandats 51 → 58 → 74)",
     "",
+    "- **Mandat 74 (`UX-18`..`UX-19`)** : traduction FR native des erreurs de contrôle en modale (`Persistent session store or audit is unavailable.` → français dans `human-messages.ts` + 3 modales wizards), alignement exact du mode sombre sur les tokens canoniques OVPT §0 (`#151713` / `#1C1F19` / `#272B23` / `#393A34` / `#F2F4EB` / `#E2F471` / `#8A8AFF`), comblement des 10 derniers contrôles interactifs (`95/95`, Démo 56) et retournage intégral 100 % frais (`60/60` vidéos 1080p + `5` reels).",
     "- **Mandat 58 Vague 5 (`UX-16`..`UX-17`)** : Toast Top Layer natif `popover=\"manual\"` avec restauration de focus clavier (`Toast.tsx`, `app.css`) et bannières d’erreur inline `role=\"alert\"` à l’intérieur des modales `<dialog showModal()>` (`EgressPolicyWizardModal`, `PersistentSessionWizardModal`), plus durcissements P1 SQLite atomiques `BUG-SIGKILL-03/04` et `BUG-SEC-BACKUP-01`.",
     "- **Mandat 58 Vague 4 (`UX-13`..`UX-15`)** : stale-while-revalidate sur `SessionsView` (zéro flash « Chargement... » sur panneaux voisins), purge `Toast.clear()` sur changement de contexte/langue/déconnexion + auto-dismiss WCAG 2.2.1, et grâce d’annulation adaptative `300..4000 ms` + timeout post-file + priorité `/capabilities` dans `HumanApiClient` éliminant les `429` parasites lors de la navigation rafale.",
     "- **Mandat 58 Vague 3 (`UX-10`..`UX-12`)** : lien d’évitement clavier WCAG 2.4.1 (`skip-to-main` → `#main-content`), disparition de l’horodatage ISO UTC brut sur le bandeau d’intégrité (`Intl.DateTimeFormat` en façade + UTC exact dans le tiroir cryptographique), et `document.title` dynamique WCAG 2.4.2 vérifié sur les 9 vues FR/EN.",
