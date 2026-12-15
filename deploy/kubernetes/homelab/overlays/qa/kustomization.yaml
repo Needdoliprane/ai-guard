@@ -19,5 +19,5 @@ patches:
 images:
   - name: ghcr.io/needdoliprane/ai-guard-control
     newName: docker.io/dolicorp/ai-guard-control
-    newTag: sha-06289cdf0bdf
-    digest: sha256:36dfd8d03f27855c8dd15edec03a161dd328ec38a638ff96e611c3bf0da95560
+    newTag: sha-79ac87485659
+    digest: sha256:32e92d90aafaef4e0bc3da3d099417890893b056c1e8b3a0360a73ea6a7b0c8c
