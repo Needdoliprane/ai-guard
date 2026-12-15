@@ -317,3 +317,24 @@ test("EphemeralSandboxesPanel et ephemeral-sandboxes-model respectent le contrat
   assert.match(panelSrc, /ephemeral-sandbox-inspection-drawer/);
   assert.match(panelSrc, /ephemeral-sandbox-kill-dialog/);
 });
+
+test("UX-13/14/15: stale-while-revalidate SessionsView, context/locale-safe Toast.clear(), and abort unwind grace in HumanApiClient", () => {
+  const sessionsSrc = readFileSync(join(frontRoot, "src", "views", "SessionsView.tsx"), "utf8");
+  assert.match(sessionsSrc, /hasLoadedOnceRef/);
+  assert.match(sessionsSrc, /if \(!hasLoadedOnceRef\.current\)/);
+
+  const toastSrc = readFileSync(join(frontRoot, "src", "ui", "Toast.tsx"), "utf8");
+  assert.match(toastSrc, /clear:\s*\(\)\s*=>\s*void/);
+  assert.match(toastSrc, /scheduleDismiss\(id,\s*toast\.tone === "error"\s*\?\s*12000\s*:\s*4500\)/);
+  assert.match(toastSrc, /onMouseEnter=/);
+
+  const appSrc = readFileSync(join(frontRoot, "src", "App.tsx"), "utf8");
+  assert.ok(
+    (appSrc.match(/toast\.clear\(\)/g) ?? []).length >= 4,
+    "App.tsx must clear toasts on locale switch, context switch, teardownSession, and handleSignOut",
+  );
+
+  const apiSrc = readFileSync(join(frontRoot, "src", "human-api.ts"), "utf8");
+  assert.match(apiSrc, /#abortUnwindGraceMs\s*=\s*300/);
+  assert.match(apiSrc, /#abortTimers/);
+});

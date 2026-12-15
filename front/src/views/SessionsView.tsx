@@ -263,6 +263,13 @@ export function SessionsView({
   const [stopping, setStopping] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
+  // UX-13: Stale-while-revalidate flag so background refreshes after exec/checkpoint
+  // never flash already-rendered sibling panels ("Nouvelle session IA", "Canal de consignes")
+  // back into "Chargement...".
+  const hasLoadedOnceRef = useRef(false);
+  useEffect(() => {
+    hasLoadedOnceRef.current = false;
+  }, [context.id]);
 
   useEffect(() => {
     if (autoOpenWizard && persistentEnabled && offers.prepare) {
@@ -290,9 +297,11 @@ export function SessionsView({
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
-    setSessionsLoading(true);
-    if (offers.prepare && context.mode === "personal") setTargetsLoading(true);
-    if (persistentEnabled) setPsLoading(true);
+    if (!hasLoadedOnceRef.current) {
+      setSessionsLoading(true);
+      if (offers.prepare && context.mode === "personal") setTargetsLoading(true);
+      if (persistentEnabled) setPsLoading(true);
+    }
 
     const workspacesEnabled = capabilities?.features.aifm_mode2_enabled !== false;
     setSessionsLoadError(null);
@@ -392,6 +401,7 @@ export function SessionsView({
       setEphReadFailed(true);
       setEphemeralSandboxes(null);
     }
+    hasLoadedOnceRef.current = true;
     setTargetsLoading(false);
     setSessionsLoading(false);
     setPsLoading(false);

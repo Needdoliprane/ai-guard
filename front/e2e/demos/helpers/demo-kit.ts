@@ -991,6 +991,10 @@ export interface EnterpriseOidcUserProfile {
   id: string;
   subject: string;
   displayName: string;
+  /** Optional tenant override for true multi-tenant gateways (defaults to stack tenantId). */
+  tenantId?: string;
+  /** Optional organization label for multi-tenant gateways (defaults to "Astérive Systèmes"). */
+  organizationId?: string;
   /** Optional `groups` claim (absent for Entreprise B affectation-only users). */
   groups?: string[];
   /** Optional `affectation` claim (delimited string or string array). */
@@ -1011,6 +1015,8 @@ export interface EnterpriseOidcOptions {
 export interface LoopbackOidcIdpHandle {
   issuer: string;
   setActiveUser: (profileId: string) => void;
+  /** Signs a real RS256 access token for direct adversarial API probes (e.g., cross-tenant 403). */
+  mintAccessToken: (profileId: string) => string;
   stats: () => { authorizeCount: number; tokenCount: number; pkceVerifiedCount: number };
   close: () => Promise<void>;
 }
@@ -1801,6 +1807,26 @@ async function startLoopbackOidcIdpServer(
     setActiveUser: (profileId: string) => {
       activeUserId = profileId;
     },
+    mintAccessToken: (profileId: string) => {
+      const u = users.find((x) => x.id === profileId);
+      if (!u) throw new Error(`Unknown OIDC user profile: ${profileId}`);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const extraClaims: Record<string, unknown> = {};
+      if (u.groups !== undefined) extraClaims.groups = u.groups;
+      if (u.affectation !== undefined) extraClaims.affectation = u.affectation;
+      return signJwt({
+        iss: issuer,
+        sub: u.subject,
+        aud: "guard-api",
+        azp: "web-public",
+        exp: nowSec + 600,
+        iat: nowSec,
+        jti: `at-probe-${crypto.randomUUID()}`,
+        typ: "Bearer",
+        roles: u.roles ?? ["admin-ai-guard"],
+        ...extraClaims,
+      });
+    },
     stats: () => ({ authorizeCount, tokenCount, pkceVerifiedCount }),
     close: () => new Promise<void>((res) => server.close(() => res())),
   };
@@ -1932,6 +1958,18 @@ export async function startNativePersistentDemoStack(opts: {
       "stop_session",
       "settle_execution",
     ];
+    const byTenant = new Map<
+      string,
+      { organizationId: string; users: EnterpriseOidcUserProfile[] }
+    >();
+    for (const u of opts.enterpriseOidc.users) {
+      const tid = u.tenantId ?? tenantId;
+      const org = u.organizationId ?? "Astérive Systèmes";
+      const bucket = byTenant.get(tid);
+      if (bucket) bucket.users.push(u);
+      else byTenant.set(tid, { organizationId: org, users: [u] });
+    }
+    const tenantEntries = Array.from(byTenant.entries());
     const setupManifest = {
       version: 2,
       gateway: {
@@ -1974,8 +2012,8 @@ export async function startNativePersistentDemoStack(opts: {
         },
       },
       authentication_policy: {
-        max_records: 2000,
-        max_serialized_bytes: 2_097_152,
+        max_records: Math.max(2000, 1000 + tenantEntries.length * 1500),
+        max_serialized_bytes: Math.max(2_097_152, 1_048_576 + tenantEntries.length * 2_097_152),
         approved_clients: [
           { issuer: oidcIdp.issuer, client_id: "web-public" },
           { issuer: oidcIdp.issuer, client_id: "cli-public" },
@@ -1984,32 +2022,28 @@ export async function startNativePersistentDemoStack(opts: {
       capacity_plan: {
         version: 1,
         unscoped: { max_records: 100, max_serialized_bytes: 262_144 },
-        tenants: [
-          {
-            tenant_id: tenantId,
-            capacity: { max_records: 1000, max_serialized_bytes: 1_048_576 },
-          },
-        ],
+        tenants: tenantEntries.map(([tid]) => ({
+          tenant_id: tid,
+          capacity: { max_records: 1000, max_serialized_bytes: 1_048_576 },
+        })),
       },
       ca_bundle_pem: null,
-      tenants: [
-        {
-          tenant_id: tenantId,
-          organization_id: "Astérive Systèmes",
-          worker_quota: {
-            version: 1,
-            max_active_workers: 10,
-            max_cpu_millis: 12000,
-            max_memory_bytes: 8_589_934_592,
-            max_timeout_seconds: 3600,
-          },
-          identities: opts.enterpriseOidc.users.map((u) => ({
-            principal: { kind: "human_oidc", issuer: oidcIdp!.issuer, subject: u.subject },
-            display_name: u.displayName,
-            capabilities: allCaps,
-          })),
+      tenants: tenantEntries.map(([tid, bucket]) => ({
+        tenant_id: tid,
+        organization_id: bucket.organizationId,
+        worker_quota: {
+          version: 1,
+          max_active_workers: 10,
+          max_cpu_millis: 12000,
+          max_memory_bytes: 8_589_934_592,
+          max_timeout_seconds: 3600,
         },
-      ],
+        identities: bucket.users.map((u) => ({
+          principal: { kind: "human_oidc", issuer: oidcIdp!.issuer, subject: u.subject },
+          display_name: u.displayName,
+          capabilities: allCaps,
+        })),
+      })),
     };
     execFileSync(binPath, ["setup", "prepare", "--input", "-", "--output-dir", installDir], {
       input: JSON.stringify(setupManifest),
@@ -2048,7 +2082,9 @@ export async function startNativePersistentDemoStack(opts: {
     adminToken = readFileSync(parsed.initial_operator.credential_file, "utf8").trim();
     scanSecrets.push(adminToken);
   }
-  const tenantAuditDbPath = join(installDir, "tenants", tenantId, "audit.sqlite");
+  const tenantAuditDbPath = existsSync(join(installDir, "events.sqlite"))
+    ? join(installDir, "events.sqlite")
+    : join(installDir, "tenants", tenantId, "audit.sqlite");
   let aifmDbPath: string | null = null;
 
   // Optional GuardPort v1.1 config (`--guard-v1-config`)
