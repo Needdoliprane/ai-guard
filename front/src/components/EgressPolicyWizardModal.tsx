@@ -32,6 +32,7 @@ import type {
   EgressPolicySelectorV1,
 } from "../guard-telemetry-model.ts";
 import { humanHostCategoryLabel, humanSimulationLayerLabel } from "../human-display.ts";
+import { translateControlError } from "../human-messages.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { NativeDialog } from "../ui/Dialog.tsx";
 import { Combobox, type ComboboxOption } from "../ui/Combobox.tsx";
@@ -57,7 +58,7 @@ const FALLBACK_PRESETS: readonly SecurityPresetV1[] = [
     id: "balanced",
     label_fr: "Équilibré",
     label_en: "Balanced",
-    description_fr: "Dépôts code & paquets standards (GitHub, crates.io, npm) pour 24 h.",
+    description_fr: "Dépôts code & paquets standards (GitHub, crates.io, npm) pour 24\u00a0h.",
     description_en: "Standard code & package registries (GitHub, crates.io, npm) for 24h.",
     ttl_hours: 24,
     destinations: [
@@ -82,7 +83,7 @@ const EXTRA_CURATED_PRESETS: readonly SecurityPresetV1[] = [
     id: "ai_dev",
     label_fr: "Développement IA",
     label_en: "AI Development",
-    description_fr: "Code, paquets & fournisseurs IA standards (8 hôtes HTTPS) pour 24 h.",
+    description_fr: "Code, paquets & fournisseurs IA standards (8 hôtes HTTPS) pour 24\u00a0h.",
     description_en: "Code, packages & standard AI providers (8 HTTPS hosts) for 24h.",
     ttl_hours: 24,
     destinations: [
@@ -270,6 +271,8 @@ export function EgressPolicyWizardModal({
   const [explainError, setExplainError] = useState<string | null>(null);
 
   const [committing, setCommitting] = useState(false);
+  // UX-17: Surface modal validation/commit errors inline inside <dialog> (never behind inert backdrop).
+  const [modalError, setModalError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -278,6 +281,7 @@ export function EgressPolicyWizardModal({
     setSimError(null);
     setExplanation(null);
     setExplainError(null);
+    setModalError(null);
     setHostPick("");
     setPortPick("443");
     setBulkOpen(false);
@@ -333,13 +337,14 @@ export function EgressPolicyWizardModal({
     const rawHost = hostPick.trim();
     const portNum = Number(portPick);
     if (!rawHost) {
-      toast.error(locale === "fr" ? "Choisissez ou saisissez un domaine." : "Pick or enter a host.");
+      setModalError(locale === "fr" ? "Choisissez ou saisissez un domaine." : "Pick or enter a host.");
       return;
     }
     if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      toast.error(locale === "fr" ? "Port invalide (1–65535)." : "Invalid port (1–65535).");
+      setModalError(locale === "fr" ? "Port invalide (1–65535)." : "Invalid port (1–65535).");
       return;
     }
+    setModalError(null);
     const protocol: CatalogDestinationV1["protocol"] = portNum === 80 ? "http" : portNum === 443 ? "https" : "tcp";
     setDestinations((prev) => [...prev, { host: rawHost, port: portNum, protocol }]);
     setHostPick("");
@@ -353,18 +358,20 @@ export function EgressPolicyWizardModal({
     setSelectedPresetId(null);
     setSimulation(null);
     setExplanation(null);
+    setModalError(null);
   };
 
   const applyBulkImport = () => {
     const parsed = parseBulkDestinations(bulkText);
     if (parsed.length === 0) {
-      toast.error(
+      setModalError(
         locale === "fr"
           ? "Aucune destination valide détectée dans le texte collé."
           : "No valid destination detected in pasted text.",
       );
       return;
     }
+    setModalError(null);
     const existingKeys = new Set(destinations.map((d) => `${d.host.toLowerCase()}:${d.port}`));
     const fresh: CatalogDestinationV1[] = [];
     for (const d of parsed) {
@@ -439,7 +446,7 @@ export function EgressPolicyWizardModal({
             : "Sensitive secret detected and refused (zero-secret policy).",
         );
       } else {
-        setSimError(err instanceof Error ? err.message : t("unavailable"));
+        setSimError(locale === "fr" ? translateControlError(err) : err instanceof Error ? err.message : t("unavailable"));
       }
       setStep(2);
     } finally {
@@ -468,7 +475,7 @@ export function EgressPolicyWizardModal({
       });
       setExplanation(res);
     } catch (err) {
-      setExplainError(err instanceof Error ? err.message : t("unavailable"));
+      setExplainError(locale === "fr" ? translateControlError(err) : err instanceof Error ? err.message : t("unavailable"));
     } finally {
       explainingRef.current = false;
       setExplaining(false);
@@ -500,7 +507,7 @@ export function EgressPolicyWizardModal({
       });
       setSimulation(res);
     } catch (err) {
-      setSimError(err instanceof Error ? err.message : t("unavailable"));
+      setSimError(locale === "fr" ? translateControlError(err) : err instanceof Error ? err.message : t("unavailable"));
     } finally {
       setSimulating(false);
     }
@@ -532,12 +539,15 @@ export function EgressPolicyWizardModal({
     return { added, kept, removed };
   }, [currentActivePolicy, effectiveDestinations]);
 
+  const committingRef = useRef(false);
   const handleCommit = async () => {
-    if (committing) return;
+    if (committingRef.current || committing) return;
+    committingRef.current = true;
     const selector: EgressPolicySelectorV1 =
       targetScope === "tenant" ? { kind: "tenant" } : { kind: "session", session_id: sessionId.trim() };
 
     setCommitting(true);
+    setModalError(null);
     try {
       const inspection = await api.inspectEgressPolicy(selector);
 
@@ -571,7 +581,7 @@ export function EgressPolicyWizardModal({
       let tenantCeiling: { revision: number; epoch: number; digest: string } | null = null;
       if (selector.kind === "session") {
         if (inspection.tenant_ceiling.status !== "active") {
-          toast.error(
+          setModalError(
             locale === "fr"
               ? "Définissez d’abord un plafond organisation actif avant d’autoriser une session."
               : "Configure an active organization ceiling before adding a session rule.",
@@ -624,8 +634,9 @@ export function EgressPolicyWizardModal({
       onClose();
       await onCommitted();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("unavailable"));
+      setModalError(locale === "fr" ? translateControlError(err) : err instanceof Error ? err.message : t("unavailable"));
     } finally {
+      committingRef.current = false;
       setCommitting(false);
     }
   };
@@ -717,6 +728,17 @@ export function EgressPolicyWizardModal({
             </li>
           ))}
         </ol>
+
+        {modalError ? (
+          <div
+            role="alert"
+            data-testid="egress-wizard-inline-error"
+            className="flex items-start gap-2 rounded-xl border border-[var(--rose-border)] bg-[var(--rose-bg)] px-3.5 py-2.5 text-xs text-[var(--rose-ink)]"
+          >
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+            <span className="flex-1">{modalError}</span>
+          </div>
+        ) : null}
 
         {/* STEP 1: Presets & Combobox Host Selection */}
         {step === 1 ? (

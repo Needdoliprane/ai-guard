@@ -2229,6 +2229,151 @@ async fn an_expired_owned_session_is_closed_by_the_next_admission_of_its_tenant(
     Ok(())
 }
 
+/// OPUS-179: an owned Web session that is no longer fresh is swept like a
+/// native one. Reaching the 64-session per-principal cap with expired Web
+/// sessions no longer locks out the principal with `429 capacity_exhausted`:
+/// the next admission retires the expired Web sessions, records their Expired
+/// closes in Auth5, and opens.
+#[tokio::test]
+async fn opus_179_expired_owned_web_sessions_are_swept_and_never_lock_out_their_principal()
+-> anyhow::Result<()> {
+    let files = owned_tempdir()?;
+    let root = files.path().join("native");
+    let (issuer, client) = prepare(&root, 128, false)?;
+    let (state, oidc, public, native) = owned_routers(&root).await?;
+    let web_client = oidc.config.provider.web_client_id.clone();
+    let mut expired_web = Vec::new();
+    for index in 0..2u8 {
+        let raw = controlled::signed_token(
+            &issuer,
+            &web_client,
+            "reader",
+            None,
+            &["reader"],
+            &format!("web-{index}"),
+            300,
+        );
+        let access = oidc.provider.verify_access(&raw).await.unwrap();
+        // What the callback holds while it installs: its exchange marker.
+        let (key, transaction, session) = ([index; 32], Uuid::new_v4(), Uuid::new_v4());
+        oidc.registry.lock().unwrap().exchanging.insert(
+            key,
+            ExchangeMarker {
+                transaction_id: transaction,
+                session_id: session,
+                expected_correlation_token: [0; 32],
+                created: Instant::now(),
+            },
+        );
+        let binding = state
+            .blocking_identity(move |state| {
+                let oidc = configured(&state)?;
+                let record = record(
+                    &oidc,
+                    Action::Login,
+                    session,
+                    &oidc.config.provider.web_client_id,
+                    None,
+                    Some(transaction),
+                    Uuid::new_v4(),
+                );
+                install(
+                    &state,
+                    &oidc,
+                    NewAdmission {
+                        record,
+                        access,
+                        raw: &raw,
+                        refresh: None,
+                        logout_context: None,
+                        kind: SessionKind::WebPkce,
+                        browser_transaction: Some((key, transaction)),
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        // Delivered: the callback drops its marker once installed.
+        oidc.registry.lock().unwrap().exchanging.remove(&key);
+        assert_eq!(
+            owned_session_state(&state, binding.session_id)?,
+            Some(SessionState::Active)
+        );
+        expired_web.push(binding.session_id);
+    }
+    // Fill the remaining 62 slots of the 64-session per-principal cap with
+    // fresh Web sessions so the principal is exactly at cap before expiry sweep,
+    // without overflowing MAX_EPOCH_TIME in unoptimized debug builds.
+    let mut fresh_web = Vec::new();
+    {
+        let mut registry = oidc.registry.lock().unwrap();
+        let template_id = expired_web[0].to_string();
+        let template_proof = registry.sessions[&template_id].proof.clone();
+        let template_binding = registry.sessions[&template_id].binding.clone();
+        let template_access = Arc::clone(&registry.sessions[&template_id].access);
+        let template_created = registry.sessions[&template_id].created;
+        let template_used = registry.sessions[&template_id].used;
+        let template_max_expiry = registry.sessions[&template_id].maximum_expiry;
+        let template_capacity_tenant = registry.sessions[&template_id].capacity_tenant;
+        for index in 2..64u8 {
+            let sid = Uuid::new_v4();
+            let mut proof = template_proof.clone();
+            proof.authentication_id = sid.to_string();
+            proof.digest[0] ^= index;
+            let mut binding = template_binding.clone();
+            binding.session_id = sid;
+            registry.sessions.insert(
+                sid.to_string(),
+                Session {
+                    proof,
+                    binding,
+                    access: Arc::clone(&template_access),
+                    logout_context: None,
+                    created: template_created,
+                    used: template_used,
+                    rotating: false,
+                    pending_refresh: None,
+                    maximum_expiry: template_max_expiry,
+                    registry_tenants: None,
+                    capacity_tenant: template_capacity_tenant,
+                },
+            );
+            fresh_web.push(sid);
+        }
+        assert_eq!(registry.sessions.len(), 64);
+        // Past their absolute deadline: no longer fresh, still registered.
+        for id in &expired_web {
+            registry
+                .sessions
+                .get_mut(&id.to_string())
+                .unwrap()
+                .proof
+                .deadline = Instant::now();
+        }
+    }
+    admit_native_session(&public, &native, &reader_token(&issuer, &client, "next")).await?;
+    {
+        let registry = oidc.registry.lock().unwrap();
+        assert!(registry.owned_close_debt.is_empty());
+        for id in &expired_web {
+            assert!(!registry.sessions.contains_key(&id.to_string()), "{id}");
+        }
+        for id in &fresh_web {
+            assert!(registry.sessions.contains_key(&id.to_string()), "{id}");
+        }
+    }
+    for id in &expired_web {
+        assert_eq!(
+            owned_session_state(&state, *id)?,
+            Some(SessionState::Closed {
+                reason: Reason::Expired,
+            }),
+            "{id}"
+        );
+    }
+    Ok(())
+}
+
 /// A logout whose bounded wait ends with the gate still held owes its close
 /// as `write_gate_busy`, reported by the CLI profile; access is already gone,
 /// and the next admission of its tenant records the close.

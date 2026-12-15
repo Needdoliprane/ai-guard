@@ -45,7 +45,10 @@ use std::{
         unix::{ffi::OsStrExt, fs::MetadataExt, fs::OpenOptionsExt},
     },
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// Absolute ceiling in addition to each caller's smaller input bound.
@@ -429,6 +432,7 @@ impl Directory {
             bytes: Vec::new(),
             digest: String::new(),
             remove_on_drop: true,
+            flock_held: AtomicBool::new(false),
         };
         check_private_file(&inner.file)?;
         inner
@@ -457,10 +461,20 @@ struct FileInner {
     bytes: Vec<u8>,
     digest: String,
     remove_on_drop: bool,
+    flock_held: AtomicBool,
 }
 
 impl Drop for FileInner {
     fn drop(&mut self) {
+        if self.flock_held.load(Ordering::Acquire) {
+            // Explicitly release LOCK_EX on the final Arc drop so a concurrent
+            // fork() child briefly inheriting this CLOEXEC open file description
+            // until execve() cannot retain the advisory lock across immediate reopen.
+            // SAFETY: valid retained descriptor still owned by `self.file`.
+            unsafe {
+                let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
         if self.remove_on_drop {
             // Best effort only. Failure leaves a residual snapshot for diagnosis.
             // The retained FD selects the original parent even after its rename.
@@ -929,6 +943,7 @@ fn read_private(parent: Arc<Anchor>, name: &OsStr, max_bytes: u64) -> Result<Pri
         bytes,
         digest,
         remove_on_drop: false,
+        flock_held: AtomicBool::new(false),
     }));
     private_file.revalidate()?;
     Ok(private_file)

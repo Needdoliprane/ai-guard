@@ -33,6 +33,7 @@ export function NativeDialog({
   dataTestId,
 }: NativeDialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
+  const programmaticCloseRef = useRef(false);
   const titleId = useId();
   const { t } = useI18n();
 
@@ -40,6 +41,7 @@ export function NativeDialog({
     const el = ref.current;
     if (!el) return;
     if (open) {
+      programmaticCloseRef.current = false;
       if (!el.open) {
         try {
           el.showModal();
@@ -48,6 +50,7 @@ export function NativeDialog({
         }
       }
     } else if (el.open) {
+      programmaticCloseRef.current = true;
       el.close();
     }
   }, [open]);
@@ -57,6 +60,10 @@ export function NativeDialog({
     if (!el) return;
     const handleClose = () => {
       el.returnValue = "";
+      if (programmaticCloseRef.current || el.open) {
+        programmaticCloseRef.current = false;
+        return;
+      }
       onClose();
     };
     // Backdrop click light-dismiss fallback (for browsers without closedby="any")

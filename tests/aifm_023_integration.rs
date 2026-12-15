@@ -1834,6 +1834,8 @@ impl TestHarness {
                 policy_digest: policy_digest.into(),
                 image_digest: IMAGE_DIGEST.into(),
                 expires_at,
+                data_workspace_id: None,
+                data_workspace_slug: None,
             },
             workflow_digest: ABC_V7_SHA256.into(),
             expected_policy_generation,
@@ -3635,6 +3637,7 @@ async fn case_10_cancel_uid_precondition_conflict_and_confirmed_remove_quota_rel
         job_uid: Some(orig_job_uid.clone()),
         pod_uid: None,
         reason: Some("cleanup_test".into()),
+        data_workspace_id: None,
     };
     let (st_rm_conflict, err_rm_conflict) = h
         .call(
@@ -3708,6 +3711,7 @@ async fn case_10_cancel_uid_precondition_conflict_and_confirmed_remove_quota_rel
         job_uid: Some(orig_job_uid.clone()),
         pod_uid: None,
         reason: Some("operator_cancel".into()),
+        data_workspace_id: None,
     };
     let (st_cancel, _) = h
         .call(
@@ -3729,6 +3733,7 @@ async fn case_10_cancel_uid_precondition_conflict_and_confirmed_remove_quota_rel
         job_uid: Some(orig_job_uid.clone()),
         pod_uid: None,
         reason: Some("operator_remove".into()),
+        data_workspace_id: None,
     };
     let (st_rm2, _) = h
         .call(
@@ -3970,6 +3975,7 @@ async fn case_11_j05_gvisor_qualification_failure_modes_and_nominal_format_lot_e
                         job_uid: Some(job_uid),
                         pod_uid: failed.pod_uid.clone(),
                         reason: Some("cleanup_failed".into()),
+                        data_workspace_id: None,
                     })
                     .unwrap(),
                 ),
@@ -4223,6 +4229,7 @@ async fn case_11_j05_gvisor_qualification_failure_modes_and_nominal_format_lot_e
                     job_uid: Some(job_uid),
                     pod_uid: Some(pod_uid),
                     reason: Some("nominal_complete".into()),
+                    data_workspace_id: None,
                 })
                 .unwrap(),
             ),
@@ -4920,6 +4927,7 @@ async fn reg_11_002_failed_k8s_create_transient_replay_and_definitive_4xx_quota_
                     job_uid: obs2b.job_uid.clone(),
                     pod_uid: None,
                     reason: Some("retry_after_remove".into()),
+                    data_workspace_id: None,
                 })
                 .unwrap(),
             ),
@@ -5267,6 +5275,7 @@ async fn reg_11_005_cancel_remove_propagates_get_job_error_without_false_202() {
             job_uid: None,
             pod_uid: None,
             reason: Some("probe_failure".into()),
+            data_workspace_id: None,
         };
         let (st, err) = h
             .call(
@@ -5303,6 +5312,7 @@ async fn reg_11_005_cancel_remove_propagates_get_job_error_without_false_202() {
         job_uid: None,
         pod_uid: None,
         reason: Some("confirmed_absent".into()),
+        data_workspace_id: None,
     };
     let (st_ok, _) = h
         .call(
@@ -5375,6 +5385,7 @@ async fn reg_11_006_reason_redacted_in_sqlite_wal_and_read_responses() {
         job_uid: obs.job_uid.clone(),
         pod_uid: None,
         reason: Some(format!("cancel_leak={}", h.operator_token)),
+        data_workspace_id: None,
     };
     let (st_c, val_c) = h
         .call(
@@ -5397,6 +5408,7 @@ async fn reg_11_006_reason_redacted_in_sqlite_wal_and_read_responses() {
         job_uid: obs.job_uid.clone(),
         pod_uid: None,
         reason: Some(format!("remove_leak={}", h.admin_token)),
+        data_workspace_id: None,
     };
     let (st_r, val_r) = h
         .call(
@@ -5898,6 +5910,7 @@ async fn reg_11_013_precondition_conflict_releases_quota_when_orig_pods_absent_w
         job_uid: Some(orig_uid),
         pod_uid: None,
         reason: Some("foreign_recreation_cleanup".into()),
+        data_workspace_id: None,
     };
     let (st_rm, val_rm) = h
         .call(
@@ -6502,6 +6515,7 @@ async fn upgraded_v1_companion_preserves_history_and_allows_distinct_mission_att
             "mission-ns",
             &deterministic_job_name(req.mission.mission_id, req.mission.attempt_id, 1),
             1,
+            None,
             BASE_NOW,
         )
     };
@@ -6722,7 +6736,7 @@ async fn worker_v2_profiles_real_tls_k8s_preflight_manifest_mounts_and_aifm023_n
     assert_eq!(h_runc.k8s.job_create_calls(), 0);
 
     // 3. Qualified Kata (`kata-qemu`) + worker_mtls_secret_name + bounded C12 NetworkPolicy:
-    //    test worker-v2, worker-v2-j05, worker-v2-web AND non-regression of bootstrap-abc-v1 + j05.
+    //    test worker-v2, worker-v2-j05 (worker-v2-web refused per OPUS-031) AND non-regression of bootstrap-abc-v1 + j05.
     let h = TestHarness::new_configured(
         8,
         Some(("kata-containers", "kata-qemu")),
@@ -6730,6 +6744,9 @@ async fn worker_v2_profiles_real_tls_k8s_preflight_manifest_mounts_and_aifm023_n
         Some("unleash-worker-mtls"),
     )
     .await;
+    h.aifm_service
+        .attach_egress_policy(test_c12_egress_policy())
+        .unwrap();
     let policy_obs = h.observe_policy().await;
     let submit_uri = format!(
         "/api/v1/installations/{}/mission-operations",
@@ -6797,8 +6814,8 @@ async fn worker_v2_profiles_real_tls_k8s_preflight_manifest_mounts_and_aifm023_n
     assert_eq!(err_wild["code"], "SANDBOX_NOT_QUALIFIED");
     assert_eq!(h.k8s.job_create_calls(), 0);
 
-    // 3c. Install baseline deny-all + narrow pinned AIFM C12 mTLS allow policy -> all 3 worker-v2*
-    //     profiles succeed over real TLS KubernetesJobBackend!
+    // 3c. Install baseline deny-all + narrow pinned AIFM C12 mTLS allow policy -> worker-v2 and
+    //     worker-v2-j05 succeed over real TLS KubernetesJobBackend; worker-v2-web is refused (OPUS-031).
     h.k8s.set_network_policies(vec![
         default_deny_all_egress_network_policy(),
         json!({
@@ -6828,7 +6845,6 @@ async fn worker_v2_profiles_real_tls_k8s_preflight_manifest_mounts_and_aifm023_n
     for (profile_name, expected_egress_mode, expected_mem) in [
         ("worker-v2", "c12-only", "2048Mi"),
         ("worker-v2-j05", "c12-only", "4096Mi"),
-        ("worker-v2-web", "c12-and-web-permits", "4096Mi"),
     ] {
         let req = h.mission_request(
             Uuid::new_v4(),
@@ -6888,6 +6904,14 @@ async fn worker_v2_profiles_real_tls_k8s_preflight_manifest_mounts_and_aifm023_n
         }));
         assert!(env.iter().any(|e| {
             e["name"] == "AIGUARD_WORKER_EGRESS_MODE" && e["value"] == expected_egress_mode
+        }));
+        assert_eq!(worker["args"], json!(["worker", "mission"]));
+        assert!(env.iter().any(|e| {
+            e["name"] == "AIGUARD_C12_BASE_URL"
+                && e["value"] == "https://aifm-c12.aifm-system.svc.cluster.local:8443"
+        }));
+        assert!(env.iter().any(|e| {
+            e["name"] == "AIGUARD_POLICY_DIGEST" && e["value"] == policy_obs.content_sha256
         }));
     }
 
@@ -7102,6 +7126,8 @@ async fn worker_v2_real_tls_suspend_resume_pod2_and_forbidden_audience_preflight
                 policy_digest: policy_sha,
                 image_digest: IMAGE_DIGEST.into(),
                 expires_at: BASE_NOW + 600,
+                data_workspace_id: None,
+                data_workspace_slug: None,
             },
             workflow_digest: ABC_V7_SHA256.into(),
             expected_policy_generation: 1,
@@ -7145,6 +7171,9 @@ async fn worker_v2_real_tls_suspend_resume_pod2_and_forbidden_audience_preflight
         Some("unleash.worker.mtls"),
     )
     .await;
+    h.aifm_service
+        .attach_egress_policy(test_c12_egress_policy())
+        .unwrap();
     let policy_obs = h.observe_policy().await;
     let submit_uri = format!(
         "/api/v1/installations/{}/mission-operations",
@@ -7241,6 +7270,7 @@ async fn worker_v2_real_tls_suspend_resume_pod2_and_forbidden_audience_preflight
         checkpoint_generation: 1,
         approval_expires_at: Some(BASE_NOW + 300),
         reason: Some("require_approval".into()),
+        data_workspace_id: None,
     };
     let suspend_uri = format!(
         "/api/v1/installations/{}/mission-operations/{op1_id}/suspend-for-approval",
@@ -7278,6 +7308,7 @@ async fn worker_v2_real_tls_suspend_resume_pod2_and_forbidden_audience_preflight
         checkpoint_sha256: ckpt_sha.clone(),
         checkpoint_generation: 1,
         expires_at: BASE_NOW + 600,
+        data_workspace_id: None,
     };
     let resume_uri = format!(
         "/api/v1/installations/{}/mission-operations/{op1_id}/resume",
@@ -7441,6 +7472,7 @@ async fn cdx_guard_010_023_024_suspend_unknown_uid_policy_seal_and_permit_api() 
         checkpoint_generation: 1,
         approval_expires_at: Some(BASE_NOW + 300),
         reason: Some("approval_required_while_create_unknown".into()),
+        data_workspace_id: None,
     };
     let (st_susp, susp_obs) = h
         .call(
@@ -7499,6 +7531,7 @@ async fn cdx_guard_010_023_024_suspend_unknown_uid_policy_seal_and_permit_api() 
             1,
         ),
         4,
+        None,
         BASE_NOW,
     );
     assert!(
@@ -7708,4 +7741,418 @@ async fn cdx_guard_010_023_024_suspend_unknown_uid_policy_seal_and_permit_api() 
     assert_eq!(st_p2, StatusCode::OK);
     assert_eq!(page2["items"].as_array().unwrap().len(), 1);
     assert!(page2.get("next_cursor").is_none() || page2["next_cursor"].is_null());
+}
+
+/// HYP-GRD-001 (Couture C2 Annulation AIFM <-> AI-Guard):
+/// Verify the complete `POST /cancel` (`202` fresh / `200` exact replay / `409` divergent / `404`
+/// unknown) -> intermediate `GET` while owned Pod is still `Running` (`state=pod_observed`,
+/// `terminal=false`, `resources_absent=false`, `quota_held=1` — matching AIFM
+/// `AI_GUARD_CANCEL_PENDING`) -> terminal `GET` after Pod disappears (`state=cancelled`,
+/// `terminal=true`, `resources_absent=true`, `cleanup_confirmed=false`, `quota_held=1`) ->
+/// `POST /remove` + `GET` (`state=removed`, `resources_absent=true`, `cleanup_confirmed=true`,
+/// `quota_held=0`) lifecycle.
+#[tokio::test]
+async fn hyp_grd_001_cancel_202_get_pending_then_terminal_remove_quota_and_replay() {
+    let h = TestHarness::new(1, true).await;
+    let pol = h.observe_policy().await;
+
+    let op1 = Uuid::new_v4();
+    let req1 = h.mission_request(
+        op1,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        &pol.content_sha256,
+        pol.policy_generation,
+        "bootstrap-abc-v1",
+        BASE_NOW + 600,
+    );
+    let (st_submit, submit_val) = h
+        .call(
+            Method::POST,
+            &format!(
+                "/api/v1/installations/{}/mission-operations",
+                h.installation_id
+            ),
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&req1).unwrap()),
+        )
+        .await;
+    assert_eq!(st_submit, StatusCode::ACCEPTED);
+    let submit_obs: MissionObservationV1 = serde_json::from_value(submit_val).unwrap();
+    let job_uid = submit_obs.job_uid.clone().expect("job_uid recorded");
+
+    // Attach a running owned Pod and keep Pods alive after Job DELETE (Background propagation).
+    h.k8s.add_pod(MockK8sPod {
+        name: format!("{}-pod", submit_obs.job_name),
+        namespace: K8S_NAMESPACE.into(),
+        uid: Uuid::new_v4().to_string(),
+        owner_job_name: submit_obs.job_name.clone(),
+        owner_job_uid: job_uid.clone(),
+        owner_controller: true,
+        service_account: WORKER_SA.into(),
+        image: IMAGE_REF.into(),
+        phase: "Running".into(),
+        reason: None,
+        oom_killed: false,
+        exit_code: None,
+        started_at: Some("2026-12-03T06:00:01Z".into()),
+    });
+    h.k8s.state.lock().unwrap().delete_removes_pods = false;
+
+    // Observe running Pod so initial state is `pod_observed` with 1 held quota slot.
+    let (st_obs0, obs0_val) = h
+        .call(
+            Method::GET,
+            &format!(
+                "/api/v1/installations/{}/mission-operations/{op1}",
+                h.installation_id
+            ),
+            Some(&h.read_token),
+            None,
+        )
+        .await;
+    assert_eq!(st_obs0, StatusCode::OK);
+    let obs0: MissionObservationV1 = serde_json::from_value(obs0_val).unwrap();
+    assert_eq!(obs0.state, MissionOperationStateV1::PodObserved);
+    assert!(obs0.accepted);
+    assert_eq!(
+        h.aifm_service
+            .store()
+            .active_quota_count(h.installation_id, h.tenant_id)
+            .unwrap(),
+        1
+    );
+
+    // 1. Fresh POST /cancel -> 202 Accepted (`state=accepted`, `accepted=false`), Job deleted
+    //    (Background propagation) while owned Pod STILL lingers in Running phase!
+    let cancel_req = MissionMutationRequestV1 {
+        schema_version: MISSION_CANCEL_REQUEST_V1.into(),
+        request_id: Uuid::new_v4(),
+        expected_generation: 1,
+        job_uid: Some(job_uid.clone()),
+        pod_uid: None,
+        reason: Some("aifm_c2_cancel_probe".into()),
+        data_workspace_id: None,
+    };
+    let cancel_uri = format!(
+        "/api/v1/installations/{}/mission-operations/{op1}/cancel",
+        h.installation_id
+    );
+    let (st_cancel, cancel_val) = h
+        .call(
+            Method::POST,
+            &cancel_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&cancel_req).unwrap()),
+        )
+        .await;
+    assert_eq!(st_cancel, StatusCode::ACCEPTED);
+    let cancel_ack: MissionObservationV1 = serde_json::from_value(cancel_val).unwrap();
+    assert_eq!(cancel_ack.operation_id, op1);
+    assert_eq!(cancel_ack.installation_id, h.installation_id);
+    assert_eq!(cancel_ack.generation, 1);
+    assert_eq!(cancel_ack.state, MissionOperationStateV1::Accepted);
+    assert!(!cancel_ack.accepted);
+    assert_eq!(
+        h.aifm_service
+            .store()
+            .active_quota_count(h.installation_id, h.tenant_id)
+            .unwrap(),
+        1
+    );
+
+    // 2. Exact replay POST /cancel (same request_id) -> 200 OK with same `state=accepted`, `accepted=false`.
+    let (st_replay, replay_val) = h
+        .call(
+            Method::POST,
+            &cancel_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&cancel_req).unwrap()),
+        )
+        .await;
+    assert_eq!(st_replay, StatusCode::OK);
+    let replay_ack: MissionObservationV1 = serde_json::from_value(replay_val).unwrap();
+    assert_eq!(replay_ack.state, MissionOperationStateV1::Accepted);
+    assert!(!replay_ack.accepted);
+
+    // 3. Discordant replay (same request_id, different reason) -> 409 CONFLICT; unknown op -> 404.
+    let mut discordant_req = cancel_req.clone();
+    discordant_req.reason = Some("divergent_reason".into());
+    let (st_conflict, _) = h
+        .call(
+            Method::POST,
+            &cancel_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&discordant_req).unwrap()),
+        )
+        .await;
+    assert_eq!(st_conflict, StatusCode::CONFLICT);
+    let (st_unknown, _) = h
+        .call(
+            Method::POST,
+            &format!(
+                "/api/v1/installations/{}/mission-operations/{}/cancel",
+                h.installation_id,
+                Uuid::new_v4()
+            ),
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&cancel_req).unwrap()),
+        )
+        .await;
+    assert_eq!(st_unknown, StatusCode::NOT_FOUND);
+
+    // 4. Intermediate GET while Job is gone (Background delete) but owned Pod is STILL Running:
+    //    MUST report non-terminal `pod_observed` (`terminal=false`, `resources_absent=false`,
+    //    `cleanup_confirmed=false`, `quota_held=1`) so AIFM receives `AI_GUARD_CANCEL_PENDING`
+    //    instead of premature `cancelled`!
+    h.clock.advance(3);
+    let (st_pending, pending_val) = h
+        .call(
+            Method::GET,
+            &format!(
+                "/api/v1/installations/{}/mission-operations/{op1}",
+                h.installation_id
+            ),
+            Some(&h.read_token),
+            None,
+        )
+        .await;
+    assert_eq!(st_pending, StatusCode::OK);
+    let pending: MissionObservationV1 = serde_json::from_value(pending_val).unwrap();
+    assert_eq!(pending.state, MissionOperationStateV1::PodObserved);
+    assert!(!pending.accepted);
+    assert!(!pending.terminal);
+    assert!(!pending.resources_absent);
+    assert!(!pending.cleanup_confirmed);
+    assert_eq!(
+        h.aifm_service
+            .store()
+            .active_quota_count(h.installation_id, h.tenant_id)
+            .unwrap(),
+        1
+    );
+
+    // 5. Once owned Pod disappears -> GET confirms terminal `cancelled` with `resources_absent=true`,
+    //    while quota stays held until `POST /remove` confirms cleanup.
+    h.k8s.clear_pods();
+    h.clock.advance(3);
+    let (st_cancelled, cancelled_val) = h
+        .call(
+            Method::GET,
+            &format!(
+                "/api/v1/installations/{}/mission-operations/{op1}",
+                h.installation_id
+            ),
+            Some(&h.read_token),
+            None,
+        )
+        .await;
+    assert_eq!(st_cancelled, StatusCode::OK);
+    let cancelled: MissionObservationV1 = serde_json::from_value(cancelled_val).unwrap();
+    assert_eq!(cancelled.state, MissionOperationStateV1::Cancelled);
+    assert!(!cancelled.accepted);
+    assert!(cancelled.terminal);
+    assert!(cancelled.resources_absent);
+    assert!(!cancelled.cleanup_confirmed);
+    assert_eq!(
+        h.aifm_service
+            .store()
+            .active_quota_count(h.installation_id, h.tenant_id)
+            .unwrap(),
+        1
+    );
+
+    // 6. POST /remove + GET confirms `removed` + `resources_absent=true` + `cleanup_confirmed=true`
+    //    and releases quota (`quota_held=0`) ONLY now!
+    let remove_req = MissionMutationRequestV1 {
+        schema_version: MISSION_REMOVE_REQUEST_V1.into(),
+        request_id: Uuid::new_v4(),
+        expected_generation: 1,
+        job_uid: Some(job_uid),
+        pod_uid: None,
+        reason: Some("aifm_c2_remove_probe".into()),
+        data_workspace_id: None,
+    };
+    let (st_rm, _) = h
+        .call(
+            Method::POST,
+            &format!(
+                "/api/v1/installations/{}/mission-operations/{op1}/remove",
+                h.installation_id
+            ),
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&remove_req).unwrap()),
+        )
+        .await;
+    assert_eq!(st_rm, StatusCode::ACCEPTED);
+    h.clock.advance(3);
+    let (st_removed, removed_val) = h
+        .call(
+            Method::GET,
+            &format!(
+                "/api/v1/installations/{}/mission-operations/{op1}",
+                h.installation_id
+            ),
+            Some(&h.read_token),
+            None,
+        )
+        .await;
+    assert_eq!(st_removed, StatusCode::OK);
+    let removed: MissionObservationV1 = serde_json::from_value(removed_val).unwrap();
+    assert_eq!(removed.state, MissionOperationStateV1::Removed);
+    assert!(removed.terminal);
+    assert!(removed.resources_absent);
+    assert!(removed.cleanup_confirmed);
+    assert_eq!(
+        h.aifm_service
+            .store()
+            .active_quota_count(h.installation_id, h.tenant_id)
+            .unwrap(),
+        0
+    );
+}
+
+fn test_c12_egress_policy() -> agentsandbox::aifm::AifmServerEgressPolicyV1 {
+    serde_json::from_value(json!({
+        "c12_control_endpoint": {
+            "host": "aifm-c12.aifm-system.svc.cluster.local",
+            "port": 8443,
+            "require_mtls": true,
+            "pinned_ca_sha256": "a".repeat(64),
+            "allowed_channels": ["llm_relay_c14"],
+            "zero_llm_keys_in_worker": true,
+            "pinned_ips": ["10.244.0.10"]
+        },
+        "allow_http_port_80": false,
+        "max_redirect_hops": 3,
+        "max_browser_permit_ttl_seconds": 3600
+    }))
+    .unwrap()
+}
+
+/// OPUS-031 : aucun composant déployé n'applique permits, révocation, kill-switch WorkerEgress
+/// ni anti-SSRF à l'egress Web de worker-v2-web. Sans médiateur, refus fail-closed, 0 Job.
+#[tokio::test]
+async fn opus_031_worker_v2_web_refused_without_web_egress_mediator() {
+    let h = TestHarness::new_configured(
+        8,
+        Some(("kata-containers", "kata-qemu")),
+        Some(("kata-containers", "kata-qemu")),
+        Some("unleash-worker-mtls"),
+    )
+    .await;
+    h.aifm_service
+        .attach_egress_policy(test_c12_egress_policy())
+        .unwrap();
+    h.k8s.set_network_policies(vec![
+        default_deny_all_egress_network_policy(),
+        json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": { "name": "allow-aifm-c12-mtls", "namespace": K8S_NAMESPACE },
+            "spec": {
+                "podSelector": { "matchExpressions": [{
+                    "key": "ai-guard.ovpt.io/egress-mode",
+                    "operator": "In",
+                    "values": ["c12-only", "c12-and-web-permits"]
+                }] },
+                "policyTypes": ["Egress"],
+                "egress": [{
+                    "to": [{
+                        "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "aifm-system" } },
+                        "podSelector": { "matchLabels": { "app": "aifm-c12" } }
+                    }],
+                    "ports": [{ "protocol": "TCP", "port": 8443 }]
+                }]
+            }
+        }),
+    ]);
+    let policy_obs = h.observe_policy().await;
+    let submit_uri = format!(
+        "/api/v1/installations/{}/mission-operations",
+        h.installation_id
+    );
+    let submit = |profile: &'static str| {
+        h.mission_request(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            &policy_obs.content_sha256,
+            policy_obs.policy_generation,
+            profile,
+            BASE_NOW + 600,
+        )
+    };
+    let web = submit("worker-v2-web");
+    let (st, err) = h
+        .call(
+            Method::POST,
+            &submit_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&web).unwrap()),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "worker-v2-web sans médiateur : {err}"
+    );
+    assert_eq!(err["code"], "SANDBOX_NOT_QUALIFIED");
+    assert_eq!(h.k8s.job_create_calls(), 0);
+    // Témoin : worker-v2 (c12-only) reste admis sur la même passerelle.
+    let c12 = submit("worker-v2");
+    let (st_c12, val_c12) = h
+        .call(
+            Method::POST,
+            &submit_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&c12).unwrap()),
+        )
+        .await;
+    assert_eq!(st_c12, StatusCode::ACCEPTED, "{val_c12}");
+    assert_eq!(h.k8s.job_create_calls(), 1);
+}
+
+/// OPUS-027 : sans `egress_policy.c12_control_endpoint`, `worker-v2*` échoue fermé
+/// (`503 SANDBOX_NOT_QUALIFIED`, 0 Job) au lieu de lancer un Pod sans `AIGUARD_C12_BASE_URL`.
+#[tokio::test]
+async fn opus_027_worker_v2_without_c12_endpoint_is_refused_before_job() {
+    let h = TestHarness::new_configured(
+        4,
+        Some(("gvisor", "runsc")),
+        Some(("gvisor", "runsc")),
+        Some("unleash-worker-mtls"),
+    )
+    .await;
+    h.k8s
+        .set_network_policies(vec![default_deny_all_egress_network_policy()]);
+    let policy_obs = h.observe_policy().await;
+    let submit_uri = format!(
+        "/api/v1/installations/{}/mission-operations",
+        h.installation_id
+    );
+    let req = h.mission_request(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        &policy_obs.content_sha256,
+        policy_obs.policy_generation,
+        "worker-v2",
+        BASE_NOW + 600,
+    );
+    let (st, err) = h
+        .call(
+            Method::POST,
+            &submit_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&req).unwrap()),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "worker-v2 sans endpoint C12 : {err}"
+    );
+    assert_eq!(err["code"], "SANDBOX_NOT_QUALIFIED");
+    assert_eq!(h.k8s.job_create_calls(), 0);
 }

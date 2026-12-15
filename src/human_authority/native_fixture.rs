@@ -40,6 +40,36 @@ use uuid::Uuid;
 pub(crate) const TENANTS: [&str; 2] = ["A", "B"];
 pub(crate) const MAX_EVENTS: u64 = 10_000;
 
+/// Bounds concurrent SQLite/control_fs fsync bursts across `#[cfg(test)]`
+/// threads (e.g. 12 parallel `audit::retention::native_tests` running on shared
+/// CI storage) so startup/fixture epochs never dogpile past production
+/// `MAX_EPOCH_TIME` (12s) or `MAX_OWNER_OPEN_TIME` (15s) without weakening
+/// those production bounds.
+pub(crate) fn with_test_startup_io_slot<T>(work: impl FnOnce() -> T) -> T {
+    const MAX_CONCURRENT_FSYNC_OPENERS: usize = 2;
+    static GATE: std::sync::LazyLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
+        std::sync::LazyLock::new(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()));
+    struct Permit;
+    impl Drop for Permit {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*GATE;
+            let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *active = active.saturating_sub(1);
+            cvar.notify_one();
+        }
+    }
+    let _permit = {
+        let (lock, cvar) = &*GATE;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= MAX_CONCURRENT_FSYNC_OPENERS {
+            active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        Permit
+    };
+    work()
+}
+
 /// A fresh native installation for tenants A and B and one local person.
 pub(crate) struct NativeFixture {
     _temporary: tempfile::TempDir,
@@ -108,24 +138,28 @@ impl NativeOpened {
         tenant: &str,
         change: IdentityChangeV1,
     ) -> IdentityReceiptV1 {
-        self.write(tenant, |store, epoch, source| {
-            store
-                .mutate_identity_scoped(
-                    epoch,
-                    source,
-                    &installer_change(self.owner().closure().installation_id, change),
-                )
-                .unwrap()
+        with_test_startup_io_slot(|| {
+            self.write(tenant, |store, epoch, source| {
+                store
+                    .mutate_identity_scoped(
+                        epoch,
+                        source,
+                        &installer_change(self.owner().closure().installation_id, change),
+                    )
+                    .unwrap()
+            })
         })
     }
 
     /// Append ordinary fixture events through the test-only fixture seeder.
     /// This is fixture setup, never evidence of native event ingestion (R7).
     pub(crate) fn seed_events(&self, tenant: &str, events: Vec<Event>) -> Vec<StoredEvent> {
-        self.write(tenant, |store, epoch, source| {
-            store
-                .seed_fixture_events_scoped(epoch, source, events)
-                .unwrap()
+        with_test_startup_io_slot(|| {
+            self.write(tenant, |store, epoch, source| {
+                store
+                    .seed_fixture_events_scoped(epoch, source, events)
+                    .unwrap()
+            })
         })
     }
 
@@ -492,12 +526,14 @@ impl NativeFixture {
     /// Open the native owned union through the production native opener.
     pub(crate) fn open(&self) -> NativeOpened {
         let request = self.owned_request();
-        NativeOpened(HumanOwnedStartupBundle::open_native_sqlite(request).unwrap())
+        with_test_startup_io_slot(|| {
+            NativeOpened(HumanOwnedStartupBundle::open_native_sqlite(request).unwrap())
+        })
     }
 
     pub(crate) fn owned_startup(&self) -> HumanOwnedStartupBundle {
         let request = self.owned_request();
-        HumanOwnedStartupBundle::open_native_sqlite(request).unwrap()
+        with_test_startup_io_slot(|| HumanOwnedStartupBundle::open_native_sqlite(request).unwrap())
     }
 
     pub(crate) fn owned_request(&self) -> HumanOwnedStartupRequest {

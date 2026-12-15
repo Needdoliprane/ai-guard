@@ -214,6 +214,7 @@ async fn foreground_uses_one_gateway_trust_snapshot_and_independent_provider_ca(
                 HumanCapabilityV1::Export,
             ]),
             rules: vec![],
+            ..Default::default()
         },
     };
     let routes = Arc::new(Mutex::new(Vec::<String>::new()));

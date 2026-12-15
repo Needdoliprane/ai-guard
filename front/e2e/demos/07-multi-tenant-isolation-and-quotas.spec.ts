@@ -65,6 +65,24 @@ test.describe("Demo 07 — Isolation multi-tenants stricte (Entreprise A vs B vs
         detail: "admin-entreprise-b voit uniquement Boréal, zéro fuite d’Astérive.",
       });
       await ctxB.watchdog.assertClean();
+      await demo.oracle.probe(
+        "backend",
+        "cross_tenant_isolation_a_vs_b_and_header_spoof_refused",
+        "Entreprise A never sees Boréal, Entreprise B never sees Astérive, and spoofed X-Tenant-Id cannot cross tenants",
+        async () => {
+          const spoofRes = await ctxB.page.request.get(`${DEMO_LIVE_URL}/api/v1/human/identity`, {
+            headers: { "X-Tenant-Id": "entreprise-a" },
+          });
+          const body = await spoofRes.text();
+          return {
+            aClean: !bodyA.toLowerCase().includes("boréal"),
+            bClean: !bodyB.toLowerCase().includes("astérive"),
+            spoofStatus: spoofRes.status(),
+            spoofLeaksA: body.toLowerCase().includes("astérive"),
+          };
+        },
+        (v) => v.aClean && v.bClean && !v.spoofLeaksA,
+      );
     } finally {
       await ctxB.context.close();
     }
@@ -92,6 +110,16 @@ test.describe("Demo 07 — Isolation multi-tenants stricte (Entreprise A vs B vs
         detail: "Aucun menu d’administration ni bouton d’écriture global affiché, zéro écran d’erreur 403.",
       });
       await ctxU1.watchdog.assertClean();
+      await demo.oracle.probe(
+        "backend",
+        "individual_b2c_zero_admin_surface",
+        "user1 has 0 admin menus and 0 egress wizard buttons",
+        async () => ({
+          adminMenus: await ctxU1.page.getByTestId("nav-admin-menu").count(),
+          egressWizardBtns: await ctxU1.page.getByTestId("egress-open-wizard").count(),
+        }),
+        (v) => v.adminMenus === 0 && v.egressWizardBtns === 0,
+      );
     } finally {
       await ctxU1.context.close();
     }

@@ -1812,6 +1812,7 @@ async fn head_on_owned_human_identity_and_owned_oidc_post_query_strings_return_4
                 revision: "test-1".into(),
                 default_capabilities: BTreeSet::from([HumanCapabilityV1::ReadMetadata]),
                 rules: vec![],
+                ..Default::default()
             },
         },
         audit,
@@ -1840,6 +1841,132 @@ async fn head_on_owned_human_identity_and_owned_oidc_post_query_strings_return_4
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["error"]["code"], "invalid_request", "{uri}: {body}");
     }
+}
+
+#[tokio::test]
+async fn approval_decide_preflight_never_blocks_concurrent_capabilities_reads_and_fails_closed_on_stale_generation()
+ {
+    let fixture = NativeFixture::new_owned();
+    let membership = MembershipV1 {
+        version: 1,
+        tenant_id: "B".into(),
+        membership_id: uuid::Uuid::new_v4().to_string(),
+        principal: fixture.principal().clone(),
+        organization_scope: "synthetic-admin-org".into(),
+        revision: 1,
+        active: true,
+        capabilities: std::collections::BTreeSet::from([
+            HumanCapabilityV1::ReadMetadata,
+            HumanCapabilityV1::ReadContent,
+            HumanCapabilityV1::ReadTenantMetadata,
+            HumanCapabilityV1::ApproveLaunch,
+        ]),
+    };
+    fixture.mutate_identity(
+        "B",
+        IdentityChangeV1::Membership {
+            expected_revision: 0,
+            membership,
+        },
+    );
+    let state = state_from_fixture(&fixture);
+    let router = gateway_router(state.clone());
+    let (status, identity) = get(&router, "/api/v1/human/identity", None).await;
+    assert_eq!(status, StatusCode::OK, "{identity}");
+    let admin_ctx = identity["contexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ctx| ctx["tenant_id"] == "B" && ctx["mode"] == "administration")
+        .expect("administration context for tenant B")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Hold a live read epoch (simulating any concurrent read/SSE poll on the gateway).
+    // Because `POST /api/v1/human/approvals/{id}/decide` only writes under
+    // `StoreOperationClass::Business` (`try_read_epoch`), its preflight must NEVER
+    // acquire an exclusive write epoch (which sets `writers_waiting > 0` and causes
+    // concurrent `GET /api/v1/human/capabilities` reads to fail with HTTP 503 GateBusy).
+    let owned = state.owned_human.as_ref().unwrap();
+    let held_read_epoch = owned.owner.try_read_epoch().unwrap();
+
+    let decide_router = router.clone();
+    let decide_ctx = admin_ctx.clone();
+    let decide_task = tokio::spawn(async move {
+        decide_router
+            .oneshot(
+                axum::http::Request::post(
+                    "/api/v1/human/approvals/unleash%3Aeval%3Aconcurrent/decide",
+                )
+                .header(
+                    "authorization",
+                    format!("Bearer {}", NativeFixture::bearer("B")),
+                )
+                .header("x-aiguard-context", decide_ctx)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "version": 1,
+                        "operation_id": uuid::Uuid::new_v4().to_string(),
+                        "decision": "approve",
+                        "reason": "concurrency regression"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+    });
+
+    // Give the decide task a brief moment to enter its preflight, then issue a
+    // concurrent `GET /api/v1/human/capabilities` while `held_read_epoch` is live.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let (cap_status, cap_body) = get(&router, "/api/v1/human/capabilities", Some(&admin_ctx)).await;
+    assert_eq!(
+        cap_status,
+        StatusCode::OK,
+        "GET /api/v1/human/capabilities must never return 503 GateBusy during approval_decide: {cap_body}"
+    );
+
+    let decide_status = tokio::time::timeout(Duration::from_secs(2), decide_task)
+        .await
+        .expect("approval_decide must not block on an active read epoch")
+        .unwrap();
+    // Preflight passed and the route reached the approval lookup (404 because no
+    // pending GuardPort evaluation exists with this synthetic ID).
+    assert_eq!(decide_status, StatusCode::NOT_FOUND);
+    drop(held_read_epoch);
+
+    // Pre-body stale discovery generation check must remain strictly fail-closed (503).
+    let tenant_b_index = state
+        .tenants
+        .iter()
+        .position(|t| t.tenant_id == "B")
+        .expect("tenant B index");
+    owned.force_stale_generation_for_test(tenant_b_index);
+    let stale_response = router
+        .clone()
+        .oneshot(
+            axum::http::Request::post("/api/v1/human/approvals/not-even-valid/decide")
+                .header(
+                    "authorization",
+                    format!("Bearer {}", NativeFixture::bearer("B")),
+                )
+                .header("x-aiguard-context", &admin_ctx)
+                .header("content-type", "application/json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stale_response.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "stale discovery generation must fail closed with 503 before path/body parsing"
+    );
 }
 
 #[path = "recent_tests.rs"]

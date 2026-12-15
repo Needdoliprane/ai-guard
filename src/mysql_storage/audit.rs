@@ -3528,6 +3528,16 @@ impl MysqlAuditStore {
                         let event = stored.event;
                         let resource_display_name =
                             Some(crate::identity::format_resource_display_name(&resource));
+                        let data_workspace_id = event
+                            .data
+                            .get("data_workspace_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned);
+                        let data_workspace_slug = event
+                            .data
+                            .get("data_workspace_slug")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned);
                         let item = HumanEventItemV1 {
                             metadata: HumanEventMetadataV1 {
                                 id: event.id,
@@ -3540,6 +3550,8 @@ impl MysqlAuditStore {
                                 resource,
                                 actor_display_name: None,
                                 resource_display_name,
+                                data_workspace_id,
+                                data_workspace_slug,
                                 decision: event.decision.as_ref().map(|d| d.outcome.clone()),
                             },
                             content: None,
@@ -3603,6 +3615,16 @@ impl MysqlAuditStore {
                             let event = stored.event;
                             let resource_display_name =
                                 Some(crate::identity::format_resource_display_name(&resource));
+                            let data_workspace_id = event
+                                .data
+                                .get("data_workspace_id")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_owned);
+                            let data_workspace_slug = event
+                                .data
+                                .get("data_workspace_slug")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_owned);
                             let item = HumanEventItemV1 {
                                 metadata: HumanEventMetadataV1 {
                                     id: event.id,
@@ -3615,6 +3637,8 @@ impl MysqlAuditStore {
                                     resource,
                                     actor_display_name: None,
                                     resource_display_name,
+                                    data_workspace_id,
+                                    data_workspace_slug,
                                     decision: event.decision.as_ref().map(|d| d.outcome.clone()),
                                 },
                                 content: None,

@@ -96,7 +96,7 @@ Démarrer ensuite le gateway et le dashboard en mode `owned_sources` avec les r�
   --front-dir front/dist
 ```
 
-Pour l'OIDC facultatif, ajouter `--oidc-config <fichier-privé>` et `--human-oidc-mapping-revision <révision>` au gateway, et `--oidc-web-origin <origine-publique>` au dashboard ([guide SSO](setup/sso/README.fr.md)). En déploiement derrière `ingress`, isoler `--control-listen` via `--control-upstream` ([transport de contrôle](setup/local/README.fr.md#transport-explicite-de-contrôle)).
+Pour l'OIDC facultatif, ajouter `--oidc-config <fichier-privé>` et `--human-oidc-mapping-revision <révision>` au gateway, et `--oidc-web-origin <origine-publique>` au dashboard ([guide SSO](setup/sso/README.fr.md)). Derrière un reverse proxy et `ingress` (Kubernetes), associer `--oidc-trust-relay-client-key` (gateway), `--trust-ingress-client-key` (dashboard, protégé par NetworkPolicy) et `--trusted-forwarder <CIDR,…>` (ingress) pour isoler les seaux anonymes par client ([guide SSO](setup/sso/README.fr.md#démarrer-gateway-et-dashboard-avec-oidc)). En déploiement derrière `ingress`, isoler `--control-listen` via `--control-upstream` ([transport de contrôle](setup/local/README.fr.md#transport-explicite-de-contrôle)).
 
 Pour vérifier les fichiers de configuration avant démarrage, lancer `ai-guard-diagnose` (voir le [guide de diagnostic](setup/diagnostics/README.fr.md)).
 
@@ -239,6 +239,7 @@ Sur le même périmètre arrêté (`--confirm-control-stopped`), `agentsandbox a
 
 - Distinguer `provenance` (`observed`, `declared`, `inferred`) de `coverage`. Les [adaptateurs fournisseurs](../src/adapters.rs) émettent `provenance=declared` pour les outils déclarés par un agent ; capturer une déclaration ne prouve ni l'effet observé ni une médiation préalable des commandes imbriquées ou appels Web/MCP distants.
 - Les erreurs, sorties capturées (plafonnées à 256 Kio drainés et 8 Kio retenus par flux si capture activée) et événements structurés sont expurgés des secrets connus avant persistance. Ce filtrage n'est pas un détecteur universel de secrets arbitraires.
+- Les avertissements non fatals des chemins de révocation et de kill-switch du gateway (propagation vers AIFM, terminaison du warm-pool, rattrapage d'audit des révocations GuardPort, réconciliation des sessions persistantes) sortent sur `stdout` en NDJSON (`service` `ai-guard-gateway`, `level` `warn`, ou `error` si une tâche de réconciliation panique, avec `tenant_id` et `data_workspace_id` structurés lorsqu'ils sont dans le contexte), le diagnostic restant dans `message`.
 - L'audit obligatoire indisponible bloque le lancement et les mutations contrôlées ; aucune exécution n'est admise sans acquittement durable.
 
 ## Copie, bornes et export vérifié

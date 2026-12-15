@@ -234,6 +234,15 @@ const EVENT_KIND_MAP: Record<Locale, Record<string, string>> = {
 export function humanEventKind(kind: string, locale: Locale): string {
   const exact = EVENT_KIND_MAP[locale][kind];
   if (exact) return exact;
+  if (kind === "control.guard_v1.evaluate") {
+    return locale === "fr" ? "Évaluation d’action sensible" : "Sensitive action evaluation";
+  }
+  if (kind === "control.guard_v1.approval_decision") {
+    return locale === "fr" ? "Décision de validation humaine" : "Human approval decision";
+  }
+  if (kind === "control.guard_v1.revocation") {
+    return locale === "fr" ? "Révocation immédiate d’accès" : "Immediate access revocation";
+  }
   if (kind.startsWith("control.egress.")) {
     return locale === "fr" ? "Contrôle de sortie réseau" : "Egress control event";
   }
@@ -501,6 +510,19 @@ export function humanGuardScopeLabel(raw: string | null | undefined, locale: Loc
     }
   }
 
+  const spaceMatch = primary.match(/^(tenant|session|project|agent|worker|organization|organisation)\s+(.+)$/i);
+  if (spaceMatch) {
+    const kind = (spaceMatch[1] ?? "").toLowerCase();
+    const rest = (spaceMatch[2] ?? "").trim();
+    if (isOpaqueMachineId(rest)) {
+      if (kind === "tenant" || kind === "organization" || kind === "organisation") {
+        return locale === "fr" ? "Politique d’organisation" : "Organization policy";
+      }
+      const prefixLabel = GUARD_SCOPE_PREFIX_LABELS[locale][kind];
+      return prefixLabel ?? (locale === "fr" ? "Périmètre contrôlé" : "Controlled scope");
+    }
+  }
+
   if (isOpaqueMachineId(primary)) {
     return locale === "fr" ? "Périmètre contrôlé" : "Controlled scope";
   }
@@ -533,6 +555,55 @@ export function humanApprovalActionLabel(raw: string, locale: Locale): string {
     return humanGuardScopeLabel(trimmed.replace(/^action\s+/i, ""), locale);
   }
   return trimmed;
+}
+
+const APPROVAL_ACTION_KIND_PHRASES: Record<Locale, Record<string, string>> = {
+  fr: {
+    git_remote: "Publication Git distante",
+    shell_exec: "Exécution de commande système",
+    network_egress: "Sortie réseau externe",
+    file_write: "Écriture sur fichier sensible",
+    connector_call: "Appel de connecteur externe",
+    secret_access: "Accès à un secret protégé",
+    model_call: "Appel de modèle IA",
+  },
+  en: {
+    git_remote: "Remote Git operation",
+    shell_exec: "System command execution",
+    network_egress: "Outbound network request",
+    file_write: "Sensitive file write",
+    connector_call: "External connector call",
+    secret_access: "Protected secret access",
+    model_call: "AI model call",
+  },
+};
+
+/**
+ * Replaces raw internal action kind/verb codes (e.g. `Action git_remote (git.push) ...`)
+ * with human-readable descriptions on approval cards (raw summary stays in collapsed technical drawer).
+ */
+export function humanApprovalSummary(raw: string, locale: Locale): string {
+  const clean = stripBidiControls(raw).trim();
+  if (!clean) {
+    return locale === "fr"
+      ? "Action sensible soumise à validation opérateur."
+      : "Sensitive action awaiting operator approval.";
+  }
+  const match = /^Action\s+([a-z0-9_]+)\s*\(([^)]+)\)\s*(.*)$/i.exec(clean);
+  if (match) {
+    const kindKey = (match[1] ?? "").toLowerCase();
+    const tail = (match[3] ?? "").trim();
+    const phrase = APPROVAL_ACTION_KIND_PHRASES[locale][kindKey];
+    if (phrase) {
+      if (!tail || /^soumise à validation opérateur\.?$/i.test(tail) || /^awaiting operator approval\.?$/i.test(tail)) {
+        return locale === "fr"
+          ? `${phrase} soumise à validation opérateur.`
+          : `${phrase} awaiting operator approval.`;
+      }
+      return `${phrase} — ${tail}`;
+    }
+  }
+  return clean;
 }
 
 /** Humanizes egress policy owner labels emitted by the Rust control plane. */

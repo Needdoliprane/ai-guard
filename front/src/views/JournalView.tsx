@@ -12,6 +12,10 @@ import {
   humanResourceLabel,
   humanTenantName,
 } from "../human-display.ts";
+import {
+  collectDataWorkspaceOptions,
+  formatDataWorkspaceLabel,
+} from "../data-workspace-display.ts";
 import { formatAuditEventsCsv, formatAuditEventsMarkdown } from "../export-format.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card, CardHeader } from "../ui/Card.tsx";
@@ -68,6 +72,7 @@ export function JournalView({
   const [liveStatus, setLiveStatus] = useState<"connecting" | "live" | "retrying" | "off">("off");
   const [search, setSearch] = useState("");
   const [decisionFilter, setDecisionFilter] = useState<"all" | "allow" | "deny" | "review" | "none">("all");
+  const [workspaceFilter, setWorkspaceFilter] = useState<string>("all");
   const [selectedEvent, setSelectedEvent] = useState<{ event: HumanEvent; index: number } | null>(null);
 
   const [trendWindow, setTrendWindow] = useState<TrendWindow>("1h");
@@ -167,23 +172,37 @@ export function JournalView({
         return [...prev, ...page.items.filter((e) => !seen.has(e.metadata.id))].slice(0, 1000);
       });
       setNextCursor(page.next_cursor);
+    } catch (err) {
+      if (!(err instanceof HumanSuperseded)) {
+        toast.error(err instanceof Error ? err.message : t("unavailable"));
+      }
     } finally {
       setLoadingOlder(false);
     }
   };
 
+  const workspaceOptions = useMemo(
+    () => collectDataWorkspaceOptions(events.map((e) => e.metadata), locale),
+    [events, locale],
+  );
+
   const filtered = useMemo(() => {
     const term = search.trim().toLowerCase();
     return events.filter((ev) => {
+      if (workspaceFilter !== "all" && ev.metadata.data_workspace_id !== workspaceFilter) {
+        return false;
+      }
       const d = ev.metadata.decision;
       if (decisionFilter === "none" && d !== null) return false;
       if (decisionFilter !== "all" && decisionFilter !== "none" && d !== decisionFilter) return false;
       if (!term) return true;
       const kindLabel = humanEventKind(ev.metadata.kind, locale);
-      const hay = `${kindLabel} ${ev.metadata.kind} ${ev.metadata.source} ${ev.metadata.actor_display_name ?? ""} ${ev.metadata.resource_display_name ?? ""}`.toLowerCase();
+      const wsLabel =
+        formatDataWorkspaceLabel(ev.metadata.data_workspace_slug, ev.metadata.data_workspace_id, locale) ?? "";
+      const hay = `${kindLabel} ${ev.metadata.kind} ${ev.metadata.source} ${ev.metadata.actor_display_name ?? ""} ${ev.metadata.resource_display_name ?? ""} ${wsLabel}`.toLowerCase();
       return hay.includes(term);
     });
-  }, [decisionFilter, events, locale, search]);
+  }, [decisionFilter, events, locale, search, workspaceFilter]);
 
   const trendPoints = useMemo<ActivityLatencyPoint[]>(() => {
     if (!trends) return [];
@@ -219,7 +238,12 @@ export function JournalView({
 
   const handleExportMarkdown = () => {
     const dateStamp = new Date().toISOString().slice(0, 10);
+    const activeWorkspaceLabel =
+      workspaceFilter !== "all"
+        ? workspaceOptions.find((opt) => opt.id === workspaceFilter)?.label ?? ""
+        : "";
     const filterParts = [
+      activeWorkspaceLabel ? `workspace: ${activeWorkspaceLabel}` : "",
       decisionFilter !== "all" ? `${t("decisionLabel")}: ${decisionFilter}` : "",
       search.trim() ? `recherche: ${search.trim()}` : "",
     ].filter(Boolean);
@@ -413,6 +437,48 @@ export function JournalView({
         </div>
       </div>
 
+      {workspaceOptions.length > 0 ? (
+        <div
+          className="flex flex-wrap items-center gap-1.5"
+          data-testid="journal-workspace-filter-bar"
+        >
+          <span className="text-xs font-medium text-[var(--ink-secondary)]">
+            {locale === "fr" ? "Workspace :" : "Workspace:"}
+          </span>
+          <button
+            type="button"
+            aria-pressed={workspaceFilter === "all"}
+            data-testid="journal-ws-filter-all"
+            onClick={() => setWorkspaceFilter("all")}
+            className={cn(
+              "min-h-7 rounded-full border px-3 py-1 text-xs font-medium cursor-pointer transition-colors tabular-nums",
+              workspaceFilter === "all"
+                ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-ink)]"
+                : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:text-[var(--ink)]",
+            )}
+          >
+            {locale === "fr" ? `Tous (${events.length})` : `All (${events.length})`}
+          </button>
+          {workspaceOptions.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              aria-pressed={workspaceFilter === opt.id}
+              data-testid={`journal-ws-filter-${opt.slug ?? opt.id}`}
+              onClick={() => setWorkspaceFilter(opt.id)}
+              className={cn(
+                "min-h-7 rounded-full border px-3 py-1 text-xs font-medium cursor-pointer transition-colors tabular-nums",
+                workspaceFilter === opt.id
+                  ? "border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-ink)]"
+                  : "border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:text-[var(--ink)]",
+              )}
+            >
+              {opt.label} ({opt.count})
+            </button>
+          ))}
+        </div>
+      ) : null}
+
       {/* Events Table */}
       {loading ? (
         <TableSkeleton rows={5} />
@@ -439,13 +505,25 @@ export function JournalView({
                     idx,
                     locale,
                   );
+                  const wsLabel = formatDataWorkspaceLabel(
+                    ev.metadata.data_workspace_slug,
+                    ev.metadata.data_workspace_id,
+                    locale,
+                  );
                   return (
                     <tr key={ev.metadata.id}>
                       <td data-label={t("date")}>
                         <RelativeTime iso={ev.metadata.received_at} className="text-xs text-[var(--ink-muted)]" />
                       </td>
                       <td data-label={t("eventColumn")}>
-                        <p className="font-medium text-[var(--ink)]">{humanEventKind(ev.metadata.kind, locale)}</p>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <p className="font-medium text-[var(--ink)]">{humanEventKind(ev.metadata.kind, locale)}</p>
+                          {wsLabel ? (
+                            <Badge tone="indigo" data-testid="journal-workspace-badge">
+                              {wsLabel}
+                            </Badge>
+                          ) : null}
+                        </div>
                         {ev.metadata.actor_display_name ? (
                           <p className="text-xs text-[var(--ink-muted)]">
                             {humanGuardScopeLabel(ev.metadata.actor_display_name, locale)}
@@ -544,6 +622,16 @@ export function JournalView({
           selectedEvent
             ? [
                 { label: "Event ID", value: selectedEvent.event.metadata.id },
+                ...(selectedEvent.event.metadata.data_workspace_id
+                  ? [
+                      {
+                        label: "Data Workspace ID",
+                        value: selectedEvent.event.metadata.data_workspace_slug
+                          ? `${selectedEvent.event.metadata.data_workspace_slug} (${selectedEvent.event.metadata.data_workspace_id})`
+                          : selectedEvent.event.metadata.data_workspace_id,
+                      },
+                    ]
+                  : []),
                 { label: "Technical Kind", value: selectedEvent.event.metadata.kind },
                 { label: "Technical Source", value: selectedEvent.event.metadata.source },
                 { label: "Resource Kind", value: selectedEvent.event.metadata.resource.kind },

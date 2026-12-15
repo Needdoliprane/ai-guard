@@ -19,6 +19,7 @@ import type {
   PolicySimulationResultV1,
 } from "../capabilities-model.ts";
 import { humanHostCategoryLabel, humanSimulationLayerLabel } from "../human-display.ts";
+import { translateControlError } from "../human-messages.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { NativeDialog } from "../ui/Dialog.tsx";
 import { Combobox, type ComboboxOption } from "../ui/Combobox.tsx";
@@ -208,7 +209,7 @@ export function ActionSimulatorModal({
             : "Secret or token detected and blocked (zero-secret policy).",
         );
       } else {
-        setError(err instanceof Error ? err.message : t("unavailable"));
+        setError(locale === "fr" ? translateControlError(err) : err instanceof Error ? err.message : t("unavailable"));
       }
     } finally {
       runningRef.current = false;
@@ -232,7 +233,7 @@ export function ActionSimulatorModal({
       });
       setExplanation(res);
     } catch (err) {
-      setExplainError(err instanceof Error ? err.message : t("unavailable"));
+      setExplainError(locale === "fr" ? translateControlError(err) : err instanceof Error ? err.message : t("unavailable"));
     } finally {
       explainingRef.current = false;
       setExplaining(false);

@@ -107,19 +107,138 @@ struct PendingRevocationDebt {
 const MAX_PENDING_REVOCATION_DEBT_PER_TENANT: usize = 1024;
 const REVOCATION_DEBT_SPOOL_FILE: &str = "guard_v1_revocation_debt.sqlite";
 
-fn open_revocation_debt_spool(dir: &std::path::Path) -> anyhow::Result<rusqlite::Connection> {
-    let path = dir.join(REVOCATION_DEBT_SPOOL_FILE);
-    let conn = rusqlite::Connection::open(&path)?;
+fn inspect_private_spool_path(path: &std::path::Path) -> anyhow::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(anyhow::anyhow!(
+            "inspect private spool `{}` failed: {err}",
+            path.display()
+        )),
+        Ok(meta) => {
+            anyhow::ensure!(
+                !meta.file_type().is_symlink() && meta.file_type().is_file(),
+                "revocation debt spool `{}` must be a regular file (not a symlink)",
+                path.display()
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                anyhow::ensure!(
+                    meta.nlink() == 1,
+                    "revocation debt spool `{}` must not be hardlinked",
+                    path.display()
+                );
+                let mode = meta.permissions().mode() & 0o777;
+                anyhow::ensure!(
+                    mode & 0o077 == 0,
+                    "revocation debt spool `{}` must not be group/world accessible (mode {:o})",
+                    path.display(),
+                    mode
+                );
+            }
+            Ok(true)
+        }
+    }
+}
+
+fn verify_private_spool_sidecars(db_path: &std::path::Path) -> anyhow::Result<()> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = db_path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        let sidecar_path = std::path::PathBuf::from(sidecar);
+        let _ = inspect_private_spool_path(&sidecar_path)?;
+    }
+    Ok(())
+}
+
+fn tighten_spool_sidecars(db_path: &std::path::Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = db_path.as_os_str().to_owned();
+            sidecar.push(suffix);
+            let sidecar_path = std::path::PathBuf::from(sidecar);
+            if let Ok(meta) = std::fs::symlink_metadata(&sidecar_path)
+                && !meta.file_type().is_symlink()
+                && meta.file_type().is_file()
+            {
+                let _ =
+                    std::fs::set_permissions(&sidecar_path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
     }
+}
+
+fn open_revocation_debt_spool(dir: &std::path::Path) -> anyhow::Result<rusqlite::Connection> {
+    let canonical_dir = std::fs::canonicalize(dir)?;
+    let path = canonical_dir.join(REVOCATION_DEBT_SPOOL_FILE);
+    let existed = inspect_private_spool_path(&path)?;
+    verify_private_spool_sidecars(&path)?;
+
+    let rw_nofollow =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+
+    if !existed {
+        // BUG-SIGKILL-03: Stage first-boot SQLite creation in a hidden private 0600 file,
+        // fold WAL into a single self-contained file, fsync, and publish atomically via rename.
+        let tmp_path = canonical_dir.join(format!(
+            ".tmp-init-guard-spool-{}-{}.sqlite",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let stage_res: anyhow::Result<()> = (|| {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create_new(true).read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            drop(opts.open(&tmp_path)?);
+            {
+                let stage_conn = rusqlite::Connection::open_with_flags(&tmp_path, rw_nofollow)?;
+                stage_conn.busy_timeout(Duration::from_secs(2))?;
+                stage_conn.execute_batch(
+                    "PRAGMA trusted_schema = OFF;
+                     PRAGMA journal_mode = WAL;
+                     PRAGMA synchronous = FULL;
+                     CREATE TABLE IF NOT EXISTS pending_revocation_debt (
+                         tenant_id TEXT NOT NULL,
+                         revocation_id TEXT NOT NULL,
+                         request_json TEXT NOT NULL,
+                         request_hash TEXT NOT NULL,
+                         revoked_at_ms INTEGER NOT NULL,
+                         PRIMARY KEY (tenant_id, revocation_id)
+                     );
+                     PRAGMA wal_checkpoint(TRUNCATE);
+                     PRAGMA journal_mode = DELETE;",
+                )?;
+            }
+            std::fs::File::open(&tmp_path)?.sync_all()?;
+            std::fs::rename(&tmp_path, &path)?;
+            if let Ok(dir_file) = std::fs::File::open(&canonical_dir) {
+                let _ = dir_file.sync_all();
+            }
+            Ok(())
+        })();
+        if let Err(err) = stage_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let mut sidecar = tmp_path.as_os_str().to_owned();
+                sidecar.push(suffix);
+                let _ = std::fs::remove_file(std::path::PathBuf::from(sidecar));
+            }
+            return Err(err);
+        }
+    }
+
+    let conn = rusqlite::Connection::open_with_flags(&path, rw_nofollow)?;
     conn.busy_timeout(Duration::from_secs(2))?;
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA trusted_schema = OFF;
+         PRAGMA journal_mode = WAL;
          PRAGMA synchronous = FULL;
-         PRAGMA trusted_schema = OFF;
          CREATE TABLE IF NOT EXISTS pending_revocation_debt (
              tenant_id TEXT NOT NULL,
              revocation_id TEXT NOT NULL,
@@ -129,6 +248,7 @@ fn open_revocation_debt_spool(dir: &std::path::Path) -> anyhow::Result<rusqlite:
              PRIMARY KEY (tenant_id, revocation_id)
          );",
     )?;
+    tighten_spool_sidecars(&path);
     Ok(conn)
 }
 
@@ -1827,6 +1947,48 @@ async fn evaluate(
     request: Request,
 ) -> Response {
     let started_at = ctx.started_at;
+    let header_data_workspace_id = match request
+        .headers()
+        .get(crate::observability::HEADER_DATA_WORKSPACE_ID)
+    {
+        Some(val) => {
+            let Ok(raw) = val.to_str().map(str::trim) else {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    GuardErrorCodeV1::InvalidRequest,
+                    "En-tête X-AIGuard-Data-Workspace-Id invalide.",
+                    false,
+                    None,
+                    ctx.contract,
+                    ctx.request_id_header.as_deref(),
+                    None,
+                    None,
+                    None,
+                );
+            };
+            match uuid::Uuid::parse_str(raw)
+                .ok()
+                .filter(|id| !id.is_nil() && id.to_string() == raw)
+            {
+                Some(parsed) => Some(parsed),
+                None => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        GuardErrorCodeV1::InvalidRequest,
+                        "En-tête X-AIGuard-Data-Workspace-Id doit être un UUID canonique non nul.",
+                        false,
+                        None,
+                        ctx.contract,
+                        ctx.request_id_header.as_deref(),
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+        None => None,
+    };
     let body = request.into_body();
 
     let tenant_cfg = state
@@ -1866,7 +2028,7 @@ async fn evaluate(
         Err(resp) => return *resp,
     };
 
-    let input = match ctx.contract {
+    let mut input = match ctx.contract {
         ContractVersion::V1 => {
             let req: GuardEvaluateRequestV1 =
                 match deserialize_strict(raw_value, ctx.contract, ctx.request_id_header.as_deref())
@@ -1908,6 +2070,25 @@ async fn evaluate(
             }
         }
     };
+    if let Some(hdr_dws) = header_data_workspace_id {
+        if let Some(body_dws) = input.data_workspace_id
+            && body_dws != hdr_dws
+        {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                GuardErrorCodeV1::TenantMismatch,
+                "Conflit de périmètre data_workspace_id entre en-tête et requête.",
+                false,
+                None,
+                ctx.contract,
+                ctx.request_id_header.as_deref(),
+                Some(input.request_id.clone()),
+                None,
+                None,
+            );
+        }
+        input.data_workspace_id = Some(hdr_dws);
+    }
 
     if state
         .guard_v1
@@ -1923,11 +2104,20 @@ async fn evaluate(
     //    SQLite turnstile round-trips in half under high concurrency.
     let mut subject_keys = input.subject_keys_for_revocation();
     subject_keys.push(format!("tenant:{}", ctx.tenant.tenant_id));
-    let live_revoked = state.kill_switch().is_subject_revoked_in_project(
-        &ctx.tenant.tenant_id,
-        &subject_keys,
-        input.project_id.as_deref(),
-    );
+    let live_revoked = state
+        .kill_switch()
+        .is_subject_revoked_in_project(
+            &ctx.tenant.tenant_id,
+            &subject_keys,
+            input.project_id.as_deref(),
+        )
+        .or_else(|| {
+            input.data_workspace_id.and_then(|dws_id| {
+                state
+                    .kill_switch()
+                    .is_data_workspace_revoked(&ctx.tenant.tenant_id, dws_id)
+            })
+        });
     let synthetic_live_rev = live_revoked.as_ref().map(|rec| StoredGuardRevocation {
         revocation_id: rec.revocation_id.clone(),
         request_id: rec.revocation_id.clone(),
@@ -2867,6 +3057,9 @@ async fn evaluate(
         Vec::new()
     };
     let live_policy = state.policy.clone();
+    let eval_dws_id_str = input.data_workspace_id.map(|id| id.to_string());
+    let eval_dws_id_for_log = eval_dws_id_str.clone();
+    let eval_dws_slug = input.data_workspace_slug.clone();
     let eval_duration_us = u64::try_from(ctx.started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
     let committed = match run_guard_store(&state, &ctx, true, move |store, access| {
         store.guard_v1_record_evaluation(
@@ -2890,6 +3083,8 @@ async fn evaluate(
                 target_scope: &input.target_scope,
                 project_id: input.project_id.as_deref(),
                 agent_id: input.agent_id.as_deref(),
+                data_workspace_id: eval_dws_id_str.as_deref(),
+                data_workspace_slug: eval_dws_slug.as_deref(),
                 observed_at_ms,
                 duration_us: Some(eval_duration_us),
             },
@@ -2948,7 +3143,7 @@ async fn evaluate(
                     &evaluation_id_for_claim,
                 );
             }
-            build_evaluate_response_from_row(
+            let mut resp = build_evaluate_response_from_row(
                 &row,
                 committed
                     .revocation
@@ -2961,7 +3156,15 @@ async fn evaluate(
                 tenant_cfg.hmac_key_id.as_deref(),
                 tenant_cfg.require_local_human_approval,
                 ctx.request_id_header.as_deref(),
-            )
+            );
+            resp.extensions_mut()
+                .insert(crate::observability::ResponseLogMeta {
+                    tenant_id: Some(ctx.tenant.tenant_id.clone()),
+                    data_workspace_id: eval_dws_id_for_log,
+                    actor_type: Some("service"),
+                    error_code: None,
+                });
+            resp
         }
         GuardIdempotencyCheck::Conflict {
             existing_request_hash,
@@ -3127,9 +3330,22 @@ async fn flush_pending_revocation_debt(state: &GatewayState, tenant_id: &str) {
                     .clear_persisted_revocation_debt(&debt.tenant_id, &debt.req.revocation_id);
             }
             Ok(Err(_)) | Err(_) => {
-                eprintln!(
-                    "guard_v1 revocation catch-up audit write still unavailable for tenant={} revocation_id={}; re-queued",
-                    debt.tenant_id, debt.req.revocation_id
+                let dws_id = (debt.req.subject_kind == "data_workspace")
+                    .then(|| {
+                        debt.req
+                            .subject_key
+                            .strip_prefix("data_workspace:")
+                            .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+                            .filter(|id| !id.is_nil())
+                    })
+                    .flatten();
+                crate::observability::gateway_warn_with(
+                    &format!(
+                        "guard_v1 revocation catch-up audit write still unavailable for tenant={} revocation_id={}; re-queued",
+                        debt.tenant_id, debt.req.revocation_id
+                    ),
+                    Some(&debt.tenant_id),
+                    dws_id,
                 );
                 state.guard_v1.enqueue_revocation_debt(debt);
             }
@@ -3455,6 +3671,22 @@ pub(super) fn stored_revocation_to_kill_switch_record(
                         mission_id,
                     },
                 ),
+            "data_workspace" => row
+                .subject_key
+                .strip_prefix("data_workspace:")
+                .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+                .filter(|id| !id.is_nil())
+                .map_or_else(
+                    || KillSwitchScope::Subject {
+                        tenant_id: tenant_id.to_owned(),
+                        subject_kind: row.subject_kind.clone(),
+                        subject_key: row.subject_key.clone(),
+                    },
+                    |data_workspace_id| KillSwitchScope::DataWorkspace {
+                        tenant_id: tenant_id.to_owned(),
+                        data_workspace_id,
+                    },
+                ),
             _ => KillSwitchScope::Subject {
                 tenant_id: tenant_id.to_owned(),
                 subject_kind: row.subject_kind.clone(),
@@ -3521,9 +3753,54 @@ async fn activate_kill_switch_from_revocation(
                     Err(err) => {
                         // PNC-G5: Never silently swallow K8s/store errors during kill-switch;
                         // log non-secret diagnostic and keep live Mission/WorkerEgress kill-switch active.
-                        eprintln!(
-                            "ai-guard kill-switch warning: AIFM mission revocation propagation failed for revocation_id={} code={:?}; live kill-switch remains active",
-                            row.revocation_id, err.code
+                        crate::observability::gateway_warn_with(
+                            &format!(
+                                "ai-guard kill-switch warning: AIFM mission revocation propagation failed for revocation_id={} code={:?}; live kill-switch remains active",
+                                row.revocation_id, err.code
+                            ),
+                            Some(tenant_id),
+                            None,
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        }
+        "data_workspace" => {
+            if let Some(dws_id) = row
+                .subject_key
+                .strip_prefix("data_workspace:")
+                .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+                .filter(|id| !id.is_nil())
+            {
+                match aifm
+                    .kill_switch_revoke_data_workspace(
+                        dws_id,
+                        &row.revocation_id,
+                        &row.actor_id,
+                        &row.reason,
+                        false,
+                        state.kill_switch(),
+                    )
+                    .await
+                {
+                    Ok(rep) => Some(crate::aifm::KillSwitchMissionReport {
+                        revoked_mission_ids: rep.revoked_mission_ids,
+                        affected_operation_ids: rep.affected_operation_ids,
+                        deleted_job_names: Vec::new(),
+                        pod_uids: Vec::new(),
+                        cleanup_confirmed: rep.cleanup_confirmed,
+                    }),
+                    Err(err) => {
+                        crate::observability::gateway_warn_with(
+                            &format!(
+                                "ai-guard kill-switch warning: AIFM data_workspace revocation propagation failed for revocation_id={} code={:?}; live data_workspace kill-switch remains active",
+                                row.revocation_id, err.code
+                            ),
+                            Some(tenant_id),
+                            Some(dws_id),
                         );
                         None
                     }
@@ -3538,9 +3815,13 @@ async fn activate_kill_switch_from_revocation(
         {
             Ok(rep) => Some(rep),
             Err(err) => {
-                eprintln!(
-                    "ai-guard kill-switch warning: AIFM tenant-wide revocation propagation failed for revocation_id={} code={:?}; live tenant kill-switch remains active",
-                    row.revocation_id, err.code
+                crate::observability::gateway_warn_with(
+                    &format!(
+                        "ai-guard kill-switch warning: AIFM tenant-wide revocation propagation failed for revocation_id={} code={:?}; live tenant kill-switch remains active",
+                        row.revocation_id, err.code
+                    ),
+                    Some(tenant_id),
+                    None,
                 );
                 None
             }
@@ -3570,9 +3851,13 @@ async fn activate_kill_switch_from_revocation(
                 {
                     Ok(rep) => Some(rep),
                     Err(err) => {
-                        eprintln!(
-                            "ai-guard kill-switch warning: AIFM identifier revocation propagation failed for revocation_id={} code={:?}; live WorkerEgress kill-switch remains active",
-                            row.revocation_id, err.code
+                        crate::observability::gateway_warn_with(
+                            &format!(
+                                "ai-guard kill-switch warning: AIFM identifier revocation propagation failed for revocation_id={} code={:?}; live WorkerEgress kill-switch remains active",
+                                row.revocation_id, err.code
+                            ),
+                            Some(tenant_id),
+                            None,
                         );
                         None
                     }
@@ -3687,9 +3972,13 @@ pub(super) async fn record_durable_mission_revocation(
     match write_res {
         Ok(Ok(_)) => {}
         Ok(Err(_)) | Err(_) => {
-            eprintln!(
-                "failed to durably mirror AIFM mission revocation to GuardPort SQLite for tenant={} mission_id={}; queued for catch-up",
-                tenant_id, mission_id
+            crate::observability::gateway_warn_with(
+                &format!(
+                    "failed to durably mirror AIFM mission revocation to GuardPort SQLite for tenant={} mission_id={}; queued for catch-up",
+                    tenant_id, mission_id
+                ),
+                Some(tenant_id),
+                None,
             );
             state.guard_v1.enqueue_revocation_debt(debt);
         }
@@ -4054,6 +4343,56 @@ mod historical_receipt_tests {
                     assert_eq!(error.error.request_id.as_deref(), Some("req-old"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn revocation_debt_spool_rejects_symlink_and_enforces_0600_atomic_open() {
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            // 1. Pre-existing symlink at guard_v1_revocation_debt.sqlite MUST be rejected fail-closed
+            //    without mutating or chmodding the target!
+            let victim = dir.path().join("victim.txt");
+            std::fs::write(&victim, "untouched").unwrap();
+            std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let spool_path = dir.path().join(REVOCATION_DEBT_SPOOL_FILE);
+            symlink(&victim, &spool_path).unwrap();
+            let err = open_revocation_debt_spool(dir.path())
+                .expect_err("BUG-SIGKILL-03: symlinked revocation debt spool MUST fail closed");
+            assert!(
+                err.to_string().to_lowercase().contains("symlink"),
+                "expected symlink refusal, got: {err:#}"
+            );
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+            assert_eq!(
+                std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+                0o644,
+                "symlink target permissions must never be modified"
+            );
+            std::fs::remove_file(&spool_path).unwrap();
+
+            // 2. Fresh atomic open must produce 0600 regular file and survive aborted .tmp-init-* debris.
+            let stale_tmp = dir.path().join(".tmp-init-aborted.sqlite");
+            std::fs::write(&stale_tmp, b"partial").unwrap();
+            let conn = open_revocation_debt_spool(dir.path()).unwrap();
+            drop(conn);
+            let mode = std::fs::symlink_metadata(&spool_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "fresh revocation debt spool must be 0600");
+
+            // 3. Overly permissive 0644 existing spool must be rejected fail-closed on reopen.
+            std::fs::set_permissions(&spool_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                open_revocation_debt_spool(dir.path()).is_err(),
+                "BUG-SIGKILL-03: world/group-readable revocation debt spool MUST be rejected"
+            );
         }
     }
 }

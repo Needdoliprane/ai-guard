@@ -135,6 +135,7 @@ async fn verified_oidc_memberships_do_not_open_saturated_profile_stores() {
                 revision: "profile-admission-1".into(),
                 default_capabilities: BTreeSet::from([HumanCapabilityV1::ReadMetadata]),
                 rules: vec![],
+                ..Default::default()
             },
         },
         audit,
@@ -326,6 +327,7 @@ async fn exhausted_unscoped_budget_preserves_healthy_b_when_first_tenant_read_is
                         revision: "membership-recovery-b".into(),
                         default_capabilities: BTreeSet::from([HumanCapabilityV1::ReadMetadata]),
                         rules: vec![],
+                        ..Default::default()
                     },
                 },
                 audit.clone(),

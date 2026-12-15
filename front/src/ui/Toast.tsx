@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { CheckCircle2, AlertTriangle, Info, X, XCircle } from "lucide-react";
 import { cn } from "./cn.ts";
 import { useI18n } from "../i18n/index.tsx";
@@ -17,6 +17,7 @@ interface ToastContextValue {
   success: (title: string, description?: string) => void;
   error: (title: string, description?: string) => void;
   info: (title: string, description?: string) => void;
+  clear: () => void;
 }
 
 const ToastContext = createContext<ToastContextValue | null>(null);
@@ -26,15 +27,49 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const [announcement, setAnnouncement] = useState("");
   const nextId = useRef(1);
   const timers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
+  const regionRef = useRef<HTMLDivElement | null>(null);
+  const closeBtnRefs = useRef(new Map<number, HTMLButtonElement | null>());
+  const priorFocusRef = useRef<HTMLElement | null>(null);
   const { t } = useI18n();
 
-  const dismiss = useCallback((id: number) => {
+  // UX-16: Promote non-modal toasts into the browser Top Layer via popover="manual"
+  // (progressive enhancement with fixed z-50 fallback on older runtimes).
+  useEffect(() => {
+    const el = regionRef.current as (HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void }) | null;
+    if (!el || typeof el.showPopover !== "function" || typeof el.hidePopover !== "function") return;
+    try {
+      if (items.length > 0) {
+        if (el.matches(":popover-open")) el.hidePopover();
+        el.showPopover();
+      } else if (el.matches(":popover-open")) {
+        el.hidePopover();
+      }
+    } catch {
+      // Fallback CSS keeps region positioned cleanly if Popover API rejects
+    }
+  }, [items.length]);
+
+  const dismiss = useCallback((id: number, restoreFocus = false) => {
     const timer = timers.current.get(id);
     if (timer) {
       clearTimeout(timer);
       timers.current.delete(id);
     }
-    setItems((prev) => prev.filter((item) => item.id !== id));
+    setItems((prev) => {
+      const remaining = prev.filter((item) => item.id !== id);
+      if (restoreFocus) {
+        const nextToast = remaining[remaining.length - 1];
+        queueMicrotask(() => {
+          if (nextToast) {
+            closeBtnRefs.current.get(nextToast.id)?.focus();
+          } else if (priorFocusRef.current?.isConnected) {
+            priorFocusRef.current.focus();
+            priorFocusRef.current = null;
+          }
+        });
+      }
+      return remaining;
+    });
   }, []);
 
   const scheduleDismiss = useCallback(
@@ -50,6 +85,14 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     },
     [dismiss],
   );
+
+  const clear = useCallback(() => {
+    for (const timer of timers.current.values()) {
+      clearTimeout(timer);
+    }
+    timers.current.clear();
+    setItems([]);
+  }, []);
 
   const push = useCallback(
     (toast: Omit<ToastItem, "id">) => {
@@ -67,9 +110,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           // live region handles fallback
         }
       }
-      if (toast.tone !== "error") {
-        scheduleDismiss(id, 4500);
-      }
+      // UX-14: Auto-dismiss error toasts after 12s (paused on focus/hover per WCAG 2.2.1)
+      // while non-error toasts dismiss after 4.5s; context/locale switches also call clear().
+      scheduleDismiss(id, toast.tone === "error" ? 12000 : 4500);
     },
     [scheduleDismiss],
   );
@@ -80,8 +123,9 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       success: (title, description) => push({ tone: "success", title, description }),
       error: (title, description) => push({ tone: "error", title, description }),
       info: (title, description) => push({ tone: "info", title, description }),
+      clear,
     }),
-    [push],
+    [clear, push],
   );
 
   return (
@@ -92,9 +136,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         {announcement}
       </div>
       <div
+        ref={regionRef}
+        popover="manual"
         role="region"
         aria-label="Notifications"
-        className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-[min(380px,calc(100vw-2rem))] w-full pointer-events-none"
+        data-testid="toast-region"
+        className="ag-toast-region"
       >
         {items.map((item) => {
           const Icon =
@@ -116,12 +163,22 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           return (
             <div
               key={item.id}
-              onFocus={() => {
+              onFocus={(e) => {
+                if (e.relatedTarget instanceof HTMLElement && !regionRef.current?.contains(e.relatedTarget)) {
+                  priorFocusRef.current = e.relatedTarget;
+                }
+                const timer = timers.current.get(item.id);
+                if (timer) clearTimeout(timer);
+              }}
+              onMouseEnter={() => {
                 const timer = timers.current.get(item.id);
                 if (timer) clearTimeout(timer);
               }}
               onBlur={() => {
-                if (item.tone !== "error") scheduleDismiss(item.id, 3000);
+                scheduleDismiss(item.id, item.tone === "error" ? 6000 : 3000);
+              }}
+              onMouseLeave={() => {
+                scheduleDismiss(item.id, item.tone === "error" ? 6000 : 3000);
               }}
               className={cn(
                 "pointer-events-auto flex items-start gap-3 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-raised)] p-3.5 shadow-[var(--shadow-md)]",
@@ -135,8 +192,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                 ) : null}
               </div>
               <button
+                ref={(node) => {
+                  if (node) closeBtnRefs.current.set(item.id, node);
+                  else closeBtnRefs.current.delete(item.id);
+                }}
                 type="button"
-                onClick={() => dismiss(item.id)}
+                onClick={() => dismiss(item.id, true)}
                 aria-label={t("close")}
                 className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] cursor-pointer"
               >

@@ -16,6 +16,7 @@ mod brokers;
 /// Proposed owned (formats 14/15) human broker registry projection, served on
 /// its own path because its page shape is not the legacy page's.
 mod brokers_owned;
+pub(super) mod ephemeral_sandboxes;
 #[cfg(test)]
 pub(super) mod event_read_test_hook;
 pub(super) mod guard_telemetry;
@@ -558,7 +559,7 @@ struct HumanAuthenticationProof {
 #[derive(Clone)]
 pub(super) enum HumanProofSource {
     Local(usize),
-    Oidc(super::oidc::OidcHumanProof),
+    Oidc(Box<super::oidc::OidcHumanProof>),
 }
 impl VerifiedHuman {
     fn method(&self) -> &'static str {
@@ -577,6 +578,14 @@ impl VerifiedHuman {
         match &self.source {
             HumanProofSource::Local(_) => None,
             HumanProofSource::Oidc(proof) => Some(proof.mapping_revision.clone()),
+        }
+    }
+    pub(super) fn authorized_data_workspaces(
+        &self,
+    ) -> Option<&super::oidc::AuthorizedDataWorkspacesV1> {
+        match &self.source {
+            HumanProofSource::Local(_) => None,
+            HumanProofSource::Oidc(proof) => proof.authorized_data_workspaces.as_ref(),
         }
     }
 }
@@ -791,7 +800,7 @@ const EGRESS_POLICY_INSPECT_ROUTE: &str = "/egress/policies/inspect";
 const EGRESS_POLICY_REPLACE_ROUTE: &str = "/egress/policies/replace";
 const EGRESS_POLICY_REVOKE_ROUTE: &str = "/egress/policies/revoke";
 
-pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 44] = [
+pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 50] = [
     (axum::http::Method::GET, IDENTITY_ROUTE),
     (axum::http::Method::GET, RESOURCES_ROUTE),
     (axum::http::Method::GET, EVENTS_ROUTE),
@@ -865,6 +874,30 @@ pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 44] = [
     (
         axum::http::Method::POST,
         persistent_sessions::PERSISTENT_SESSION_REVOKE_ROUTE,
+    ),
+    (
+        axum::http::Method::GET,
+        ephemeral_sandboxes::EPHEMERAL_SANDBOXES_ROUTE,
+    ),
+    (
+        axum::http::Method::POST,
+        ephemeral_sandboxes::EPHEMERAL_SANDBOX_KILL_ROUTE,
+    ),
+    (
+        axum::http::Method::GET,
+        persistent_workspaces::PERSISTENT_WORKSPACES_ROUTE,
+    ),
+    (
+        axum::http::Method::POST,
+        persistent_workspaces::PERSISTENT_WORKSPACE_PAUSE_ROUTE,
+    ),
+    (
+        axum::http::Method::POST,
+        persistent_workspaces::PERSISTENT_WORKSPACE_KILL_ROUTE,
+    ),
+    (
+        axum::http::Method::POST,
+        persistent_workspaces::DATA_WORKSPACE_KILL_SWITCH_ROUTE,
     ),
 ];
 fn owned_oidc_route(method: &axum::http::Method, matched: &str) -> bool {
@@ -1137,7 +1170,7 @@ fn authenticate_oidc(state: &GatewayState, token: &str) -> ApiResult<VerifiedHum
             expires_at: Some(expiry),
         },
         digest: proof.digest,
-        source: HumanProofSource::Oidc(proof),
+        source: HumanProofSource::Oidc(Box::new(proof)),
         redactor: state.redactor.union(&Redactor::new(vec![token.to_owned()])),
         _owned_usage: usage,
     };
@@ -1543,6 +1576,34 @@ pub(super) struct RegistryQuery {
     q: Option<RegistrySearch>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DataWorkspaceFilterQuery {
+    #[serde(default)]
+    data_workspace_id: Option<String>,
+}
+
+pub(super) fn parse_optional_data_workspace_query(
+    uri: &axum::http::Uri,
+) -> ApiResult<Option<uuid::Uuid>> {
+    let Some(raw_q) = uri.query() else {
+        return Ok(None);
+    };
+    if raw_q.is_empty() {
+        return Err(invalid_request());
+    }
+    let parsed: DataWorkspaceFilterQuery =
+        serde_urlencoded::from_str(raw_q).map_err(|_| invalid_request())?;
+    let Some(raw_id) = parsed.data_workspace_id else {
+        return Err(invalid_request());
+    };
+    uuid::Uuid::parse_str(&raw_id)
+        .ok()
+        .filter(|id| !id.is_nil() && id.to_string() == raw_id)
+        .map(Some)
+        .ok_or_else(invalid_request)
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PageQuery {
@@ -1551,6 +1612,8 @@ struct PageQuery {
     view: Option<HumanReadViewV1>,
     resource_kind: Option<ResourceKindV1>,
     resource_id: Option<String>,
+    #[serde(default)]
+    data_workspace_id: Option<String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1571,7 +1634,21 @@ struct QueryKey {
 }
 impl PageQuery {
     fn has_event_detail_filters(&self) -> bool {
-        self.cursor.is_some() || self.resource_id.is_some() || self.resource_kind.is_some()
+        self.cursor.is_some()
+            || self.resource_id.is_some()
+            || self.resource_kind.is_some()
+            || self.data_workspace_id.is_some()
+    }
+
+    fn parsed_data_workspace_id(&self) -> ApiResult<Option<uuid::Uuid>> {
+        match self.data_workspace_id.as_deref() {
+            None => Ok(None),
+            Some(raw) => uuid::Uuid::parse_str(raw)
+                .ok()
+                .filter(|id| !id.is_nil() && id.to_string() == raw)
+                .map(Some)
+                .ok_or_else(invalid_request),
+        }
     }
 
     fn key(&self, traversal: Traversal) -> ApiResult<QueryKey> {
@@ -2055,6 +2132,7 @@ pub(super) fn routes() -> Router<GatewayState> {
         )
         .route("/human/brokers", get(brokers::brokers))
         .route("/human/owned/brokers", get(brokers_owned::brokers))
+        .merge(ephemeral_sandboxes::routes())
         .merge(persistent_workspaces::routes())
         .route("/human/workers", get(workers::workers))
         .route(

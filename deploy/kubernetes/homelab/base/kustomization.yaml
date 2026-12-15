@@ -6,5 +6,6 @@ resources:
   - gateway.yaml
   - gateway-networkpolicy.yaml
   - dashboard.yaml
+  - dashboard-networkpolicy.yaml
   - ingress-proxy.yaml
   - traefik-ingress.yaml

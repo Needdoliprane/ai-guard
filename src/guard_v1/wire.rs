@@ -430,6 +430,10 @@ pub struct SubjectV1_1 {
     pub role_id: Option<String>,
     #[serde(default)]
     pub role_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_slug: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -674,10 +678,29 @@ pub struct GuardRevocationResponseV1 {
     /// while the revocation was activated in-memory and queued for catch-up
     /// (`AGENTS.md` revocation-under-audit-outage invariant). Omitted when audit
     /// committed durably to preserve strict Unleash closed wire compatibility.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_audit_unavailable"
+    )]
     pub audit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_sha256: Option<String>,
+}
+
+fn deserialize_optional_audit_unavailable<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    if value != "unavailable" {
+        return Err(serde::de::Error::custom(
+            "revocation response field `audit` may only be \"unavailable\" when present",
+        ));
+    }
+    Ok(Some(value))
 }
 
 #[derive(Serialize)]
@@ -701,6 +724,13 @@ struct CanonicalRevocationPayload<'a> {
 
 impl GuardRevocationResponseV1 {
     pub fn canonical_signing_bytes(&self) -> anyhow::Result<Vec<u8>> {
+        if let Some(audit) = self.audit.as_deref()
+            && audit != "unavailable"
+        {
+            anyhow::bail!(
+                "revocation response field `audit` may only be \"unavailable\" when present"
+            );
+        }
         jcs::guard_canonical_bytes(&CanonicalRevocationPayload {
             schema_version: &self.schema_version,
             request_id: &self.request_id,
@@ -1259,6 +1289,14 @@ pub fn validate_revocation_subject(
     subject_kind: &str,
     subject_key: &str,
 ) -> Result<(), WireValidationError> {
+    if subject_key
+        .chars()
+        .any(|c| c.is_control() || is_forbidden_bidi_char(c))
+    {
+        return Err(WireValidationError::InvalidRequest(
+            "subject_key contains forbidden control or bidi characters",
+        ));
+    }
     let expected_prefix = match subject_kind {
         "agent" => "agent:",
         "invocation" => "invocation:",
@@ -1268,6 +1306,7 @@ pub fn validate_revocation_subject(
         "skill_version" => "skill:",
         "control_plane" => "control_plane:",
         "mission" => "mission:",
+        "data_workspace" => "data_workspace:",
         "tenant" => "tenant:",
         _ => {
             return Err(WireValidationError::InvalidRequest(
@@ -1284,6 +1323,15 @@ pub fn validate_revocation_subject(
     if rest.trim().is_empty() {
         return Err(WireValidationError::InvalidRequest(
             "subject_key identifier suffix is empty",
+        ));
+    }
+    if subject_kind == "data_workspace"
+        && !uuid::Uuid::parse_str(rest)
+            .ok()
+            .is_some_and(|u| !u.is_nil() && u.to_string() == rest)
+    {
+        return Err(WireValidationError::InvalidRequest(
+            "data_workspace subject_key must be data_workspace:<canonical-non-nil-uuid>",
         ));
     }
     if matches!(subject_kind, "role_version" | "skill_version") {

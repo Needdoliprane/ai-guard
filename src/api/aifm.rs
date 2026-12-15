@@ -9,12 +9,12 @@ use crate::{
     aifm::{
         AifmErrorCodeV1, AifmErrorEnvelopeV1, AifmMachineIdentity, AifmService, AifmServiceError,
         AttemptBindingV1, BrowserEgressEvaluateRequestV1, C12EgressEvaluateRequestV1,
-        CreatePersistentWorkspaceRequestV1, IssueBrowserEgressPermitRequestV1,
-        IssueUiTicketRequestV1, KillPersistentWorkspaceRequestV1, MissionMutationRequestV1,
-        MissionObservationV1, MissionOperationRequestV1, MissionResumeRequestV1,
-        MissionSuspendForApprovalRequestV1, PersistentWorkspaceActionRequestV1,
-        PolicyActivationRequestV1, PutPolicyRevisionRequestV1, VirginPodCandidateV1,
-        WarmPoolTerminateRequestV1,
+        CreatePersistentWorkspaceRequestV1, DataWorkspaceKillSwitchRequestV1,
+        IssueBrowserEgressPermitRequestV1, IssueUiTicketRequestV1,
+        KillPersistentWorkspaceRequestV1, MissionMutationRequestV1, MissionObservationV1,
+        MissionOperationRequestV1, MissionResumeRequestV1, MissionSuspendForApprovalRequestV1,
+        PersistentWorkspaceActionRequestV1, PolicyActivationRequestV1, PutPolicyRevisionRequestV1,
+        VirginPodCandidateV1, WarmPoolTerminateRequestV1,
     },
     guard_v1::kill_switch::{KillSwitchRecord, KillSwitchScope},
 };
@@ -88,6 +88,8 @@ const AIFM_PERSISTENT_WORKSPACE_UI_TICKET_PATH: &str =
     "/api/v1/installations/{installation_id}/persistent-workspaces/{workspace_id}/ui-ticket";
 const AIFM_PERSISTENT_WORKSPACE_KILL_PATH: &str =
     "/api/v1/installations/{installation_id}/persistent-workspaces/{workspace_id}/kill";
+const AIFM_DATA_WORKSPACE_KILL_SWITCH_PATH: &str =
+    "/api/v1/installations/{installation_id}/data-workspaces/{data_workspace_id}/kill-switch";
 
 pub(super) fn routes() -> Router<GatewayState> {
     Router::new()
@@ -111,7 +113,7 @@ pub(super) fn routes() -> Router<GatewayState> {
         )
         .route(
             "/installations/{installation_id}/mission-operations",
-            post(submit_mission_operation),
+            post(submit_mission_operation).get(list_mission_operations),
         )
         .route(
             "/installations/{installation_id}/mission-operations/{operation_id}",
@@ -205,6 +207,10 @@ pub(super) fn routes() -> Router<GatewayState> {
             "/installations/{installation_id}/persistent-workspaces/{workspace_id}/kill",
             post(kill_persistent_workspace),
         )
+        .route(
+            "/installations/{installation_id}/data-workspaces/{data_workspace_id}/kill-switch",
+            post(kill_switch_data_workspace),
+        )
 }
 
 pub(super) fn is_aifm_template(template: &str) -> bool {
@@ -238,6 +244,7 @@ pub(super) fn is_aifm_template(template: &str) -> bool {
             | AIFM_PERSISTENT_WORKSPACE_CHECKPOINT_PATH
             | AIFM_PERSISTENT_WORKSPACE_UI_TICKET_PATH
             | AIFM_PERSISTENT_WORKSPACE_KILL_PATH
+            | AIFM_DATA_WORKSPACE_KILL_SWITCH_PATH
     )
 }
 
@@ -319,11 +326,13 @@ impl FromRequestParts<GatewayState> for AifmAuthenticated {
         let Some(permit) = service.try_acquire_credential_slot(&identity.credential_id) else {
             return Err(err_code(AifmErrorCodeV1::TooManyRequests));
         };
-        // 11-009 / CDX-GUARD-024: Reject forbidden identity/role override headers and
-        // unexpected query strings (only `GET .../egress/browser-permits` accepts closed
-        // cursor/limit/mission_id pagination query params, validated via `deny_unknown_fields`).
+        // 11-009 / CDX-GUARD-024 / Mandat 54: Reject forbidden identity/role override headers
+        // and unexpected query strings (only list endpoints accept closed query params
+        // validated via `deny_unknown_fields`).
         let allows_pagination_query = parts.method == axum::http::Method::GET
-            && parts.uri.path().ends_with("/egress/browser-permits");
+            && (parts.uri.path().ends_with("/egress/browser-permits")
+                || parts.uri.path().ends_with("/persistent-workspaces")
+                || parts.uri.path().ends_with("/mission-operations"));
         if super::has_forbidden_identity_header(&parts.headers)
             || (parts.uri.query().is_some() && !allows_pagination_query)
         {
@@ -597,6 +606,54 @@ fn bind_observation_egress(state: &GatewayState, obs: &MissionObservationV1) {
     );
 }
 
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListDataWorkspaceScopedQuery {
+    #[serde(default)]
+    data_workspace_id: Option<String>,
+}
+
+fn extract_optional_data_workspace_header(headers: &HeaderMap) -> AifmApiResult<Option<Uuid>> {
+    let Some(val) = headers.get(crate::observability::HEADER_DATA_WORKSPACE_ID) else {
+        return Ok(None);
+    };
+    let s = val
+        .to_str()
+        .map_err(|_| err_code(AifmErrorCodeV1::InvalidRequest))?
+        .trim();
+    if s.is_empty() {
+        return Err(err_code(AifmErrorCodeV1::InvalidRequest));
+    }
+    Ok(Some(parse_canonical_uuid(s)?))
+}
+
+fn merge_data_workspace_scope(
+    body_id: Option<Uuid>,
+    header_id: Option<Uuid>,
+) -> AifmApiResult<Option<Uuid>> {
+    if let Some(id) = body_id
+        && id.is_nil()
+    {
+        return Err(err_code(AifmErrorCodeV1::InvalidRequest));
+    }
+    if let (Some(b), Some(h)) = (body_id, header_id)
+        && b != h
+    {
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
+    Ok(body_id.or(header_id))
+}
+
+fn attach_aifm_log_meta(resp: &mut Response, tenant_id: Uuid, data_workspace_id: Option<Uuid>) {
+    resp.extensions_mut()
+        .insert(crate::observability::ResponseLogMeta {
+            tenant_id: Some(tenant_id.to_string()),
+            data_workspace_id: data_workspace_id.map(|id| id.to_string()),
+            actor_type: Some("service"),
+            error_code: None,
+        });
+}
+
 async fn submit_mission_operation(
     State(state): State<GatewayState>,
     auth: AifmAuthenticated,
@@ -622,20 +679,63 @@ async fn submit_mission_operation(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
-    let request: MissionOperationRequestV1 =
+    let header_dws = extract_optional_data_workspace_header(&headers)?;
+    let mut request: MissionOperationRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    request.mission.data_workspace_id =
+        merge_data_workspace_scope(request.mission.data_workspace_id, header_dws)?;
     let (status, obs) = service
         .submit_mission_operation(&identity, installation_id, request)
         .await
         .map_err(err_response)?;
     bind_observation_egress(&state, &obs);
-    Ok((status, Json(obs)).into_response())
+    let tenant_id = obs.tenant_id;
+    let dws_id = obs.mission.data_workspace_id;
+    let mut resp = (status, Json(obs)).into_response();
+    attach_aifm_log_meta(&mut resp, tenant_id, dws_id);
+    Ok(resp)
+}
+
+async fn list_mission_operations(
+    auth: AifmAuthenticated,
+    Path(installation_raw): Path<String>,
+    headers: HeaderMap,
+    query: Result<
+        axum::extract::Query<ListDataWorkspaceScopedQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    let axum::extract::Query(q) = query.map_err(|_| err_code(AifmErrorCodeV1::InvalidRequest))?;
+    let query_dws = match q.data_workspace_id {
+        Some(raw) => Some(parse_canonical_uuid(&raw)?),
+        None => None,
+    };
+    let header_dws = extract_optional_data_workspace_header(&headers)?;
+    let dws_filter = merge_data_workspace_scope(query_dws, header_dws)?;
+    let tenant_id = service.tenant_id();
+    let list = tokio::task::spawn_blocking(move || {
+        service.list_mission_operations_scoped(&identity, installation_id, dws_filter, 200)
+    })
+    .await
+    .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
+    .map_err(err_response)?;
+    let mut resp = (StatusCode::OK, Json(list)).into_response();
+    attach_aifm_log_meta(&mut resp, tenant_id, dws_filter);
+    Ok(resp)
 }
 
 async fn get_mission_operation(
     State(state): State<GatewayState>,
     auth: AifmAuthenticated,
     Path((installation_raw, operation_raw)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> AifmApiResult<Response> {
     let AifmAuthenticated {
         service,
@@ -644,18 +744,29 @@ async fn get_mission_operation(
     } = auth;
     let installation_id = parse_canonical_uuid(&installation_raw)?;
     let operation_id = parse_canonical_uuid(&operation_raw)?;
+    let header_dws = extract_optional_data_workspace_header(&headers)?;
     let obs = service
         .get_mission_operation(&identity, installation_id, operation_id)
         .await
         .map_err(err_response)?;
+    if let Some(req_dws) = header_dws
+        && obs.mission.data_workspace_id != Some(req_dws)
+    {
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
     bind_observation_egress(&state, &obs);
-    Ok((StatusCode::OK, Json(obs)).into_response())
+    let tenant_id = obs.tenant_id;
+    let dws_id = obs.mission.data_workspace_id;
+    let mut resp = (StatusCode::OK, Json(obs)).into_response();
+    attach_aifm_log_meta(&mut resp, tenant_id, dws_id);
+    Ok(resp)
 }
 
 async fn observe_mission_admission(
     State(state): State<GatewayState>,
     auth: AifmAuthenticated,
     Path((installation_raw, mission_raw)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> AifmApiResult<Response> {
     let AifmAuthenticated {
         service,
@@ -664,10 +775,16 @@ async fn observe_mission_admission(
     } = auth;
     let installation_id = parse_canonical_uuid(&installation_raw)?;
     let mission_id = parse_canonical_uuid(&mission_raw)?;
+    let header_dws = extract_optional_data_workspace_header(&headers)?;
     let view = service
         .observe_mission_admission(&identity, installation_id, mission_id)
         .await
         .map_err(err_response)?;
+    if let Some(req_dws) = header_dws
+        && view.mission.data_workspace_id != Some(req_dws)
+    {
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
     state.kill_switch().bind_mission_egress(
         &view.mission.tenant_id.to_string(),
         view.mission.mission_id,
@@ -675,7 +792,11 @@ async fn observe_mission_admission(
         view.pod_uid.as_deref(),
         Some(&view.mission.attempt_id.to_string()),
     );
-    Ok((StatusCode::OK, Json(view)).into_response())
+    let tenant_id = view.mission.tenant_id;
+    let dws_id = view.mission.data_workspace_id;
+    let mut resp = (StatusCode::OK, Json(view)).into_response();
+    attach_aifm_log_meta(&mut resp, tenant_id, dws_id);
+    Ok(resp)
 }
 
 async fn cancel_mission_operation(
@@ -704,8 +825,10 @@ async fn cancel_mission_operation(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
-    let request: MissionMutationRequestV1 =
+    let header_dws = extract_optional_data_workspace_header(&headers)?;
+    let mut request: MissionMutationRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    request.data_workspace_id = merge_data_workspace_scope(request.data_workspace_id, header_dws)?;
     let req_id = request.request_id;
     let req_reason = request
         .reason
@@ -809,8 +932,10 @@ async fn remove_mission_operation(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
-    let request: MissionMutationRequestV1 =
+    let header_dws = extract_optional_data_workspace_header(&headers)?;
+    let mut request: MissionMutationRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    request.data_workspace_id = merge_data_workspace_scope(request.data_workspace_id, header_dws)?;
     let req_id = request.request_id;
     let req_reason = request
         .reason
@@ -860,8 +985,10 @@ async fn suspend_mission_for_approval(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
-    let request: MissionSuspendForApprovalRequestV1 =
+    let header_dws = extract_optional_data_workspace_header(&headers)?;
+    let mut request: MissionSuspendForApprovalRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    request.data_workspace_id = merge_data_workspace_scope(request.data_workspace_id, header_dws)?;
     let req_id = request.request_id;
     let suspend_result = service
         .suspend_mission_for_approval(&identity, installation_id, operation_id, request)
@@ -938,14 +1065,20 @@ async fn resume_mission_operation(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
-    let request: MissionResumeRequestV1 =
+    let header_dws = extract_optional_data_workspace_header(&headers)?;
+    let mut request: MissionResumeRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    request.data_workspace_id = merge_data_workspace_scope(request.data_workspace_id, header_dws)?;
     let (status, obs) = service
         .resume_mission_operation(&identity, installation_id, operation_id, request)
         .await
         .map_err(err_response)?;
     bind_observation_egress(&state, &obs);
-    Ok((status, Json(obs)).into_response())
+    let tenant_id = obs.tenant_id;
+    let dws_id = obs.mission.data_workspace_id;
+    let mut resp = (status, Json(obs)).into_response();
+    attach_aifm_log_meta(&mut resp, tenant_id, dws_id);
+    Ok(resp)
 }
 
 async fn get_warm_pool_status(
@@ -1248,11 +1381,14 @@ struct ListBrowserPermitsQuery {
     limit: Option<usize>,
     #[serde(default)]
     mission_id: Option<String>,
+    #[serde(default)]
+    data_workspace_id: Option<String>,
 }
 
 async fn list_browser_egress_permits(
     auth: AifmAuthenticated,
     Path(installation_raw): Path<String>,
+    headers: HeaderMap,
     query: Result<
         axum::extract::Query<ListBrowserPermitsQuery>,
         axum::extract::rejection::QueryRejection,
@@ -1270,11 +1406,19 @@ async fn list_browser_egress_permits(
         Some(raw) => Some(parse_canonical_uuid(&raw)?),
         None => None,
     };
+    let query_dws = match q.data_workspace_id {
+        Some(raw) => Some(parse_canonical_uuid(&raw)?),
+        None => None,
+    };
+    let header_dws = extract_optional_data_workspace_header(&headers)?;
+    let data_workspace_id = merge_data_workspace_scope(query_dws, header_dws)?;
+    let tenant_id = service.tenant_id();
     let list = tokio::task::spawn_blocking(move || {
-        service.list_browser_egress_permits_http(
+        service.list_browser_egress_permits_scoped_http(
             &identity,
             installation_id,
             mission_id,
+            data_workspace_id,
             q.cursor.as_deref(),
             q.limit,
         )
@@ -1282,7 +1426,9 @@ async fn list_browser_egress_permits(
     .await
     .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
     .map_err(err_response)?;
-    Ok((StatusCode::OK, Json(list)).into_response())
+    let mut resp = (StatusCode::OK, Json(list)).into_response();
+    attach_aifm_log_meta(&mut resp, tenant_id, data_workspace_id);
+    Ok(resp)
 }
 
 async fn get_browser_egress_permit(
@@ -1412,21 +1558,31 @@ async fn create_persistent_workspace(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
-    let req: CreatePersistentWorkspaceRequestV1 =
+    let header_dws = extract_optional_data_workspace_header(&headers)?;
+    let mut req: CreatePersistentWorkspaceRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    req.data_workspace_id = merge_data_workspace_scope(req.data_workspace_id, header_dws)?;
     let record = tokio::task::spawn_blocking(move || {
         service.create_persistent_workspace(&identity, installation_id, req)
     })
     .await
     .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
     .map_err(err_response)?;
-    Ok((StatusCode::CREATED, Json(record)).into_response())
+    let tenant_id = record.tenant_id;
+    let dws_id = record.data_workspace_id;
+    let mut resp = (StatusCode::CREATED, Json(record)).into_response();
+    attach_aifm_log_meta(&mut resp, tenant_id, dws_id);
+    Ok(resp)
 }
 
 async fn list_persistent_workspaces(
     auth: AifmAuthenticated,
     Path(installation_raw): Path<String>,
     headers: HeaderMap,
+    query: Result<
+        axum::extract::Query<ListDataWorkspaceScopedQuery>,
+        axum::extract::rejection::QueryRejection,
+    >,
 ) -> AifmApiResult<Response> {
     let AifmAuthenticated {
         service,
@@ -1435,14 +1591,29 @@ async fn list_persistent_workspaces(
     } = auth;
     let installation_id = parse_canonical_uuid(&installation_raw)?;
     verify_scope_async(&service, &identity, installation_id).await?;
+    let axum::extract::Query(q) = query.map_err(|_| err_code(AifmErrorCodeV1::InvalidRequest))?;
+    let query_dws = match q.data_workspace_id {
+        Some(raw) => Some(parse_canonical_uuid(&raw)?),
+        None => None,
+    };
     let owner_filter = extract_optional_owner_header(&headers)?;
+    let header_dws = extract_optional_data_workspace_header(&headers)?;
+    let dws_filter = merge_data_workspace_scope(query_dws, header_dws)?;
+    let tenant_id = service.tenant_id();
     let list = tokio::task::spawn_blocking(move || {
-        service.list_persistent_workspaces(&identity, installation_id, owner_filter.as_deref())
+        service.list_persistent_workspaces_scoped(
+            &identity,
+            installation_id,
+            owner_filter.as_deref(),
+            dws_filter,
+        )
     })
     .await
     .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
     .map_err(err_response)?;
-    Ok((StatusCode::OK, Json(list)).into_response())
+    let mut resp = (StatusCode::OK, Json(list)).into_response();
+    attach_aifm_log_meta(&mut resp, tenant_id, dws_filter);
+    Ok(resp)
 }
 
 async fn get_persistent_workspace(
@@ -1459,18 +1630,24 @@ async fn get_persistent_workspace(
     let workspace_id = parse_canonical_uuid(&workspace_raw)?;
     verify_scope_async(&service, &identity, installation_id).await?;
     let owner_scope = extract_optional_owner_header(&headers)?;
+    let header_dws = extract_optional_data_workspace_header(&headers)?;
     let record = tokio::task::spawn_blocking(move || {
-        service.get_persistent_workspace(
+        service.get_persistent_workspace_scoped(
             &identity,
             installation_id,
             workspace_id,
             owner_scope.as_deref(),
+            header_dws,
         )
     })
     .await
     .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
     .map_err(err_response)?;
-    Ok((StatusCode::OK, Json(record)).into_response())
+    let tenant_id = record.tenant_id;
+    let dws_id = record.data_workspace_id;
+    let mut resp = (StatusCode::OK, Json(record)).into_response();
+    attach_aifm_log_meta(&mut resp, tenant_id, dws_id);
+    Ok(resp)
 }
 
 async fn start_persistent_workspace(
@@ -1498,15 +1675,21 @@ async fn start_persistent_workspace(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
-    let req: PersistentWorkspaceActionRequestV1 =
+    let header_dws = extract_optional_data_workspace_header(&headers)?;
+    let mut req: PersistentWorkspaceActionRequestV1 =
         decode_optional_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    req.data_workspace_id = merge_data_workspace_scope(req.data_workspace_id, header_dws)?;
     let record = tokio::task::spawn_blocking(move || {
         service.start_persistent_workspace(&identity, installation_id, workspace_id, req)
     })
     .await
     .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
     .map_err(err_response)?;
-    Ok((StatusCode::OK, Json(record)).into_response())
+    let tenant_id = record.tenant_id;
+    let dws_id = record.data_workspace_id;
+    let mut resp = (StatusCode::OK, Json(record)).into_response();
+    attach_aifm_log_meta(&mut resp, tenant_id, dws_id);
+    Ok(resp)
 }
 
 async fn pause_persistent_workspace(
@@ -1534,20 +1717,28 @@ async fn pause_persistent_workspace(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
-    let req: PersistentWorkspaceActionRequestV1 =
+    let header_dws = extract_optional_data_workspace_header(&headers)?;
+    let mut req: PersistentWorkspaceActionRequestV1 =
         decode_optional_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    req.data_workspace_id = merge_data_workspace_scope(req.data_workspace_id, header_dws)?;
     let record = tokio::task::spawn_blocking(move || {
         service.pause_persistent_workspace(&identity, installation_id, workspace_id, req)
     })
     .await
     .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
     .map_err(err_response)?;
-    Ok((StatusCode::OK, Json(record)).into_response())
+    let tenant_id = record.tenant_id;
+    let dws_id = record.data_workspace_id;
+    let mut resp = (StatusCode::OK, Json(record)).into_response();
+    attach_aifm_log_meta(&mut resp, tenant_id, dws_id);
+    Ok(resp)
 }
 
 async fn checkpoint_persistent_workspace(
     auth: AifmAuthenticated,
     Path((installation_raw, workspace_raw)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Body,
 ) -> AifmApiResult<Response> {
     let AifmAuthenticated {
         service,
@@ -1568,13 +1759,25 @@ async fn checkpoint_persistent_workspace(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
+    let header_dws = extract_optional_data_workspace_header(&headers)?;
+    let req: PersistentWorkspaceActionRequestV1 =
+        decode_optional_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    let expected_dws = merge_data_workspace_scope(req.data_workspace_id, header_dws)?;
+    let tenant_id = service.tenant_id();
     let ckpt = tokio::task::spawn_blocking(move || {
-        service.checkpoint_persistent_workspace(&identity, installation_id, workspace_id)
+        service.checkpoint_persistent_workspace_scoped(
+            &identity,
+            installation_id,
+            workspace_id,
+            expected_dws,
+        )
     })
     .await
     .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
     .map_err(err_response)?;
-    Ok((StatusCode::OK, Json(ckpt)).into_response())
+    let mut resp = (StatusCode::OK, Json(ckpt)).into_response();
+    attach_aifm_log_meta(&mut resp, tenant_id, expected_dws);
+    Ok(resp)
 }
 
 async fn issue_persistent_workspace_ui_ticket(
@@ -1603,9 +1806,12 @@ async fn issue_persistent_workspace_ui_ticket(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
-    let req: IssueUiTicketRequestV1 =
+    let header_dws = extract_optional_data_workspace_header(&headers)?;
+    let mut req: IssueUiTicketRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    req.data_workspace_id = merge_data_workspace_scope(req.data_workspace_id, header_dws)?;
     let ks = Arc::clone(state.kill_switch());
+    let tenant_id = service.tenant_id();
     let ticket = tokio::task::spawn_blocking(move || {
         service.issue_persistent_workspace_ui_ticket(
             &identity,
@@ -1618,7 +1824,10 @@ async fn issue_persistent_workspace_ui_ticket(
     .await
     .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
     .map_err(err_response)?;
-    Ok((StatusCode::CREATED, Json(ticket)).into_response())
+    let dws_id = ticket.data_workspace_id;
+    let mut resp = (StatusCode::CREATED, Json(ticket)).into_response();
+    attach_aifm_log_meta(&mut resp, tenant_id, dws_id);
+    Ok(resp)
 }
 
 async fn kill_persistent_workspace(
@@ -1647,16 +1856,22 @@ async fn kill_persistent_workspace(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
-    let req: KillPersistentWorkspaceRequestV1 =
+    let header_dws = extract_optional_data_workspace_header(&headers)?;
+    let mut req: KillPersistentWorkspaceRequestV1 =
         decode_optional_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    req.data_workspace_id = merge_data_workspace_scope(req.data_workspace_id, header_dws)?;
     let ks = Arc::clone(state.kill_switch());
-    let resp = tokio::task::spawn_blocking(move || {
+    let tenant_id = service.tenant_id();
+    let dws_id = req.data_workspace_id;
+    let resp_body = tokio::task::spawn_blocking(move || {
         service.kill_persistent_workspace(&identity, installation_id, workspace_id, req, &ks)
     })
     .await
     .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
     .map_err(err_response)?;
-    Ok((StatusCode::OK, Json(resp)).into_response())
+    let mut resp = (StatusCode::OK, Json(resp_body)).into_response();
+    attach_aifm_log_meta(&mut resp, tenant_id, dws_id);
+    Ok(resp)
 }
 
 async fn delete_persistent_workspace(
@@ -1674,4 +1889,63 @@ async fn delete_persistent_workspace(
         body,
     )
     .await
+}
+
+async fn kill_switch_data_workspace(
+    State(state): State<GatewayState>,
+    auth: AifmAuthenticated,
+    Path((installation_raw, data_workspace_raw)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Body,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    let data_workspace_id = parse_canonical_uuid(&data_workspace_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    if !identity.role.can_operate_mission() {
+        audit_forbidden_role(
+            &service,
+            &identity,
+            "POST",
+            AIFM_DATA_WORKSPACE_KILL_SWITCH_PATH,
+            "role_forbidden",
+        )
+        .await;
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
+    if let Some(hdr_dws) = extract_optional_data_workspace_header(&headers)?
+        && hdr_dws != data_workspace_id
+    {
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
+    let req: DataWorkspaceKillSwitchRequestV1 =
+        decode_optional_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    let reason = req
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .unwrap_or("data_workspace_kill_switch")
+        .to_owned();
+    let revocation_id = format!("dws-ks-{}", Uuid::new_v4());
+    let ks = Arc::clone(state.kill_switch());
+    let tenant_id = service.tenant_id();
+    let report = service
+        .kill_switch_revoke_data_workspace(
+            data_workspace_id,
+            &revocation_id,
+            &identity.credential_id,
+            &reason,
+            req.remove_volumes,
+            &ks,
+        )
+        .await
+        .map_err(err_response)?;
+    let mut resp = (StatusCode::OK, Json(report)).into_response();
+    attach_aifm_log_meta(&mut resp, tenant_id, Some(data_workspace_id));
+    Ok(resp)
 }

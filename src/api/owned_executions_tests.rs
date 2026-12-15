@@ -2235,6 +2235,31 @@ async fn owned_native_r5_relay_grant_worker_exchange_retention_revoke_and_isolat
     let (status, _) = exchange(&public, "GET", "/api/v1/relay/messages", &w2_bearer, None).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 
+    // OPUS-192 C1: on the owned control route too, an empty page writes nothing.
+    let store_a = fixture
+        .state
+        .tenants
+        .iter()
+        .find(|tenant| tenant.tenant_id == super::fixture::TENANT_A)
+        .expect("tenant A")
+        .store
+        .sqlite_api()
+        .map_err(|(status, body)| anyhow::anyhow!("sqlite store unavailable: {status} {body:?}"))?;
+    let before = store_a.head_for_test()?;
+    let (status, body) =
+        exchange(&control, "GET", "/api/v1/relay/messages", &w2_bearer, None).await;
+    assert_eq!(status, StatusCode::OK, "empty owned inbox: {body}");
+    assert!(
+        serde_json::from_value::<RelayInboxV1>(body)?
+            .items
+            .is_empty()
+    );
+    assert_eq!(
+        store_a.head_for_test()?,
+        before,
+        "OPUS-192: an empty owned page wrote an audit fact"
+    );
+
     let grant_id = uuid::Uuid::new_v4().to_string();
     let grant = RelayGrantV1 {
         version: 1,
@@ -2753,6 +2778,7 @@ async fn owned_relay_retention_isolates_intra_tenant_brokers_senders_grants_and_
     assert_eq!(ret_a1.grants_total, 1);
     assert_eq!(ret_a1.grants[0].grant_id, grant_a1);
     assert_eq!(ret_a1.grants[0].channel, "alpha-only");
+    assert_eq!(ret_a1.tenant.retained.messages, 1);
 
     // Broker A2 sees ONLY its own sender/grant/channel; NEVER Broker A1's.
     let (status, body_a2) =
@@ -2779,6 +2805,7 @@ async fn owned_relay_retention_isolates_intra_tenant_brokers_senders_grants_and_
     assert_eq!(ret_a2.grants_total, 1);
     assert_eq!(ret_a2.grants[0].grant_id, grant_a2);
     assert_eq!(ret_a2.grants[0].channel, "beta-secret");
+    assert_eq!(ret_a2.tenant.retained.messages, 1);
     Ok(())
 }
 
@@ -4401,5 +4428,307 @@ async fn conversation_members_require_the_owned_broker_and_keep_stop_capacity() 
         task.abort();
         let _ = task.await;
     }
+    Ok(())
+}
+
+/// OPUS-193 (a/b/c): owned `RelayGrant` revalidates common session owner,
+/// current initiator `LaunchSession`, and matching egress policy; durable human
+/// STOP on an owned session immediately cuts `send`, `inbox` delivery, and `ack`.
+#[tokio::test]
+async fn opus_193_owned_relay_grant_and_stop_enforce_initiator_owner_and_cutoff()
+-> anyhow::Result<()> {
+    use crate::control::QuotaPolicyV1;
+    use crate::relay::{RelayAckV1, RelayEndpointV1, RelayGrantV1, RelayInboxV1, RelaySendV1};
+
+    let mut fixture = super::fixture::NativeBrokerFixture::with_activated(
+        super::fixture::FollowUp::ExecutionLifecycle,
+    )?;
+    fixture.state = fixture.state.with_worker_quotas(vec![(
+        super::fixture::TENANT_A.into(),
+        QuotaPolicyV1 {
+            version: 1,
+            max_active_workers: 5,
+            max_cpu_millis: 10_000,
+            max_memory_bytes: 5 * 1024 * 1024 * 1024,
+            max_timeout_seconds: 3600,
+        },
+    )])?;
+    let local = fixture.local.as_ref().expect("ExecutionLifecycle local");
+    let l1 = local.a_launch.operation_id;
+    let s1 = local.a_launch.session_id.clone();
+    let l2 = local.extra_a_launches[0].operation_id;
+    let s2 = local.extra_a_launches[0].session_id.clone();
+    let l_other_owner = fixture.launches.a_open.operation_id;
+    let broker_a_bearer = fixture.broker_a.bearer.clone();
+
+    let control = super::super::control_transport::router(fixture.state.clone());
+    let public = super::super::gateway_router(fixture.state.clone());
+    let (r1, i1) = reserve_launch_via_http(&control, &broker_a_bearer, l1).await?;
+    let w1 = advance_to_running_via_http(&control, &broker_a_bearer, &r1, &i1).await?;
+    let (r2, i2) = reserve_launch_via_http(&control, &broker_a_bearer, l2).await?;
+    let w2 = advance_to_running_via_http(&control, &broker_a_bearer, &r2, &i2).await?;
+    let (r3, i3) = reserve_launch_via_http(&control, &broker_a_bearer, l_other_owner).await?;
+    let w_other = advance_to_running_via_http(&control, &broker_a_bearer, &r3, &i3).await?;
+
+    let w1_bearer = format!("aigw1_{}", "5".repeat(64));
+    let w2_bearer = format!("aigw1_{}", "6".repeat(64));
+    let w_other_bearer = format!("aigw1_{}", "7".repeat(64));
+    bind_live_worker_for_test(&fixture.state, super::fixture::TENANT_A, &w1, &w1_bearer)?;
+    bind_live_worker_for_test(&fixture.state, super::fixture::TENANT_A, &w2, &w2_bearer)?;
+    bind_live_worker_for_test(
+        &fixture.state,
+        super::fixture::TENANT_A,
+        &w_other,
+        &w_other_bearer,
+    )?;
+
+    let grant_path = Target::broker(Operation::RelayGrant)?.path();
+    let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(10))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let endpoint = |w: &crate::control::WorkerV1| RelayEndpointV1 {
+        worker_id: w.worker_id.clone(),
+        attempt_id: w.attempt.attempt_id.clone(),
+        generation: 1,
+    };
+
+    // (1) Cross-owner grant W1 (a_launcher) -> W_other (a_local) MUST be refused (403).
+    let cross_owner = RelayGrantV1 {
+        version: 1,
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        grant_id: uuid::Uuid::new_v4().to_string(),
+        source: endpoint(&w1),
+        destination: endpoint(&w_other),
+        channel: "cross-owner".into(),
+        expires_at: expires_at.clone(),
+    };
+    let (status, body) = exchange(
+        &control,
+        "POST",
+        &grant_path,
+        &broker_a_bearer,
+        Some(serde_json::to_value(&cross_owner)?),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "OPUS-193: cross-owner relay grant must be refused: {body}"
+    );
+
+    // (2) Valid same-owner grant W1 -> W2, W1 sends m1 before STOP.
+    let grant_id = uuid::Uuid::new_v4().to_string();
+    let grant = RelayGrantV1 {
+        version: 1,
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        grant_id: grant_id.clone(),
+        source: endpoint(&w1),
+        destination: endpoint(&w2),
+        channel: "same-owner".into(),
+        expires_at: expires_at.clone(),
+    };
+    let (status, body) = exchange(
+        &control,
+        "POST",
+        &grant_path,
+        &broker_a_bearer,
+        Some(serde_json::to_value(&grant)?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "same-owner grant: {body}");
+
+    let msg_id = uuid::Uuid::new_v4().to_string();
+    let (status, body) = exchange(
+        &control,
+        "POST",
+        "/api/v1/relay/messages",
+        &w1_bearer,
+        Some(serde_json::to_value(RelaySendV1 {
+            version: 1,
+            operation_id: msg_id.clone(),
+            grant_id: grant_id.clone(),
+            ttl_seconds: 300,
+            body: "before-stop".into(),
+        })?),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "send before stop: {body}");
+
+    // Durable human STOP on W1's session.
+    let (status, identity) = super::stop_tests::call(
+        &public,
+        "GET",
+        "/api/v1/human/identity",
+        &local.a_launcher.bearer,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "identity: {identity}");
+    let context = identity["contexts"][0]["id"]
+        .as_str()
+        .expect("a_launcher context")
+        .to_owned();
+    let (status, stop_resp) = super::stop_tests::call(
+        &public,
+        "POST",
+        &format!("/api/v1/human/owned/sessions/{s1}/stop"),
+        &local.a_launcher.bearer,
+        Some(&context),
+        Some(json!({"version": 1, "operation_id": uuid::Uuid::new_v4()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "stop s1: {stop_resp}");
+
+    // After STOP on W1's session:
+    // - W1 send MUST be refused with 403.
+    let (status, body) = exchange(
+        &control,
+        "POST",
+        "/api/v1/relay/messages",
+        &w1_bearer,
+        Some(serde_json::to_value(RelaySendV1 {
+            version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            grant_id: grant_id.clone(),
+            ttl_seconds: 300,
+            body: "after-stop".into(),
+        })?),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "OPUS-193: stopped owned source must not send relay messages: {body}"
+    );
+    // - W2 inbox MUST NOT deliver queued messages from stopped source W1.
+    let (status, body) =
+        exchange(&control, "GET", "/api/v1/relay/messages", &w2_bearer, None).await;
+    assert_eq!(status, StatusCode::OK, "inbox after source stop: {body}");
+    assert!(
+        serde_json::from_value::<RelayInboxV1>(body)?
+            .items
+            .is_empty(),
+        "OPUS-193: queued message from stopped source must not be delivered"
+    );
+    // - W2 ack on message from stopped source W1 MUST be refused with 403.
+    let (status, body) = exchange(
+        &control,
+        "POST",
+        &format!("/api/v1/relay/messages/{msg_id}/ack"),
+        &w2_bearer,
+        Some(serde_json::to_value(RelayAckV1 {
+            version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            message_id: msg_id.clone(),
+        })?),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "OPUS-193: ack against stopped owned source must be refused: {body}"
+    );
+
+    // Durable human STOP on W2's session -> W2 inbox MUST be refused with 403.
+    let (status, stop_resp) = super::stop_tests::call(
+        &public,
+        "POST",
+        &format!("/api/v1/human/owned/sessions/{s2}/stop"),
+        &local.a_launcher.bearer,
+        Some(&context),
+        Some(json!({"version": 1, "operation_id": uuid::Uuid::new_v4()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "stop s2: {stop_resp}");
+    let (status, body) =
+        exchange(&control, "GET", "/api/v1/relay/messages", &w2_bearer, None).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "OPUS-193: stopped owned destination must not read inbox: {body}"
+    );
+    Ok(())
+}
+
+/// OPUS-193: losing `LaunchSession` after worker reservation closes subsequent
+/// owned `RelayGrant` requests with `403 Forbidden`.
+#[tokio::test]
+async fn opus_193_owned_relay_grant_refuses_revoked_initiator_launch_session() -> anyhow::Result<()>
+{
+    use crate::identity::HumanCapabilityV1;
+    use crate::relay::{RelayEndpointV1, RelayGrantV1};
+
+    let fixture = super::fixture::NativeBrokerFixture::with_activated(
+        super::fixture::FollowUp::ExecutionLifecycle,
+    )?;
+    let local = fixture.local.as_ref().expect("ExecutionLifecycle local");
+    let l1 = local.a_launch.operation_id;
+    let l2 = local.extra_a_launches[0].operation_id;
+    let broker_a_bearer = fixture.broker_a.bearer.clone();
+
+    let control = super::super::control_transport::router(fixture.state.clone());
+    let (r1, i1) = reserve_launch_via_http(&control, &broker_a_bearer, l1).await?;
+    let w1 = advance_to_running_via_http(&control, &broker_a_bearer, &r1, &i1).await?;
+    let (r2, i2) = reserve_launch_via_http(&control, &broker_a_bearer, l2).await?;
+    let w2 = advance_to_running_via_http(&control, &broker_a_bearer, &r2, &i2).await?;
+
+    let w1_bearer = format!("aigw1_{}", "8".repeat(64));
+    let w2_bearer = format!("aigw1_{}", "9".repeat(64));
+    bind_live_worker_for_test(&fixture.state, super::fixture::TENANT_A, &w1, &w1_bearer)?;
+    bind_live_worker_for_test(&fixture.state, super::fixture::TENANT_A, &w2, &w2_bearer)?;
+
+    // Withdraw LaunchSession from `a_launcher` live under the exclusive write epoch.
+    let index = fixture
+        .state
+        .tenants
+        .iter()
+        .position(|t| t.tenant_id == super::fixture::TENANT_A)
+        .expect("tenant A");
+    let store = fixture.state.tenants[index]
+        .store
+        .sqlite_api()
+        .map_err(|(s, b)| anyhow::anyhow!("sqlite unavailable: {s} {b:?}"))?;
+    fixture
+        .state
+        .owned_human
+        .as_ref()
+        .expect("owned human")
+        .mutate_identity_for_test(index, store, &local.a_launcher.principal, |membership| {
+            membership.capabilities = [HumanCapabilityV1::ReadMetadata].into_iter().collect();
+        })
+        .map_err(|(s, b)| anyhow::anyhow!("mutate_identity_for_test: {s} {b:?}"))?;
+
+    let grant = RelayGrantV1 {
+        version: 1,
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        grant_id: uuid::Uuid::new_v4().to_string(),
+        source: RelayEndpointV1 {
+            worker_id: w1.worker_id,
+            attempt_id: w1.attempt.attempt_id,
+            generation: 1,
+        },
+        destination: RelayEndpointV1 {
+            worker_id: w2.worker_id,
+            attempt_id: w2.attempt.attempt_id,
+            generation: 1,
+        },
+        channel: "revoked-initiator".into(),
+        expires_at: (chrono::Utc::now() + chrono::Duration::minutes(10))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+    };
+    let grant_path = Target::broker(Operation::RelayGrant)?.path();
+    let (status, body) = exchange(
+        &control,
+        "POST",
+        &grant_path,
+        &broker_a_bearer,
+        Some(serde_json::to_value(&grant)?),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "OPUS-193: relay grant after LaunchSession withdrawal must be refused: {body}"
+    );
     Ok(())
 }

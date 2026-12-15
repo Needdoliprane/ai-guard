@@ -951,31 +951,56 @@ impl WarmPoolManager {
     /// across attempts or tenants.
     pub fn open_durable(db_path: &Path, config: WarmPoolConfigV1) -> Result<Self, WarmPoolError> {
         config.validate()?;
-        if let Ok(meta) = std::fs::symlink_metadata(db_path)
-            && meta.file_type().is_symlink()
-        {
-            return Err(WarmPoolError::DurableStoreFailure(
-                "sqlite registry path must not be a symlink",
-            ));
-        }
-        let open_path = match (db_path.parent(), db_path.file_name()) {
+        let inspect_private = |p: &Path| -> Result<bool, WarmPoolError> {
+            match std::fs::symlink_metadata(p) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(_) => Err(WarmPoolError::DurableStoreFailure(
+                    "failed to inspect sqlite registry path",
+                )),
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                        return Err(WarmPoolError::DurableStoreFailure(
+                            "sqlite registry path must be a regular file (not a symlink)",
+                        ));
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                        if meta.nlink() != 1 {
+                            return Err(WarmPoolError::DurableStoreFailure(
+                                "sqlite registry path must not be hardlinked",
+                            ));
+                        }
+                        if (meta.permissions().mode() & 0o077) != 0 {
+                            return Err(WarmPoolError::DurableStoreFailure(
+                                "sqlite registry path must not be group/world accessible",
+                            ));
+                        }
+                    }
+                    Ok(true)
+                }
+            }
+        };
+
+        let _ = inspect_private(db_path)?;
+        let (canonical_parent, open_path) = match (db_path.parent(), db_path.file_name()) {
             (Some(parent), Some(file_name)) if !parent.as_os_str().is_empty() => {
                 let canonical_parent = std::fs::canonicalize(parent).map_err(|_| {
                     WarmPoolError::DurableStoreFailure("sqlite registry parent directory invalid")
                 })?;
-                canonical_parent.join(file_name)
+                let joined = canonical_parent.join(file_name);
+                (Some(canonical_parent), joined)
             }
-            _ => db_path.to_path_buf(),
+            _ => (None, db_path.to_path_buf()),
         };
-        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-            | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
-            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let conn = Connection::open_with_flags(&open_path, flags)
-            .map_err(|_| WarmPoolError::DurableStoreFailure("failed to open sqlite registry"))?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(|_| WarmPoolError::DurableStoreFailure("failed to set busy_timeout"))?;
-        conn.execute_batch(
-            "PRAGMA trusted_schema = OFF;
+        let existed = inspect_private(&open_path)?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut sidecar = open_path.as_os_str().to_owned();
+            sidecar.push(suffix);
+            let _ = inspect_private(&std::path::PathBuf::from(sidecar))?;
+        }
+
+        let schema_sql = "PRAGMA trusted_schema = OFF;
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;
@@ -998,9 +1023,102 @@ impl WarmPoolManager {
                  termination_reason TEXT,
                  destroyed_confirmed INTEGER NOT NULL DEFAULT 0,
                  UNIQUE(tenant_id, mission_id, attempt_id, generation)
-             );",
-        )
-        .map_err(|_| WarmPoolError::DurableStoreFailure("failed to initialize sqlite schema"))?;
+             );";
+        let rw_nofollow =
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW;
+
+        if !existed {
+            // BUG-SIGKILL-04: Stage new durable warm-pool DB at 0600 in a hidden file,
+            // fold WAL into a single self-contained file, fsync, and rename atomically.
+            let parent_dir = canonical_parent
+                .as_deref()
+                .unwrap_or_else(|| Path::new("."));
+            let tmp_path = parent_dir.join(format!(
+                ".tmp-init-warmpool-{}-{}.sqlite",
+                std::process::id(),
+                Uuid::new_v4()
+            ));
+            let stage_res: Result<(), WarmPoolError> = (|| {
+                let mut opts = std::fs::OpenOptions::new();
+                opts.create_new(true).read(true).write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                drop(opts.open(&tmp_path).map_err(|_| {
+                    WarmPoolError::DurableStoreFailure("failed to stage private sqlite registry")
+                })?);
+                {
+                    let stage_conn =
+                        Connection::open_with_flags(&tmp_path, rw_nofollow).map_err(|_| {
+                            WarmPoolError::DurableStoreFailure("failed to open staged sqlite")
+                        })?;
+                    stage_conn
+                        .busy_timeout(std::time::Duration::from_secs(5))
+                        .map_err(|_| {
+                            WarmPoolError::DurableStoreFailure("failed to set busy_timeout")
+                        })?;
+                    stage_conn.execute_batch(schema_sql).map_err(|_| {
+                        WarmPoolError::DurableStoreFailure("failed to initialize sqlite schema")
+                    })?;
+                    stage_conn
+                        .execute_batch(
+                            "PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;",
+                        )
+                        .map_err(|_| {
+                            WarmPoolError::DurableStoreFailure("failed to checkpoint staged sqlite")
+                        })?;
+                }
+                std::fs::File::open(&tmp_path)
+                    .and_then(|f| f.sync_all())
+                    .map_err(|_| {
+                        WarmPoolError::DurableStoreFailure("failed to fsync staged sqlite")
+                    })?;
+                std::fs::rename(&tmp_path, &open_path).map_err(|_| {
+                    WarmPoolError::DurableStoreFailure("failed to publish sqlite registry")
+                })?;
+                if let Ok(dir_file) = std::fs::File::open(parent_dir) {
+                    let _ = dir_file.sync_all();
+                }
+                Ok(())
+            })();
+            if let Err(err) = stage_res {
+                let _ = std::fs::remove_file(&tmp_path);
+                for suffix in ["-wal", "-shm", "-journal"] {
+                    let mut sidecar = tmp_path.as_os_str().to_owned();
+                    sidecar.push(suffix);
+                    let _ = std::fs::remove_file(std::path::PathBuf::from(sidecar));
+                }
+                return Err(err);
+            }
+        }
+
+        let conn = Connection::open_with_flags(&open_path, rw_nofollow)
+            .map_err(|_| WarmPoolError::DurableStoreFailure("failed to open sqlite registry"))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|_| WarmPoolError::DurableStoreFailure("failed to set busy_timeout"))?;
+        conn.execute_batch(schema_sql).map_err(|_| {
+            WarmPoolError::DurableStoreFailure("failed to initialize sqlite schema")
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let mut sidecar = open_path.as_os_str().to_owned();
+                sidecar.push(suffix);
+                let sidecar_path = std::path::PathBuf::from(sidecar);
+                if let Ok(meta) = std::fs::symlink_metadata(&sidecar_path)
+                    && !meta.file_type().is_symlink()
+                    && meta.file_type().is_file()
+                {
+                    let _ = std::fs::set_permissions(
+                        &sidecar_path,
+                        std::fs::Permissions::from_mode(0o600),
+                    );
+                }
+            }
+        }
 
         let mut inner = WarmPoolInner {
             pods: HashMap::new(),
@@ -2276,4 +2394,61 @@ fn update_durable_termination_if_present(
     tx.commit()
         .map_err(|_| WarmPoolError::DurableStoreFailure("failed to commit durable termination"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod warm_pool_atomic_open_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn open_durable_enforces_0600_atomic_stage_and_rejects_permissive_or_symlink_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("warm_pool.sqlite");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            let cfg = WarmPoolConfigV1 {
+                enabled: true,
+                max_virgin_pods: 4,
+                ..WarmPoolConfigV1::default()
+            };
+
+            // 1. Fresh atomic open must produce 0600 (never 0644 umask!).
+            let mgr = WarmPoolManager::open_durable(&db_path, cfg.clone()).unwrap();
+            drop(mgr);
+            let mode = std::fs::symlink_metadata(&db_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "BUG-SIGKILL-04: WarmPoolManager::open_durable must create 0600 file, got {:o}",
+                mode
+            );
+
+            // 2. Permissive 0644 db on reopen MUST be rejected fail-closed.
+            std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                WarmPoolManager::open_durable(&db_path, cfg.clone()).is_err(),
+                "BUG-SIGKILL-04: group/world-readable warm_pool registry MUST be rejected"
+            );
+            std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            // 3. Symlinked -wal sidecar MUST be rejected fail-closed.
+            let wal = PathBuf::from(format!("{}-wal", db_path.display()));
+            let _ = std::fs::remove_file(&wal);
+            let victim = dir.path().join("wal-victim.txt");
+            std::fs::write(&victim, "keep").unwrap();
+            symlink(&victim, &wal).unwrap();
+            assert!(
+                WarmPoolManager::open_durable(&db_path, cfg).is_err(),
+                "BUG-SIGKILL-04: symlinked -wal sidecar MUST be rejected"
+            );
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        }
+    }
 }

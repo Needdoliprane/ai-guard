@@ -238,6 +238,8 @@ for the same business message would be a second message.
 ## Diagnose
 
 > **V1 scope note:** In native V1 (`--human-source-mode owned_sources`), shared `runner` and `viewer` tokens were removed and the legacy route `GET /api/v1/relay/retention` returns `503 identity_unavailable`. The contract below documents the historical retention diagnostic payload schema.
+>
+> An owned broker reads the same schema on `GET /api/v1/owned/brokers/relay-retention` (at most 32 rows per list). Every figure, the `tenant` block included, covers only the bodies whose source and destination workers are both attributed to that broker; `tenant.limit` stays the tenant policy ceiling.
 
 Historically, `GET /api/v1/relay/retention?limit=32` returned the retained picture of the authenticated tenant to its runner or viewer credential (a worker proof was refused with 401; the only query parameter was `limit`, 1 to 100, default 32). Its JSON shape was:
 

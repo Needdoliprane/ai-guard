@@ -62,7 +62,7 @@ Sur la base intégrée courante de `ai-guard`, le binaire Rust unique `agentsand
 
 ## 6. Critères d'acceptation croisés
 
-Les preuves réelles attendues pour qualifier l'intégration croisée (sans mocks, consignées ultérieurement avec empreintes et portée exactes) sont détaillées dans [AIFM_031_HANDOFF.md](AIFM_031_HANDOFF.md#5-les-5-oracles-dacceptation-croisée-sans-mocks-aifm-031) :
+Les preuves réelles attendues pour qualifier l'intégration croisée (sans mocks, consignées ultérieurement avec empreintes et portée exactes) sont détaillées dans [AIFM_031_HANDOFF.md](AIFM_031_HANDOFF.md#5-les-5-oracles-dacceptation-croisée-sans-mocks-aifm-031--aifm-032).
 
 1. Exécution nominale `worker-missions.v2` via relais `C14` (zéro secret LLM/OAuth dans le Pod) et dépôt d'artefact `C07` ;
 2. Verdict `require_approval` (`approval_v1`) → checkpoint `C12` → `SUSPENDED_FOR_APPROVAL` et destruction prouvée du Pod 1 ;

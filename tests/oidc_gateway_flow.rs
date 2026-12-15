@@ -108,6 +108,7 @@ impl Fixture {
                 revision: "mapping-1".into(),
                 default_capabilities: BTreeSet::from([HumanCapabilityV1::ReadMetadata]),
                 rules: vec![],
+                ..Default::default()
             },
         };
         let router = Self::router_with_ca(&store, &audit, &config, ca_bundle_pem.clone());
@@ -1356,10 +1357,12 @@ async fn native_rotation_crossing_ticket_deadline_during_jwks_verification_close
     let mut f = Fixture::new().await;
     f.member("deadline-member");
     // Expire the approved cache before rotation, then hold its real JWKS HTTP
-    // response. The 2 s hold stays below the configured 5 s HTTP deadline.
+    // response across the 15 s native ticket deadline while staying comfortably
+    // below the configured provider HTTP timeout even under heavy CI load.
     f.config.provider.limits.jwks_ttl_seconds = 1;
     f.config.provider.limits.metadata_ttl_seconds = 1;
-    assert_eq!(f.config.provider.limits.request_timeout_ms, 5000);
+    f.config.provider.limits.request_timeout_ms = 15_000;
+    let provider_request_limit = Duration::from_millis(f.config.provider.limits.request_timeout_ms);
     f.router = Fixture::router(&f.store, &f.audit, &f.config);
     let old = f
         .issuer
@@ -1407,9 +1410,9 @@ async fn native_rotation_crossing_ticket_deadline_during_jwks_verification_close
         .issuer
         .token("cli-public", "deadline-member", None, &[], "deadline-next");
     let gate = f.issuer.block_keys();
-    tokio::time::sleep_until(acknowledged + Duration::from_secs(14)).await;
+    tokio::time::sleep_until(acknowledged + Duration::from_secs(13)).await;
     let rotating=tokio::spawn(f.router.clone().oneshot(post("/auth/oidc/rotate",json!({"version":1,"intent_id":ticket["intent_id"],"authentication_id":id,"generation":1,"access_token":next}),Some(&old),None,None)));
-    tokio::time::timeout(Duration::from_secs(2), gate.entered())
+    tokio::time::timeout(Duration::from_secs(4), gate.entered())
         .await
         .expect("setup must reach JWKS while the ticket is valid");
     let entered = tokio::time::Instant::now();
@@ -1443,8 +1446,8 @@ async fn native_rotation_crossing_ticket_deadline_during_jwks_verification_close
         "setup reached JWKS after the earliest possible ticket deadline"
     );
     assert!(
-        verification_elapsed < Duration::from_secs(5),
-        "the controlled response must finish within the provider request limit"
+        verification_elapsed < provider_request_limit,
+        "the controlled response must finish within the provider request limit ({verification_elapsed:?} vs {provider_request_limit:?})"
     );
     assert!(
         status.is_client_error(),

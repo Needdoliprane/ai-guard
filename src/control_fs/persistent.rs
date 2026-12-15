@@ -82,6 +82,21 @@ struct EnforcerLeaseInner {
     identity: PrivateEntryIdentity,
     cache: Mutex<EnforcerLeaseCache>,
     ledger_owned: AtomicBool,
+    flock_held: AtomicBool,
+}
+
+impl Drop for EnforcerLeaseInner {
+    fn drop(&mut self) {
+        if self.flock_held.load(Ordering::Acquire) {
+            // Explicitly release LOCK_EX on the final Arc drop so a concurrent
+            // fork() child briefly inheriting this CLOEXEC open file description
+            // until execve() cannot retain the advisory lock across immediate reopen.
+            // SAFETY: valid retained descriptor still owned by `self.file`.
+            unsafe {
+                let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
 }
 
 /// One publication owner per retained description; STOP clones do not grant
@@ -125,6 +140,7 @@ impl EnforcerLeaseFile {
             identity,
             cache: Mutex::new(EnforcerLeaseCache::Unread),
             ledger_owned: AtomicBool::new(false),
+            flock_held: AtomicBool::new(true),
         }));
         lease.revalidate()?;
         lease.0.file.sync_all()?;
@@ -310,6 +326,7 @@ impl EnforcerLeaseFile {
             identity: expected,
             cache: Mutex::new(EnforcerLeaseCache::Unread),
             ledger_owned: AtomicBool::new(false),
+            flock_held: AtomicBool::new(false),
         }));
         retained.revalidate()?;
         // SAFETY: retained CLOEXEC descriptor, nonblocking whole-file flock.
@@ -320,6 +337,7 @@ impl EnforcerLeaseFile {
             }
             return Err(error).context("existing enforcer recovery lock acquisition failed");
         }
+        retained.0.flock_held.store(true, Ordering::Release);
         retained.revalidate()?;
         Ok(Some(retained))
     }
@@ -614,6 +632,7 @@ impl Directory {
                     digest: hex::encode(Sha256::digest(&bytes)),
                     bytes,
                     remove_on_drop: false,
+                    flock_held: AtomicBool::new(false),
                 }));
                 result.persistent_revalidate()?;
                 Ok(Some(result))
@@ -677,6 +696,7 @@ impl Directory {
                     digest: hex::encode(Sha256::digest(bytes)),
                     bytes: bytes.to_vec(),
                     remove_on_drop: false,
+                    flock_held: AtomicBool::new(false),
                 }));
                 result.persistent_revalidate()?;
                 Ok(result)
@@ -1117,6 +1137,7 @@ impl PrivateFile {
         self.persistent_revalidate()?;
         // SAFETY: retained CLOEXEC FD, nonblocking advisory whole-file lock.
         if unsafe { libc::flock(self.0.file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            self.0.flock_held.store(true, Ordering::Release);
             self.persistent_revalidate()?;
             return Ok(true);
         }
@@ -1260,6 +1281,63 @@ mod closed_entry_sync_tests {
                 .len(),
             MAX_PRIVATE_FILE_BYTES + 1
         );
+    }
+
+    #[test]
+    fn final_drop_unlocks_flock_even_when_duplicated_fd_outlives_handle() {
+        let files = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let directory = Directory::open_existing(files.path()).unwrap();
+
+        // 1. PrivateFile::persistent_try_lock — simulates a concurrent fork() child
+        // briefly holding a duplicated CLOEXEC open file description until execve().
+        let locked = directory.persistent_create("session.lock", b"v1").unwrap();
+        assert!(locked.persistent_try_lock().unwrap());
+        let child_fd_dup = locked.0.file.try_clone().unwrap();
+        let second = locked.clone();
+        drop(locked);
+        // Dropping a non-final clone must keep LOCK_EX held.
+        let probe_mid = directory
+            .persistent_read("session.lock", 64, &[])
+            .unwrap()
+            .unwrap();
+        assert!(!probe_mid.persistent_try_lock().unwrap());
+        drop(probe_mid);
+        // Dropping the final handle must release LOCK_EX even while `child_fd_dup` is open.
+        drop(second);
+        let reopened = directory
+            .persistent_read("session.lock", 64, &[])
+            .unwrap()
+            .unwrap();
+        assert!(
+            reopened.persistent_try_lock().unwrap(),
+            "final PrivateFile drop must explicitly LOCK_UN so duplicated fds cannot keep flock busy"
+        );
+        drop(reopened);
+        drop(child_fd_dup);
+
+        // 2. EnforcerLeaseFile — same fork()/execve() open-file-description hazard.
+        let fresh = directory.create_enforcer_root("enforcer-unlock").unwrap();
+        let (root, lease) = EnforcerLeaseFile::create_new(fresh).unwrap();
+        let lease_dup = lease.0.file.try_clone().unwrap();
+        let lease_clone = lease.clone();
+        drop(lease);
+        assert!(
+            EnforcerLeaseFile::acquire_existing(&root)
+                .unwrap()
+                .is_none(),
+            "dropping a non-final EnforcerLeaseFile clone must retain LOCK_EX"
+        );
+        drop(lease_clone);
+        assert!(
+            EnforcerLeaseFile::acquire_existing(&root)
+                .unwrap()
+                .is_some(),
+            "final EnforcerLeaseFile drop must explicitly LOCK_UN so duplicated fds cannot keep flock busy"
+        );
+        drop(lease_dup);
     }
 }
 

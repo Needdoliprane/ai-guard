@@ -4,7 +4,7 @@
 # - Egress ONLY to:
 #     1) `ai-guard` `app: gateway` TCP 8443 (GuardPort v1.1 mTLS),
 #     2) `ovpt-aifm` `engine-v1` TCP 8447 (workspace C14 relay mTLS),
-#     3) `kube-system` UDP/TCP 53 (CoreDNS).
+#     3) CoreDNS (`k8s-app: kube-dns` in `kube-system`) UDP/TCP 53.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -56,6 +56,9 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
       ports:
         - protocol: UDP
           port: 53
@@ -81,3 +84,28 @@ spec:
       ports:
         - protocol: TCP
           port: 8443
+---
+# OPUS-033 C8: Allow Traefik ingress pods to reach gateway:8787 directly for
+# wildcard workspace UI origins (`*.ws.ai-guard.<env>.k8s.home.arpa`),
+# preserving `Host` and WebSocket `Upgrade`.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-guard-workspace-ui-traefik
+  namespace: ai-guard
+spec:
+  podSelector:
+    matchLabels:
+      app: gateway
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8787

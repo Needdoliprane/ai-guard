@@ -110,16 +110,29 @@ fn count_events(
     omitted: i64,
     buckets: &mut [Bucket],
 ) -> anyhow::Result<()> {
-    // The CROSS JOIN keeps the bounded ROWID range as the outer loop. Each
-    // candidate looks up one resource by its unique (kind,id), then its ACL.
-    let sql = format!(
-        "SELECT e.received_at,e.decision,json_extract(e.payload,'$.coverage')
-           FROM events e CROSS JOIN identity_resources r ON {EVENT_RESOURCE_MATCH}
-          WHERE e.seq>:omitted AND e.kind NOT GLOB 'control.identity.*'
-            AND r.active=1 AND json_extract(r.payload_json,'$.organization_scope')=:organization
-            AND {}",
-        allowed(scope, ResourcePermissionV1::Metadata)
-    );
+    let include_guard_v1 = scope.mode() == ContextModeV1::Administration
+        && scope.has_capability(HumanCapabilityV1::ReadTenantMetadata);
+    // Keep the bounded ROWID range as the outer loop. Each candidate looks up
+    // one resource by its unique (kind,id), then its ACL.
+    let sql = if include_guard_v1 {
+        format!(
+            "SELECT e.received_at,e.decision,json_extract(e.payload,'$.coverage')
+               FROM events e LEFT JOIN identity_resources r ON {EVENT_RESOURCE_MATCH}
+              WHERE e.seq>:omitted AND e.kind NOT GLOB 'control.identity.*'
+                AND ((r.resource_key IS NOT NULL AND r.active=1 AND json_extract(r.payload_json,'$.organization_scope')=:organization AND {})
+                  OR (r.resource_key IS NULL AND {GUARD_V1_ADMIN_JOURNAL_KINDS_SQL} AND :principal IS NOT NULL))",
+            allowed(scope, ResourcePermissionV1::Metadata)
+        )
+    } else {
+        format!(
+            "SELECT e.received_at,e.decision,json_extract(e.payload,'$.coverage')
+               FROM events e CROSS JOIN identity_resources r ON {EVENT_RESOURCE_MATCH}
+              WHERE e.seq>:omitted AND e.kind NOT GLOB 'control.identity.*'
+                AND r.active=1 AND json_extract(r.payload_json,'$.organization_scope')=:organization
+                AND {}",
+            allowed(scope, ResourcePermissionV1::Metadata)
+        )
+    };
     let mut statement = tx.prepare(&sql)?;
     let mut rows = statement.query(named_params! {
         ":omitted": omitted,

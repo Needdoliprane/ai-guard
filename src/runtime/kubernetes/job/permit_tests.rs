@@ -169,6 +169,8 @@ async fn submission_and_exact_replay_reconcile_while_only_observation_pool_is_cl
             policy_digest: canonical_policy_sha256(&policy_bytes),
             image_digest,
             expires_at: chrono::Utc::now().timestamp() + 600,
+            data_workspace_id: None,
+            data_workspace_slug: None,
         },
         workflow_digest: format!("sha256:{}", "d".repeat(64)),
         expected_policy_generation: 1,

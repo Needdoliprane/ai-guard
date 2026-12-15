@@ -291,6 +291,8 @@ export interface PendingApprovalItem {
   intent_digest: string;
   audit_hash: string;
   can_decide: boolean;
+  data_workspace_id?: string;
+  data_workspace_slug?: string;
 }
 
 export interface PendingApprovalPage {
@@ -311,7 +313,13 @@ export interface ApprovalDecisionReceipt {
 }
 
 export const approvalUrls = {
-  list: () => "/api/v1/human/approvals",
+  list: (dataWorkspaceId?: string) => {
+    if (dataWorkspaceId !== undefined) {
+      requireContract(uuid(dataWorkspaceId));
+      return `/api/v1/human/approvals?data_workspace_id=${dataWorkspaceId}`;
+    }
+    return "/api/v1/human/approvals";
+  },
   decide: (approvalId: string) => {
     requireContract(isValidApprovalId(approvalId));
     return `/api/v1/human/approvals/${encodeURIComponent(approvalId)}/decide`;
@@ -319,23 +327,27 @@ export const approvalUrls = {
 };
 
 function parsePendingApprovalItem(item: unknown): PendingApprovalItem {
-  closed(item, [
-    "approval_id",
-    "evaluation_id",
-    "action_label",
-    "action_summary",
-    "requester_display_name",
-    "target_scope_label",
-    "reason_code",
-    "reason_message",
-    "policy_version",
-    "status",
-    "requested_at",
-    "expires_at",
-    "intent_digest",
-    "audit_hash",
-    "can_decide",
-  ]);
+  closed(
+    item,
+    [
+      "approval_id",
+      "evaluation_id",
+      "action_label",
+      "action_summary",
+      "requester_display_name",
+      "target_scope_label",
+      "reason_code",
+      "reason_message",
+      "policy_version",
+      "status",
+      "requested_at",
+      "expires_at",
+      "intent_digest",
+      "audit_hash",
+      "can_decide",
+    ],
+    ["data_workspace_id", "data_workspace_slug"],
+  );
   requireContract(
     isValidApprovalId(item.approval_id) &&
       isValidApprovalId(item.evaluation_id) &&
@@ -351,7 +363,11 @@ function parsePendingApprovalItem(item: unknown): PendingApprovalItem {
       (item.expires_at === null || instant(item.expires_at)) &&
       boundedText(item.intent_digest, 128) &&
       boundedText(item.audit_hash, 128) &&
-      typeof item.can_decide === "boolean",
+      typeof item.can_decide === "boolean" &&
+      (item.data_workspace_id === undefined || item.data_workspace_id === null || uuid(item.data_workspace_id)) &&
+      (item.data_workspace_slug === undefined ||
+        item.data_workspace_slug === null ||
+        boundedText(item.data_workspace_slug, 64)),
   );
   return {
     approval_id: item.approval_id as string,
@@ -369,6 +385,8 @@ function parsePendingApprovalItem(item: unknown): PendingApprovalItem {
     intent_digest: item.intent_digest as string,
     audit_hash: item.audit_hash as string,
     can_decide: item.can_decide as boolean,
+    ...(typeof item.data_workspace_id === "string" ? { data_workspace_id: item.data_workspace_id } : {}),
+    ...(typeof item.data_workspace_slug === "string" ? { data_workspace_slug: item.data_workspace_slug } : {}),
   };
 }
 

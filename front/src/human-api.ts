@@ -69,10 +69,19 @@ import {
   type PersistentSessionRevocationOutcomeV1,
 } from "./persistent-sessions-model.ts";
 import {
+  ephemeralSandboxUrls,
+  parseEphemeralSandboxList,
+  parseEphemeralSandboxView,
+  type EphemeralSandboxListResponseV1,
+  type EphemeralSandboxViewV1,
+} from "./ephemeral-sandboxes-model.ts";
+import {
+  parseDataWorkspaceKillSwitchResponse,
   parsePersistentWorkspaceDeleteResponse,
   parsePersistentWorkspaceList,
   parsePersistentWorkspaceRecord,
   persistentWorkspaceUrls,
+  type DataWorkspaceKillSwitchResponseV1,
   type PersistentWorkspaceDeleteResponseV1,
   type PersistentWorkspaceRecordV1,
 } from "./persistent-workspaces-model.ts";
@@ -124,6 +133,13 @@ export class HumanApiClient {
   // most 2 concurrent non-streaming client requests guarantees 0 × 429 even during Overview
   // mount + rapid period switches without weakening backend DoS protection.
   static readonly #maxConcurrentRequests = 2;
+  // UX-15: Backend `Lane::Read` (cap 4) never cancels a running SQLite `spawn_blocking`
+  // task immediately on client disconnect (`src/api/store_io.rs:1`). Holding an aborted
+  // request's client slot for an adaptive unwind grace (bounded 300ms..4000ms based on
+  // observed completed GET latency minus elapsed fetch time) prevents rapid tab switches
+  // from piling fresh reads onto unwinding server slots and causing spurious HTTP 429s.
+  static readonly #abortUnwindGraceMs = 300;
+  static readonly #maxAbortUnwindGraceMs = 4000;
   #token: string;
   #fetcher: typeof fetch;
   #handlers: Handlers;
@@ -139,6 +155,8 @@ export class HumanApiClient {
   #operatorReadAllowed = false;
   #inFlightRequests = 0;
   #requestWaiters: { wake: () => void }[] = [];
+  #abortTimers = new Set<ReturnType<typeof setTimeout>>();
+  #observedReadMs = 0;
   constructor(token: string, handlers: Handlers, fetcher: typeof fetch = fetch) {
     this.#token = token; this.#handlers = handlers; this.#fetcher = fetcher;
   }
@@ -149,6 +167,8 @@ export class HumanApiClient {
   allowReadAfterOperatorAction() { if (this.#readBudgetStopped) this.#operatorReadAllowed = true; }
   close() {
     this.#token = ""; this.#identity = null;
+    for (const timer of this.#abortTimers) clearTimeout(timer);
+    this.#abortTimers.clear();
     this.clearContext(); this.#lifetime.abort(); clearTimeout(this.#credentialExpiry);
   }
   clearContext() {
@@ -285,7 +305,7 @@ export class HumanApiClient {
       !(body === undefined && /^\/api\/v1\/human\/owned\/sessions\/[0-9a-f-]{36}\/conversation$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/owned\/sessions\/messages\/[0-9a-f-]{36}$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/guard\/telemetry\?window=(?:1h|6h|24h|7d)$/.test(path)) &&
-      !(body === undefined && /^\/api\/v1\/human\/approvals$/.test(path)) &&
+      !(body === undefined && /^\/api\/v1\/human\/approvals(?:\?data_workspace_id=[0-9a-f-]{36})?$/.test(path)) &&
       !(body !== undefined && (() => {
         const m = /^\/api\/v1\/human\/approvals\/([^/#?]+)\/decide$/.exec(path);
         if (!m || !m[1]) return false;
@@ -295,8 +315,11 @@ export class HumanApiClient {
       !(body !== undefined && /^\/api\/v1\/egress\/policies\/(?:inspect|replace|revoke)$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/capabilities$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/policy\/(?:simulate|explain)$/.test(path)) &&
-      !(body === undefined && path === persistentWorkspaceUrls.list()) &&
+      !(body === undefined && /^\/api\/v1\/human\/ephemeral-sandboxes(?:\?data_workspace_id=[0-9a-f-]{36})?$/.test(path)) &&
+      !(body !== undefined && /^\/api\/v1\/human\/ephemeral-sandboxes\/[0-9a-f-]{36}\/kill$/.test(path)) &&
+      !(body === undefined && /^\/api\/v1\/human\/persistent-workspaces(?:\?data_workspace_id=[0-9a-f-]{36})?$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/persistent-workspaces\/[0-9a-f-]{36}\/(?:pause|kill)$/.test(path)) &&
+      !(body !== undefined && /^\/api\/v1\/human\/data-workspaces\/[0-9a-f-]{36}\/kill-switch$/.test(path)) &&
       !/^\/api\/v1\/human\/persistent-sessions$/.test(path) &&
       !(body === undefined && /^\/api\/v1\/human\/persistent-sessions\/[0-9a-f-]{36}$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/persistent-sessions\/[0-9a-f-]{36}\/(?:exec|checkpoint|detach|attach|stop|revoke)$/.test(path))) throw new HumanContractError();
@@ -306,10 +329,9 @@ export class HumanApiClient {
       this.#operatorReadAllowed = false; snapshot.operatorRetry = true;
     }
     const hasNonEmptyBody = body !== undefined && body.length > 0;
-    const signals = [this.#lifetime.signal, this.#scope.signal];
-    if (signal) signals.push(signal);
-    if (!stream) signals.push(AbortSignal.timeout(15000));
-    const combinedSignal = AbortSignal.any(signals);
+    const baseSignals = [this.#lifetime.signal, this.#scope.signal];
+    if (signal) baseSignals.push(signal);
+    const queueSignal = AbortSignal.any(baseSignals);
     const fetcher = this.#fetcher;
     let response: Response;
     if (!stream) {
@@ -317,8 +339,12 @@ export class HumanApiClient {
       if (this.#inFlightRequests < HumanApiClient.#maxConcurrentRequests) {
         this.#inFlightRequests += 1;
       } else {
-        await this.#waitForRequestSlot(combinedSignal, snapshot, body !== undefined);
+        await this.#waitForRequestSlot(queueSignal, snapshot, body !== undefined || path === "/api/v1/human/capabilities");
       }
+      // Start the 15s network timeout AFTER acquiring a slot so queueing behind heavy reads never starves a request.
+      const combinedSignal = AbortSignal.any([...baseSignals, AbortSignal.timeout(15000)]);
+      let abortedDuringFetch = false;
+      const fetchStartedAt = Date.now();
       try {
         this.#assert(snapshot);
         if (this.#readBudgetStopped && body === undefined && !snapshot.operatorRetry) {
@@ -329,15 +355,36 @@ export class HumanApiClient {
         if (snapshot.context) headers["X-AiGuard-Context"] = snapshot.context.id;
         response = await fetcher(path, { method: body === undefined ? "GET" : "POST", headers, ...(hasNonEmptyBody ? { body } : {}),
           credentials: "omit", cache: "no-store", redirect: "error", signal: combinedSignal });
+        if (body === undefined && response.ok) {
+          const elapsed = Math.max(0, Date.now() - fetchStartedAt);
+          this.#observedReadMs = this.#observedReadMs === 0
+            ? elapsed
+            : Math.round(this.#observedReadMs * 0.5 + elapsed * 0.5);
+        }
+      } catch (err) {
+        if (combinedSignal.aborted) abortedDuringFetch = true;
+        throw err;
       } finally {
-        this.#releaseRequestSlot();
+        if (abortedDuringFetch && !this.#lifetime.signal.aborted) {
+          const expectedTotalMs = Math.max(HumanApiClient.#abortUnwindGraceMs, Math.round(this.#observedReadMs * 1.15));
+          const remainingMs = Math.max(HumanApiClient.#abortUnwindGraceMs, expectedTotalMs - Math.max(0, Date.now() - fetchStartedAt));
+          const graceMs = Math.min(HumanApiClient.#maxAbortUnwindGraceMs, remainingMs);
+          const timer = setTimeout(() => {
+            this.#abortTimers.delete(timer);
+            this.#releaseRequestSlot();
+          }, graceMs);
+          (timer as { unref?: () => void }).unref?.();
+          this.#abortTimers.add(timer);
+        } else {
+          this.#releaseRequestSlot();
+        }
       }
     } else {
       const headers: Record<string, string> = { Authorization: `Bearer ${this.#token}`, Accept: "text/event-stream",
         ...(hasNonEmptyBody ? { "Content-Type": "application/json" } : {}) };
       if (snapshot.context) headers["X-AiGuard-Context"] = snapshot.context.id;
       response = await fetcher(path, { method: body === undefined ? "GET" : "POST", headers, ...(hasNonEmptyBody ? { body } : {}),
-        credentials: "omit", cache: "no-store", redirect: "error", signal: combinedSignal });
+        credentials: "omit", cache: "no-store", redirect: "error", signal: queueSignal });
     }
     if (!this.#token || this.#lifetime.signal.aborted) {
       void response.body?.cancel().catch(() => {}); throw new HumanSuperseded();
@@ -396,6 +443,13 @@ export class HumanApiClient {
     if (page.view !== selection.view || ref && page.items.some((item) =>
       item.metadata.resource.kind !== ref.kind || item.metadata.resource.resource_id !== ref.resource_id)) throw new HumanContractError();
     return page;
+  }
+  #finishSessionAction<T extends { session_id: string } | PersistentSessionRevocationOutcomeV1>(
+    sessionId: string, receipt: T, snapshot: Snapshot, signal?: AbortSignal,
+  ): T {
+    const receivedId = "record" in receipt ? receipt.record.session_id : receipt.session_id;
+    if (receivedId.toLowerCase() !== sessionId.toLowerCase()) throw new HumanContractError();
+    return this.#finishRead(receipt, snapshot, signal);
   }
   #finishRead<T>(value: T, snapshot: Snapshot, signal?: AbortSignal): T {
     this.#assert(snapshot);
@@ -798,7 +852,7 @@ export class HumanApiClient {
     // Rust caps each stream at 256 KiB. JSON escaping can take up to six bytes per control char.
     const execReplyBytes = 2 * 256 * 1024 * 6 + 1024;
     const body = await this.#json(response, snapshot, execReplyBytes);
-    return this.#finishRead(parsePersistentSessionExecResult(body.value), snapshot, signal);
+    return this.#finishSessionAction(sessionId, parsePersistentSessionExecResult(body.value), snapshot, signal);
   }
   /** Create a verified workspace checkpoint inside a persistent session (empty POST body per Rust contract). */
   async checkpointPersistentSession(
@@ -808,21 +862,21 @@ export class HumanApiClient {
     const snapshot = this.#snapshot(true);
     const response = await this.#request(persistentSessionUrls.action(sessionId, "checkpoint"), snapshot, signal, false, "");
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
-    return this.#finishRead(parsePersistentSessionCheckpoint(body.value), snapshot, signal);
+    return this.#finishSessionAction(sessionId, parsePersistentSessionCheckpoint(body.value), snapshot, signal);
   }
   /** Detach a persistent session cleanly while keeping its confined container alive (empty POST body per Rust contract). */
   async detachPersistentSession(sessionId: string, signal?: AbortSignal): Promise<PersistentSessionRecordV1> {
     const snapshot = this.#snapshot(true);
     const response = await this.#request(persistentSessionUrls.action(sessionId, "detach"), snapshot, signal, false, "");
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
-    return this.#finishRead(parsePersistentSessionRecord(body.value), snapshot, signal);
+    return this.#finishSessionAction(sessionId, parsePersistentSessionRecord(body.value), snapshot, signal);
   }
   /** Re-attach a detached persistent session (empty POST body per Rust contract). */
   async attachPersistentSession(sessionId: string, signal?: AbortSignal): Promise<PersistentSessionRecordV1> {
     const snapshot = this.#snapshot(true);
     const response = await this.#request(persistentSessionUrls.action(sessionId, "attach"), snapshot, signal, false, "");
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
-    return this.#finishRead(parsePersistentSessionRecord(body.value), snapshot, signal);
+    return this.#finishSessionAction(sessionId, parsePersistentSessionRecord(body.value), snapshot, signal);
   }
   /** Stop a persistent session cleanly. */
   async stopPersistentSession(
@@ -834,7 +888,7 @@ export class HumanApiClient {
     const text = JSON.stringify({ remove_workspace_volume: removeWorkspaceVolume });
     const response = await this.#request(persistentSessionUrls.action(sessionId, "stop"), snapshot, signal, false, text);
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
-    return this.#finishRead(parsePersistentSessionRecord(body.value), snapshot, signal);
+    return this.#finishSessionAction(sessionId, parsePersistentSessionRecord(body.value), snapshot, signal);
   }
   /** Emergency stop & immediate revocation of a persistent session (preserves `audit: "durable" | "unavailable"` status). */
   async revokePersistentSession(
@@ -848,7 +902,7 @@ export class HumanApiClient {
     const text = JSON.stringify({ reason: cleanReason, remove_workspace_volume: removeWorkspaceVolume });
     const response = await this.#request(persistentSessionUrls.action(sessionId, "revoke"), snapshot, signal, false, text);
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
-    return this.#finishRead(parsePersistentSessionRevocationOutcome(body.value), snapshot, signal);
+    return this.#finishSessionAction(sessionId, parsePersistentSessionRevocationOutcome(body.value), snapshot, signal);
   }
   /** List Mode 2 Persistent Unleash Workspaces visible in the current tenant/principal scope. */
   async listPersistentWorkspaces(signal?: AbortSignal): Promise<PersistentWorkspaceRecordV1[]> {
@@ -898,7 +952,62 @@ export class HumanApiClient {
     );
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
     const receipt = this.#finishRead(parsePersistentWorkspaceDeleteResponse(body.value), snapshot, signal);
-    if (receipt.workspace_id !== workspaceId || receipt.volume_removed !== removeVolume) throw new HumanContractError();
+    if (receipt.workspace_id !== workspaceId || receipt.state !== "KILLED" || receipt.volume_removed !== removeVolume) {
+      throw new HumanContractError();
+    }
+    return receipt;
+  }
+  /** Trigger an immediate Kill-Switch scoped to one business/data workspace (ovpt.workspaces.v1). */
+  async killDataWorkspace(
+    dataWorkspaceId: string,
+    reason: string,
+    removeVolumes = false,
+    signal?: AbortSignal,
+  ): Promise<DataWorkspaceKillSwitchResponseV1> {
+    const snapshot = this.#snapshot(true);
+    const text = JSON.stringify({
+      reason: reason.trim() || "dashboard_data_workspace_kill_switch",
+      remove_volumes: removeVolumes,
+    });
+    const response = await this.#request(
+      persistentWorkspaceUrls.killDataWorkspace(dataWorkspaceId),
+      snapshot,
+      signal,
+      false,
+      text,
+    );
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    const receipt = this.#finishRead(parseDataWorkspaceKillSwitchResponse(body.value), snapshot, signal);
+    if (receipt.data_workspace_id !== dataWorkspaceId) throw new HumanContractError();
+    return receipt;
+  }
+  /** List Mode 2 ephemeral sandboxes & real-time isolation proofs for the authenticated tenant. */
+  async listEphemeralSandboxes(signal?: AbortSignal): Promise<EphemeralSandboxListResponseV1> {
+    const snapshot = this.#snapshot(true);
+    const response = await this.#request(ephemeralSandboxUrls.list(), snapshot, signal);
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parseEphemeralSandboxList(body.value), snapshot, signal);
+  }
+  /** Trigger an immediate emergency kill on an active Mode 2 ephemeral sandbox (destroys Job/Pod & revokes permits). */
+  async killEphemeralSandbox(
+    operationId: string,
+    reason: string,
+    signal?: AbortSignal,
+  ): Promise<EphemeralSandboxViewV1> {
+    const snapshot = this.#snapshot(true);
+    const text = JSON.stringify({
+      reason: reason.trim() || "dashboard_emergency_kill",
+    });
+    const response = await this.#request(
+      ephemeralSandboxUrls.kill(operationId),
+      snapshot,
+      signal,
+      false,
+      text,
+    );
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    const receipt = this.#finishRead(parseEphemeralSandboxView(body.value), snapshot, signal);
+    if (receipt.operation_id !== operationId) throw new HumanContractError();
     return receipt;
   }
   /** Newest authorized events first. The first page carries the sealed `live_cursor` from which `listen` continues without replay. */

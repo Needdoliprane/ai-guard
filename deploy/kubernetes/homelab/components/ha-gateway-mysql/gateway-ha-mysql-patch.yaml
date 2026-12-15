@@ -1,29 +1,28 @@
-# Opt-in HA gateway profile paired with `components/durable-mysql-storage` (or external
-# HA MySQL 8.4 TLS). See `components/ha-gateway-mysql/README.md` and
-# `docs/setup/kubernetes/HA.md` for the owned_origin `GET_LOCK` single-writer-per-schema
-# contract and multi-tenant sharding requirements.
+# Opt-in durable MySQL 8.4 TLS warm-recovery profile paired with
+# `components/durable-mysql-storage` (or an external HA MySQL 8.4 TLS database).
+#
+# Architectural invariant (HYP-GRD-007 / `src/mysql_storage/owned_origin.rs`):
+# Each owned MySQL tenant schema takes an exclusive advisory write lock
+# (`SELECT GET_LOCK(sha256(server_uuid, schema), 0)`). Two active gateway Pods
+# pointing at the SAME tenant schema fail closed (`"MySQL owned audit target is
+# already held"`), and `RollingUpdate` (`maxSurge: 1`) deadlocks rollouts on a
+# single schema. Therefore this single-schema component enforces `replicas: 1`
+# with `strategy: Recreate` and an `emptyDir` scratch volume (no RWO PVC
+# attach/detach delay → fast `HA-Warm-Recovery`). For active-active multi-tenant
+# scaling, shard disjoint tenant sets across separate gateway Deployments behind
+# the stateless `replicas: 2` `ingress` and `dashboard` facades.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: gateway
   namespace: ai-guard
 spec:
-  replicas: 2
+  replicas: 1
   strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 0
-      maxSurge: 1
+    type: Recreate
   template:
     spec:
       terminationGracePeriodSeconds: 45
-      topologySpreadConstraints:
-        - maxSkew: 1
-          topologyKey: kubernetes.io/hostname
-          whenUnsatisfiable: DoNotSchedule
-          labelSelector:
-            matchLabels:
-              app: gateway
       containers:
         - name: gateway
           lifecycle:

@@ -50,6 +50,19 @@ test("workspace failures remain visible and cannot offer stale actions", () => {
   }
 });
 
+test("UX-10/11/12 (WCAG 2.2 AA): skip-to-main link, dynamic document.title per view, and zero raw ISO timestamp on integrity facade", () => {
+  const app = readFileSync(join(frontRoot, "src/App.tsx"), "utf8");
+  assert.ok(app.includes('data-testid="skip-to-main"'), "App.tsx must provide WCAG 2.4.1 skip-to-main link");
+  assert.ok(app.includes('id="main-content"'), "App.tsx <main> must expose #main-content target");
+  assert.ok(app.includes("document.title ="), "App.tsx must update document.title per active view (WCAG 2.4.2)");
+  const cfg = readFileSync(join(frontRoot, "src/views/ConfigurationView.tsx"), "utf8");
+  assert.ok(
+    !cfg.includes('<span className="font-mono text-[11px]">{integrity.read_receipt.received_at}</span>'),
+    "ConfigurationView must format received_at cleanly on the facade instead of leaking raw ISO-8601 UTC",
+  );
+  assert.ok(cfg.includes("Intl.DateTimeFormat"), "ConfigurationView must format human time with Intl.DateTimeFormat");
+});
+
 test("la stack 2026 utilise React 19, Tailwind v4, Radix UI, lucide-react et Recharts sans dépendances interdites", () => {
   const deps = pkg.dependencies ?? {};
   const devDeps = pkg.devDependencies ?? {};
@@ -155,6 +168,21 @@ test("zéro style inline dans les composants TSX et zéro jargon technique banni
   for (const rx of bannedFacadeTerms) {
     assert.doesNotMatch(i18nCode, rx, `i18n/index.tsx ne doit pas exposer le jargon banni ${rx}`);
   }
+
+  // Ensure SessionsView workspace facade also avoids raw internal jargon
+  const sessionsViewCode = readFileSync(join(srcRoot, "views", "SessionsView.tsx"), "utf8");
+  assert.doesNotMatch(sessionsViewCode, /GuardPort v1\.1|Relais C14|C14 Relay/, "SessionsView ne doit pas exposer GuardPort v1.1 ou Relais C14 en façade");
+  assert.doesNotMatch(sessionsViewCode, />Kill-Switch<|confirmLabel="Kill-Switch"|Activer le Kill-Switch|Activate Kill-Switch/, "SessionsView doit utiliser Arrêt d'urgence / Emergency stop en façade");
+});
+
+test("UsersView rafraîchit le tableau après mutation et JournalView attrape les erreurs de pagination", () => {
+  const usersView = readFileSync(join(frontRoot, "src/views/UsersView.tsx"), "utf8");
+  const handleSave = usersView.split("const handleSave =")[1].split("} catch")[0];
+  assert.match(handleSave, /await load\(\)/, "UsersView.handleSave doit attendre load() pour rafraîchir le tableau après mutation");
+
+  const journalView = readFileSync(join(frontRoot, "src/views/JournalView.tsx"), "utf8");
+  const loadOlder = journalView.split("const loadOlder =")[1].split("finally {")[0];
+  assert.match(loadOlder, /catch\s*\(/, "JournalView.loadOlder doit attraper les erreurs réseau sans unhandled rejection");
 });
 
 test("le registre E2E interactive-coverage.json est synchronisé avec les specs Playwright et les sélecteurs réels", () => {
@@ -201,7 +229,7 @@ test("le registre E2E interactive-coverage.json est synchronisé avec les specs 
     const match = /\[data-testid="([^"]+)"\]/.exec(ctrl.selector);
     if (match?.[1]) {
       const testId = match[1];
-      const prefix = testId.replace(/-(administration|personal|overview|sessions|approvals|egress|journal|memberships|usage|configuration|7d)$/, "-");
+      const prefix = testId.replace(/-(administration|personal|overview|sessions|approvals|egress|journal|memberships|usage|configuration|1h|24h|7d|active|all|destroyed|\d+)$/, "-");
       const foundExact = allSrcText.includes(`"${testId}"`) || allSrcText.includes(`\`${testId}\``);
       const foundDynamic = allSrcText.includes(`\`${prefix}\${`);
       assert.ok(
@@ -218,4 +246,154 @@ test("le registre E2E interactive-coverage.json est synchronisé avec les specs 
       );
     }
   }
+});
+
+test("EphemeralSandboxesPanel et ephemeral-sandboxes-model respectent le contrat 2026 (0 UUID en façade, preuves d'isolation, 0 pod résiduel)", async () => {
+  const model = await import("../src/ephemeral-sandboxes-model.ts");
+  const parsed = model.parseEphemeralSandboxList({
+    schema_version: "ai-guard.ephemeral-sandboxes.v1",
+    enabled: true,
+    active_count: 1,
+    awaiting_approval_count: 1,
+    destroyed_count: 1,
+    residual_pods_total: 1,
+    items: [
+      {
+        operation_id: "00000001-0000-4000-8000-000000000101",
+        mission_id: "00000002-0000-4000-8000-000000000101",
+        workflow: "aifm-rh-sirh-cdr",
+        profile: "bootstrap-abc-v1",
+        display_status: "AWAITING_APPROVAL",
+        raw_state: "suspended_for_approval",
+        generation: 2,
+        policy_generation: 1,
+        isolation: {
+          egress_blocked: true,
+          egress_policy: "default_deny",
+          zero_secret_c14_relay: true,
+          non_root_readonly_rootfs: true,
+          runtime_class: "gvisor",
+          namespace: "ai-guard-workers",
+          cluster_id: "homelab-qa",
+        },
+        residual_pods: 0,
+        terminal: false,
+        cleanup_confirmed: true,
+        resources_absent: true,
+        quota_held: false,
+        created_at: 1765630000,
+        observed_at: 1765630100,
+        expires_at: 1765633600,
+        job_name: "aifm-job-1",
+      },
+    ],
+  });
+  assert.equal(parsed.enabled, true);
+  assert.equal(parsed.items.length, 1);
+  assert.equal(parsed.items[0].residual_pods, 0);
+  const destroyed = { ...parsed.items[0], display_status: "DESTROYED", raw_state: "cancelled", terminal: true };
+  assert.equal(model.parseEphemeralSandboxView(destroyed).display_status, "DESTROYED");
+  for (const change of [{ resources_absent: false }, { cleanup_confirmed: false }, { residual_pods: 1 }]) {
+    assert.throws(() => model.parseEphemeralSandboxView({ ...destroyed, ...change }));
+    assert.equal(model.parseEphemeralSandboxView({ ...destroyed, ...change, display_status: "DESTROYING" }).display_status, "DESTROYING");
+  }
+  assert.equal(
+    model.humanEphemeralWorkflowTitle("aifm-rh-sirh-cdr", "fr"),
+    "Workflow RH SIRH — Traitement pièces CDR",
+  );
+  assert.equal(
+    model.humanEphemeralWorkflowTitle("aifm-workflow-15-steps", "fr"),
+    "Workflow automatisé 15 étapes",
+  );
+  assert.throws(() => model.ephemeralSandboxUrls.kill("not-a-uuid"));
+
+  const panelSrc = readFileSync(
+    join(frontRoot, "src", "components", "EphemeralSandboxesPanel.tsx"),
+    "utf8",
+  );
+  assert.match(panelSrc, /ephemeral-sandboxes-section/);
+  assert.match(panelSrc, /ephemeral-isolation-badges/);
+  assert.match(panelSrc, /ephemeral-destruction-proof/);
+  assert.match(panelSrc, /ephemeral-sandbox-inspection-drawer/);
+  assert.match(panelSrc, /ephemeral-sandbox-kill-dialog/);
+});
+
+test("UX-13/14/15: stale-while-revalidate SessionsView, context/locale-safe Toast.clear(), and abort unwind grace in HumanApiClient", () => {
+  const sessionsSrc = readFileSync(join(frontRoot, "src", "views", "SessionsView.tsx"), "utf8");
+  assert.match(sessionsSrc, /hasLoadedOnceRef/);
+  assert.match(sessionsSrc, /if \(!hasLoadedOnceRef\.current\)/);
+
+  const toastSrc = readFileSync(join(frontRoot, "src", "ui", "Toast.tsx"), "utf8");
+  assert.match(toastSrc, /clear:\s*\(\)\s*=>\s*void/);
+  assert.match(toastSrc, /scheduleDismiss\(id,\s*toast\.tone === "error"\s*\?\s*12000\s*:\s*4500\)/);
+  assert.match(toastSrc, /onMouseEnter=/);
+
+  const appSrc = readFileSync(join(frontRoot, "src", "App.tsx"), "utf8");
+  assert.ok(
+    (appSrc.match(/toast\.clear\(\)/g) ?? []).length >= 4,
+    "App.tsx must clear toasts on locale switch, context switch, teardownSession, and handleSignOut",
+  );
+
+  const apiSrc = readFileSync(join(frontRoot, "src", "human-api.ts"), "utf8");
+  assert.match(apiSrc, /#abortUnwindGraceMs\s*=\s*300/);
+  assert.match(apiSrc, /#abortTimers/);
+});
+
+test("UX-16/17 (Modern Web Guidance): Top-Layer popover=manual Toast + focus restore & inline role=alert inside modal <dialog> wizards", () => {
+  const toastSrc = readFileSync(join(frontRoot, "src", "ui", "Toast.tsx"), "utf8");
+  assert.match(toastSrc, /popover="manual"/);
+  assert.match(toastSrc, /showPopover/);
+  assert.match(toastSrc, /priorFocusRef/);
+
+  const cssSrc = readFileSync(join(frontRoot, "src", "styles", "app.css"), "utf8");
+  assert.match(cssSrc, /\.ag-toast-region\[popover\]/);
+  assert.match(cssSrc, /:popover-open/);
+
+  const egressWiz = readFileSync(join(frontRoot, "src", "components", "EgressPolicyWizardModal.tsx"), "utf8");
+  assert.match(egressWiz, /data-testid="egress-wizard-inline-error"/);
+  assert.equal(
+    (egressWiz.match(/toast\.error\(/g) ?? []).length,
+    0,
+    "EgressPolicyWizardModal must report modal errors inline (never via toast behind inert <dialog> backdrop)",
+  );
+
+  const psWiz = readFileSync(join(frontRoot, "src", "components", "PersistentSessionWizardModal.tsx"), "utf8");
+  assert.match(psWiz, /data-testid="ps-wizard-inline-error"/);
+  assert.equal(
+    (psWiz.match(/toast\.error\(/g) ?? []).length,
+    0,
+    "PersistentSessionWizardModal must report launch errors inline inside <dialog>",
+  );
+});
+
+test("UX-18/19 (M74): localized FR modal control errors (audit_unavailable) & canonical OVPT §0 dark palette tokens", async () => {
+  const { translateControlMessage } = await import("../src/human-messages.ts");
+  const frAuditMsg = translateControlMessage("Persistent session store or audit is unavailable.", "audit_unavailable");
+  assert.ok(
+    /audit|stockage/i.test(frAuditMsg) && !/^Persistent session store/i.test(frAuditMsg),
+    `expected French translation for persistent-session audit outage, got: ${frAuditMsg}`,
+  );
+
+  for (const rel of [
+    "components/PersistentSessionWizardModal.tsx",
+    "components/EgressPolicyWizardModal.tsx",
+    "components/ActionSimulatorModal.tsx",
+  ]) {
+    const src = readFileSync(join(frontRoot, "src", rel), "utf8");
+    assert.match(src, /translateControlError/, `${rel} must localize control-plane errors in FR`);
+  }
+
+  const cssSrc = readFileSync(join(frontRoot, "src", "styles", "app.css"), "utf8");
+  // Light mode canonical OVPT §0
+  assert.match(cssSrc, /--bg:\s*#fafaf8;/i);
+  assert.match(cssSrc, /--nav-bg:\s*#161714;/i);
+  assert.match(cssSrc, /--accent:\s*#e2f471;/i);
+  // Dark mode canonical OVPT §0 (warm charcoal #151713 / #1c1f19 / #272b23 / #393a34 / #f2f4eb / #8a8aff)
+  const darkBlock = cssSrc.slice(cssSrc.indexOf(':root[data-theme="dark"]'));
+  assert.match(darkBlock, /--bg:\s*#151713;/i);
+  assert.match(darkBlock, /--surface:\s*#1c1f19;/i);
+  assert.match(darkBlock, /--bg-subtle:\s*#272b23;/i);
+  assert.match(darkBlock, /--border:\s*#393a34;/i);
+  assert.match(darkBlock, /--ink:\s*#f2f4eb;/i);
+  assert.match(darkBlock, /--focus-ring:\s*#8a8aff;/i);
 });

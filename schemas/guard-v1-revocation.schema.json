@@ -82,6 +82,7 @@
         "revision": { "type": "integer", "minimum": 1 },
         "revoked_at_ms": { "type": "integer", "minimum": 1 },
         "audit_ref": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "audit": { "const": "unavailable" },
         "signature_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
       }
     }

@@ -547,6 +547,8 @@ impl Lot2Harness {
                 policy_digest: self.policy_sha256.clone(),
                 image_digest: IMAGE_DIGEST.into(),
                 expires_at: BASE_NOW + 600,
+                data_workspace_id: None,
+                data_workspace_slug: None,
             },
             workflow_digest: WORKFLOW_DIGEST.into(),
             expected_policy_generation: 1,
@@ -1224,6 +1226,7 @@ async fn aifm_suspended_for_approval_destroys_pod1_releases_quota_and_resumes_po
         checkpoint_generation: 1,
         approval_expires_at: Some(BASE_NOW + 300),
         reason: Some("waiting_human_approval_c15".into()),
+        data_workspace_id: None,
     };
     let (st_susp, val_susp) = h
         .send(
@@ -1297,6 +1300,7 @@ async fn aifm_suspended_for_approval_destroys_pod1_releases_quota_and_resumes_po
                     job_uid: other_obs.job_uid.clone(),
                     pod_uid: None,
                     reason: Some("finished".into()),
+                    data_workspace_id: None,
                 })
                 .unwrap(),
             ),
@@ -1346,6 +1350,7 @@ async fn aifm_suspended_for_approval_destroys_pod1_releases_quota_and_resumes_po
         checkpoint_sha256: checkpoint_sha256.clone(),
         checkpoint_generation: 1,
         expires_at: BASE_NOW + 600,
+        data_workspace_id: None,
     };
 
     // 4a. Unknown JSON field rejected by closed schema -> 400 INVALID_REQUEST
@@ -1527,6 +1532,7 @@ async fn aifm_resume_rejects_pod_uid_reuse_and_expired_or_revoked_mission() {
                     checkpoint_generation: 1,
                     approval_expires_at: Some(BASE_NOW + 300),
                     reason: None,
+                    data_workspace_id: None,
                 })
                 .unwrap(),
             ),
@@ -1561,6 +1567,7 @@ async fn aifm_resume_rejects_pod_uid_reuse_and_expired_or_revoked_mission() {
                     checkpoint_sha256: ckpt.clone(),
                     checkpoint_generation: 1,
                     expires_at: BASE_NOW + 600,
+                    data_workspace_id: None,
                 })
                 .unwrap(),
             ),
@@ -1611,6 +1618,7 @@ async fn aifm_resume_rejects_pod_uid_reuse_and_expired_or_revoked_mission() {
                     checkpoint_generation: 1,
                     approval_expires_at: Some(BASE_NOW + 300),
                     reason: None,
+                    data_workspace_id: None,
                 })
                 .unwrap(),
             ),
@@ -1666,6 +1674,7 @@ async fn aifm_resume_rejects_pod_uid_reuse_and_expired_or_revoked_mission() {
                     checkpoint_sha256: ckpt.clone(),
                     checkpoint_generation: 1,
                     expires_at: BASE_NOW + 600,
+                    data_workspace_id: None,
                 })
                 .unwrap(),
             ),
@@ -1708,6 +1717,7 @@ async fn aifm_resume_rejects_pod_uid_reuse_and_expired_or_revoked_mission() {
                     checkpoint_generation: 1,
                     approval_expires_at: Some(BASE_NOW + 60),
                     reason: None,
+                    data_workspace_id: None,
                 })
                 .unwrap(),
             ),
@@ -1742,6 +1752,7 @@ async fn aifm_resume_rejects_pod_uid_reuse_and_expired_or_revoked_mission() {
                     checkpoint_sha256: ckpt,
                     checkpoint_generation: 1,
                     expires_at: BASE_NOW + 600,
+                    data_workspace_id: None,
                 })
                 .unwrap(),
             ),
@@ -2110,6 +2121,7 @@ async fn kill_switch_aifm_cancel_propagates_to_guard_v1_and_egress() {
                     job_uid: obs1.job_uid.clone(),
                     pod_uid: Some(pod1_uid.clone()),
                     reason: Some("operator_emergency_stop".into()),
+                    data_workspace_id: None,
                 })
                 .unwrap(),
             ),

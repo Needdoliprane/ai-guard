@@ -5,8 +5,8 @@
 //! ingestion refuses as reserved (`api.rs` event admission): every reserved
 //! control namespace, decisions, worker and usage facts, the D5 broker kinds
 //! and the relay channel kinds. Everything else is an ordinary leaf. The three
-//! human read audit kinds are control events that no projection references:
-//! the identity replay validates each one and then moves on.
+//! human read audit kinds and the worker relay read receipt are control events
+//! that no projection references: their replays validate each one and move on.
 use crate::model::{Event, event_kind_in_namespace};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -16,6 +16,8 @@ use std::collections::BTreeSet;
 pub enum ReclaimClassV1 {
     Ordinary,
     HumanRead,
+    /// Worker relay read receipts (`control.relay.read`); opt-in, listed last (OPUS-192).
+    WorkloadRead,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +32,10 @@ pub(crate) fn human_read_kind(kind: &str) -> bool {
         || kind == super::super::human_workers::READ_KIND
 }
 
+pub(crate) fn workload_read_kind(kind: &str) -> bool {
+    kind == "control.relay.read"
+}
+
 pub(crate) fn structural_kind(kind: &str) -> bool {
     super::super::D5_CONTROL_EVENT_KINDS.contains(&kind)
         || crate::relay::admission::reserved_kind(kind)
@@ -41,6 +47,8 @@ pub(crate) fn structural_kind(kind: &str) -> bool {
 pub(crate) fn classify(kind: &str) -> EventClass {
     if human_read_kind(kind) {
         EventClass::Reclaimable(ReclaimClassV1::HumanRead)
+    } else if workload_read_kind(kind) {
+        EventClass::Reclaimable(ReclaimClassV1::WorkloadRead)
     } else if structural_kind(kind) {
         EventClass::Structural
     } else {
@@ -202,6 +210,36 @@ mod tests {
                 &ordinary_only
             ),
             Selection::Structural
+        );
+    }
+
+    #[test]
+    fn worker_relay_read_receipts_are_an_opt_in_reclaimable_class() {
+        // OPUS-192 C2: no projection references a relay read receipt.
+        assert_ne!(classify("control.relay.read"), EventClass::Structural);
+        let class: ReclaimClassV1 = serde_json::from_str("\"workload_read\"").unwrap();
+        assert_eq!(
+            classify("control.relay.read"),
+            EventClass::Reclaimable(class)
+        );
+        for kind in [
+            "control.relay.mutation",
+            "control.relay.grant",
+            "control.relay.refused",
+        ] {
+            assert_eq!(classify(kind), EventClass::Structural, "{kind}");
+        }
+        let read = Event::new("control.relay.read");
+        let mut selector = ReclaimSelector::default();
+        let existing = BTreeSet::from([ReclaimClassV1::Ordinary, ReclaimClassV1::HumanRead]);
+        assert_eq!(
+            selector.select(&read, false, &existing),
+            Selection::Structural
+        );
+        let opted = BTreeSet::from([ReclaimClassV1::Ordinary, class]);
+        assert_eq!(
+            selector.select(&read, false, &opted),
+            Selection::Reclaim(class)
         );
     }
 }

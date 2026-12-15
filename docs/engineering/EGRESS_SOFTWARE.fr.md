@@ -2,6 +2,8 @@
 
 [English](EGRESS_SOFTWARE.md) · [Direction autorisée et exigences complètes](EGRESS_CONTROL.md) · [Preuves de validation](evidence/2026-11-13/egress-core-protocol/README.md)
 
+Pour le tableau de bord, voir la [vue des sorties](../../front/src/views/EgressView.tsx) et le [client humain](../../front/src/human-api.ts). La qualification en exécution est suivie séparément.
+
 La bibliothèque Rust contient maintenant les contrats `egress` de politique, de parsing CONNECT et d’état des flux. Ce sont des primitives logicielles utilisables et testées. Elles n’exposent ni listener proxy, route gateway ou nouveau mode runtime. Le réseau des workers reste `none` ou `bridge` explicitement demandé ; les sorties bridge restent non médiées. Aucun nouveau réglage n’active le filtrage des destinations.
 
 ## Comportement implémenté

@@ -6351,6 +6351,7 @@ fn c18_owned_relay_revoke_rejects_repeat_and_protects_control_and_identity_reser
                     channel: "handoff".into(),
                     expires_at: expires.clone(),
                 },
+                None,
             )
             .unwrap()
             .unwrap();
@@ -6430,6 +6431,7 @@ fn c18_owned_relay_revoke_rejects_repeat_and_protects_control_and_identity_reser
                 channel: format!("ch-{i}"),
                 expires_at: expires.clone(),
             },
+            None,
         ) {
             Ok(Ok(_)) => {}
             Ok(Err(ExecutionCode::ExecutionUnavailable)) | Err(Code::AuditUnavailable) => {

@@ -31,7 +31,21 @@ function resolveLocalPassword(username) {
   const fromEnv = process.env[`AI_GUARD_DEMO_LOCAL_${upper}_PASS`];
   if (fromEnv) return fromEnv;
 
-  const quickTestPath = resolve(process.cwd(), "..", "QUICK_TEST.local.md");
+  let quickTestPath = resolve(process.cwd(), "..", "QUICK_TEST.local.md");
+  if (!existsSync(quickTestPath)) {
+    try {
+      const commonDir = execFileSync("git", ["rev-parse", "--git-common-dir"], {
+        cwd: resolve(process.cwd(), ".."),
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      if (commonDir) {
+        quickTestPath = resolve(resolve(process.cwd(), ".."), commonDir, "..", "QUICK_TEST.local.md");
+      }
+    } catch {
+      // ignore
+    }
+  }
   if (existsSync(quickTestPath)) {
     const raw = readFileSync(quickTestPath, "utf8");
     const header = "## 2. Comptes de test — Docker Compose Local";

@@ -1050,3 +1050,54 @@ fn cli_local_pro_validate_plan_and_run_and_standalone_independence() {
 
     let _ = Path::new(&cfg_path);
 }
+
+/// OPUS-109: a `loopback_egress_network` the engine does not report `Internal=true`
+/// (e.g. a plain `docker network create mynet` bridge) must be refused before `run`.
+#[tokio::test]
+async fn opus_109_container_run_refuses_non_internal_loopback_egress_network() {
+    let fixture = TestFixture::new();
+    let run_marker = fixture.relay_dir.join("engine-run-invoked");
+    let engine = fixture.relay_dir.join("fake-docker");
+    fs::write(
+        &engine,
+        format!(
+            "#!/bin/sh\ncase \"$1 $2\" in\n\
+             'info --format') echo '[\"name=rootless\"]' ;;\n\
+             'network inspect') if [ \"$5\" = agentnet ]; then echo true; else echo false; fi ;;\n\
+             run*) : > '{}' ;;\n\
+             *) exit 64 ;;\n\
+             esac\n",
+            run_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
+    let validated_with_network = |network: &str| {
+        let mut cfg = fixture.base_config(LocalProBackendV1::DockerRootless);
+        let container = cfg.container.as_mut().unwrap();
+        container.runtime_program = Some(engine.clone());
+        container.loopback_egress_network = Some(network.to_owned());
+        cfg.validate().unwrap()
+    };
+    let command = ["/bin/true".to_owned()];
+
+    let refused = run_confined_execution(&validated_with_network("mynet"), &command).await;
+    assert!(
+        !run_marker.exists(),
+        "engine `run` must never start on the non-internal network `mynet`"
+    );
+    let err = refused.expect_err("non-internal loopback_egress_network must fail closed");
+    assert!(
+        err.to_string().contains("is not internal"),
+        "unexpected error: {err}"
+    );
+
+    let outcome = run_confined_execution(&validated_with_network("agentnet"), &command)
+        .await
+        .expect("an internal network must still run");
+    assert_eq!(outcome.exit_code, Some(0));
+    assert!(
+        run_marker.exists(),
+        "engine `run` must start on the internal network `agentnet`"
+    );
+}

@@ -27,7 +27,8 @@ A tenant store accepts at most `--max-events` events (default 100,000; at most 1
 |---|---|---|
 | `ordinary` | collector and runner facts: `command.*`, `runtime.*`, `workspace.*`, `observer.coverage`, `agent.*`, `file.*`, provider output | Yes, when the policy lists `ordinary` |
 | `human_read` | the audit of each human read: `control.identity.access`, `control.identity.brokers.access`, `control.identity.workers.access` | Yes, when the policy lists `human_read` |
-| Structural | every `control.*` event other than the three above, `security.decision`, `worker.*`, `usage.allocation`, broker retirement facts, relay channel facts | **Never**: projections reference them and the store replays them at every start |
+| `workload_read` | the receipt of each worker relay read: `control.relay.read` | Yes, when the policy lists `workload_read` |
+| Structural | every `control.*` event other than the four above, `security.decision`, `worker.*`, `usage.allocation`, broker retirement facts, relay channel facts | **Never**: projections reference them and the store replays them at every start |
 
 Within a reclaimed range the live store also keeps:
 
@@ -61,7 +62,7 @@ There is no implicit policy. Create a private file (`0600`, at most 16 KiB):
 | `min_age_seconds` | Only events whose highest preceding receive time is at least this old | 86,400 (24 hours) or more |
 | `keep_recent_events` | Events closest to the head that are never part of a segment | 1 to 1,000,000 |
 | `max_segment_events` | Largest segment, in archived events | 1 to 1,000,000 |
-| `classes` | `ordinary`, `human_read`, or both, in that order | at least one |
+| `classes` | `ordinary`, `human_read`, `workload_read`: any non-empty subset, in that order | at least one |
 
 The 24-hour floor exists because a reclaimed event identifier is no longer in the live store: a producer that retried it later would not be recognised as a duplicate. After retention, the store refuses any ordinary event declared at or before the archived horizon (`event_predates_archive`), and `verify` reports a reused identifier (`duplicate_event_id`).
 
@@ -202,7 +203,8 @@ Each command prints one JSON document. Exit status `0` is success, `2` a refusal
 ## Limits
 
 - The live chain is unkeyed. Against someone who can rewrite both the live store and its archives, only [signed checkpoints](../audit-signatures/README.md) with an independent anchor detect a coherent rewrite.
-- Reclaimed human read audits are verified as chained bytes; they are not re-validated against the identity projection at their position.
+- Reclaimed human read audits and workload read receipts are verified as chained bytes; they are not re-validated against the identity or relay projections at their position.
+- After a segment lists `workload_read`, an earlier binary cannot read the ledger: no downgrade. This class has no effect on Store16, where `reclaim_segment` refuses format 16.
 - Event capacity counts stored events; the chain length keeps growing. Human read and workload audit budgets restart at each segment boundary.
 - Structural events are never reclaimed by this version; see above.
 - On a native Store16, `plan` validates the Store origin and uses its inherited format 15 catalog. The `reclaim_segment` stage of `apply` checks the physical format and rejects format 16. Effective pruning on Store16 remains unqualified. Auth5, G05 egress and full Store16 operator qualification remain separate work items. MySQL and the Compose volume are outside the current maintenance scope. Format 14 leaves the product. V1 delivers verified backups only.
