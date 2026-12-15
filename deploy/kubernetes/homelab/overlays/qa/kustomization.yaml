@@ -6,11 +6,16 @@ resources:
   - pdb.yaml
 components:
   - ../../components/interconnect-aifm-guardport
+  - ../../components/aifm-worker-v2-egress
 patches:
   - path: dashboard-patch.yaml
   - path: ingress-patch.yaml
   - path: ingress-ha-patch.yaml
   - path: gateway-pvc-patch.yaml
+  - path: ingress-trusted-forwarder-patch.yaml
+    target:
+      kind: Deployment
+      name: ingress
 images:
   - name: ghcr.io/needdoliprane/ai-guard-control
     newName: docker.io/dolicorp/ai-guard-control

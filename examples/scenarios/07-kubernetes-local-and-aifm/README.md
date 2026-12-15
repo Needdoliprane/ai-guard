@@ -29,7 +29,7 @@ Les variables de références ci-dessus doivent déjà être fournies dans l’e
 
 ## Qualification à réaliser séparément
 
-Ce scénario ne démarre aucun Pod et ne vérifie ni l’effet réel des NetworkPolicy, ni le runtime isolé, ni les parcours Mode 2 AIFM, ni les réponses `404` des routes Mode 1. Une qualification complète exige les parcours et preuves du guide Kubernetes ; aucun de ces critères n’est déclaré acquis ici.
+Ce scénario ne démarre aucun Pod et ne vérifie ni l’effet réel des NetworkPolicy, ni le runtime isolé, ni les parcours Mode 2 AIFM, ni les réponses `404` des routes Mode 1. Une qualification complète exige les parcours et preuves du guide Kubernetes ; aucun de ces critères n’est déclaré acquis ici. Note : bien que `aifm-sample.json` cite les profils canoniques, `worker-v2-web` est refusé fail-closed (`503 SANDBOX_NOT_QUALIFIED`, raison `web_egress_mediator_unavailable`) tant qu’aucun médiateur d’egress Web hors pod n’est câblé (OPUS-031).
 
 ## Aller plus loin
 - Guide Kubernetes complet : [docs/setup/kubernetes/README.fr.md](../../../docs/setup/kubernetes/README.fr.md)

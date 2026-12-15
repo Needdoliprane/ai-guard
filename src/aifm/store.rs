@@ -22,6 +22,7 @@ use crate::{
             PersistentWorkspaceStateV1, UI_PROXY_PATH_PREFIX, UiProxyAccessError,
             UiTicketResponseV1, VerifiedUiProxySessionV1, generate_opaque_secret_token,
             sha256_hex_bytes, sign_ui_ticket_binding, verify_ui_ticket_binding,
+            workspace_checkpoint_archive,
         },
     },
     control_fs,
@@ -49,6 +50,9 @@ const AIFM_DB_FILENAME: &str = "aifm_control.sqlite";
 mod workspace_updates;
 
 const AIFM_SCHEMA_VERSION: i64 = 2;
+const CHECKPOINTS_KEPT_PER_WORKSPACE: i64 = 5;
+/// Expired UI tickets and sessions outlive their expiry by this much (clock skew, refusal reason).
+const UI_ACCESS_PURGE_GRACE_SECS: i64 = 3600;
 const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 const POLICY_SCHEMA: &str = r#"
@@ -5367,6 +5371,7 @@ impl AifmStore {
         Ok((record, revoked_sessions))
     }
 
+    /// Records a checkpoint, prunes older ones beyond retention and returns their archive names.
     #[allow(clippy::too_many_arguments)]
     pub fn record_persistent_workspace_checkpoint(
         &self,
@@ -5378,7 +5383,7 @@ impl AifmStore {
         size_bytes: u64,
         actor_id: &str,
         now_unix: i64,
-    ) -> Result<PersistentWorkspaceCheckpointResponseV1, AifmStoreError> {
+    ) -> Result<(PersistentWorkspaceCheckpointResponseV1, Vec<String>), AifmStoreError> {
         let mut conn = self
             .db
             .lock()
@@ -5396,6 +5401,27 @@ impl AifmStore {
                 "cannot checkpoint killed persistent workspace".into(),
             ));
         }
+        let pruned: Vec<(String, i64)> = tx
+            .prepare(
+                "DELETE FROM persistent_workspace_checkpoints WHERE checkpoint_id IN (
+                    SELECT checkpoint_id FROM persistent_workspace_checkpoints
+                    WHERE workspace_id = ?1 AND installation_id = ?2 AND tenant_id = ?3
+                    ORDER BY created_at DESC, audit_seq DESC LIMIT -1 OFFSET ?4
+                 ) RETURNING checkpoint_id, created_at",
+            )
+            .and_then(|mut stmt| {
+                stmt.query_map(
+                    params![
+                        workspace_id.to_string(),
+                        installation_id.to_string(),
+                        tenant_id.to_string(),
+                        CHECKPOINTS_KEPT_PER_WORKSPACE - 1,
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?
+                .collect()
+            })
+            .map_err(|_| AifmStoreError::Unavailable("prune checkpoints failed".into()))?;
         let seq = append_audit_event_tx(
             &tx,
             &self.redactor,
@@ -5408,6 +5434,7 @@ impl AifmStore {
                 "checkpoint_id": checkpoint_id,
                 "sha256": sha256,
                 "size_bytes": size_bytes,
+                "pruned_checkpoint_ids": pruned.iter().map(|(id, _)| id).collect::<Vec<_>>(),
             }),
             now_unix,
         )
@@ -5453,7 +5480,7 @@ impl AifmStore {
         tx.commit()
             .map_err(|_| AifmStoreError::Unavailable("commit checkpoint failed".into()))?;
         self.last_audit_seq.store(seq, Ordering::Release);
-        Ok(PersistentWorkspaceCheckpointResponseV1 {
+        let receipt = PersistentWorkspaceCheckpointResponseV1 {
             schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
             workspace_id,
             checkpoint_id,
@@ -5462,7 +5489,15 @@ impl AifmStore {
             created_at: now_unix,
             audit_seq: seq,
             audit_hash,
-        })
+        };
+        let pruned = pruned
+            .into_iter()
+            .filter_map(|(id, at)| {
+                let id = Uuid::parse_str(&id).ok()?;
+                Some(workspace_checkpoint_archive(workspace_id, at, id))
+            })
+            .collect();
+        Ok((receipt, pruned))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5518,6 +5553,19 @@ impl AifmStore {
                 "workspace is not running or has expired".into(),
             ));
         }
+        // Every UI access starts with a ticket: drop expired tickets and sessions and their owner names.
+        let cutoff = now_unix.saturating_sub(UI_ACCESS_PURGE_GRACE_SECS);
+        tx.execute(
+            "DELETE FROM persistent_workspace_ui_tickets WHERE expires_at <= ?1",
+            params![cutoff],
+        )
+        .and_then(|_| {
+            tx.execute(
+                "DELETE FROM persistent_workspace_ui_sessions WHERE expires_at <= ?1",
+                params![cutoff],
+            )
+        })
+        .map_err(|_| AifmStoreError::Unavailable("purge expired ui access failed".into()))?;
         let raw_ticket = generate_opaque_secret_token()
             .map_err(|_| AifmStoreError::Unavailable("csprng failed".into()))?;
         let ticket_sha256 = sha256_hex_bytes(raw_ticket.as_bytes());
@@ -5587,6 +5635,7 @@ impl AifmStore {
             generation: record.generation,
             data_workspace_id: record.data_workspace_id,
             data_workspace_slug: record.data_workspace_slug,
+            ui_origin: None,
         })
     }
 
@@ -5962,6 +6011,34 @@ impl AifmStore {
         })
     }
 
+    /// Accepted UI proxy traffic keeps the workspace awake: AIFM compares `last_active_at`
+    /// with `idle_sleep_secs`, so one write per `min(60, idle_sleep_secs / 2)` seconds
+    /// keeps it below the threshold.
+    pub fn touch_persistent_workspace_activity(
+        &self,
+        session: &VerifiedUiProxySessionV1,
+        now_unix: i64,
+    ) -> Result<(), UiProxyAccessError> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| UiProxyAccessError::Unavailable("store_poisoned"))?;
+        conn.execute(
+            "UPDATE persistent_workspaces SET last_active_at = ?1
+             WHERE workspace_id = ?2 AND installation_id = ?3 AND tenant_id = ?4
+               AND generation = ?5 AND state = 'RUNNING' AND last_active_at <= ?1 - MIN(60, idle_sleep_secs / 2)",
+            params![
+                now_unix,
+                session.workspace_id.to_string(),
+                session.installation_id.to_string(),
+                session.tenant_id.to_string(),
+                i64::try_from(session.generation).unwrap_or(i64::MAX),
+            ],
+        )
+        .map_err(|_| UiProxyAccessError::Unavailable("touch_workspace_failed"))?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     /// CDX-GUARD-003: Durable audit-before-effect intent recorded BEFORE starting
     /// an external persistent workspace container/Pod.
@@ -6141,6 +6218,25 @@ impl AifmStore {
             params![now_unix, &ws_str],
         )
         .map_err(|_| AifmStoreError::Unavailable("invalidate ui tickets on kill failed".into()))?;
+        // The service deletes the archives after commit: their receipts go with them.
+        let checkpoints_purged = tx
+            .execute(
+                "DELETE FROM persistent_workspace_checkpoints
+                 WHERE workspace_id = ?1 AND installation_id = ?2 AND tenant_id = ?3",
+                params![&ws_str, installation_id.to_string(), tenant_id.to_string()],
+            )
+            .map_err(|_| AifmStoreError::Unavailable("purge checkpoints on kill failed".into()))?;
+        tx.execute(
+            "UPDATE persistent_workspaces
+             SET latest_checkpoint_sha256 = NULL, latest_checkpoint_bytes = NULL
+             WHERE workspace_id = ?1 AND installation_id = ?2 AND tenant_id = ?3",
+            params![&ws_str, installation_id.to_string(), tenant_id.to_string()],
+        )
+        .map_err(|_| {
+            AifmStoreError::Unavailable("clear checkpoint summary on kill failed".into())
+        })?;
+        record.latest_checkpoint_sha256 = None;
+        record.latest_checkpoint_bytes = None;
         // A retry can still remove the volume. Keep the original stop receipt intact.
         if record.state != PersistentWorkspaceStateV1::Killed {
             record.generation = record.generation.saturating_add(1);
@@ -6162,6 +6258,7 @@ impl AifmStore {
                 "generation": record.generation,
                 "reason": reason,
                 "remove_volume": remove_volume,
+                "checkpoints_purged": checkpoints_purged,
                 "ui_sessions_revoked": revoked_sessions,
             }),
             now_unix,

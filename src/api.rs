@@ -64,6 +64,8 @@ mod brokers;
 #[path = "build_identity/http_tests.rs"]
 mod build_identity_http_tests;
 mod control_transport;
+#[cfg(test)]
+mod dashboard_relay_key_tests;
 mod egress;
 mod egress_policy;
 mod guard_v1;
@@ -447,6 +449,7 @@ impl GatewayState {
                 .collect();
             oidc.audit.validate_capacity_tenants(&tenants)?;
         }
+        ensure_isolated_ui_proxy_origin(Some(&oidc), self.aifm.as_deref())?;
         self.oidc = Some(Arc::new(oidc));
         Ok(self)
     }
@@ -462,6 +465,7 @@ impl GatewayState {
         service: Arc<crate::aifm::AifmService>,
         redactor: Redactor,
     ) -> anyhow::Result<Self> {
+        ensure_isolated_ui_proxy_origin(self.oidc.as_deref(), Some(&service))?;
         let merged = self.redactor.union(&redactor);
         if self.owned_human.is_some() {
             anyhow::ensure!(
@@ -1268,6 +1272,62 @@ impl TenantState {
 pub async fn security_headers(request: Request, next: Next) -> Response {
     security_headers_inner(request, next, false, false, false).await
 }
+
+/// OPUS-033: the workspace UI origin never shares the admin/OIDC host (cookies are
+/// host-scoped, not port-scoped).
+fn ensure_isolated_ui_proxy_origin(
+    oidc: Option<&OidcGateway>,
+    aifm: Option<&crate::aifm::AifmService>,
+) -> anyhow::Result<()> {
+    let host = |raw: &str| {
+        reqwest::Url::parse(raw)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+    };
+    let sample = aifm.and_then(|svc| svc.ui_proxy_origin_for(uuid::Uuid::nil()));
+    if let (Some(oidc), Some(ws)) = (oidc, sample.as_deref()) {
+        anyhow::ensure!(
+            host(ws).is_some() && host(ws) != host(&oidc.config.web_origin),
+            "ui_proxy_origin must use a host distinct from the OIDC web_origin"
+        );
+    }
+    Ok(())
+}
+
+/// OPUS-033 C6: whether `req_host` targets the configured workspace UI origin,
+/// matching either a fixed `host[:port]` or any subdomain under a
+/// `https://{workspace}.<suffix>` template.
+fn host_matches_workspace_origin(ws_origin: &str, req_host: &str) -> bool {
+    if let Some(suffix) = ws_origin.strip_prefix("https://{workspace}.") {
+        let sample = format!("https://w-{}.{suffix}", uuid::Uuid::nil().simple());
+        let Some(parsed) = reqwest::Url::parse(&sample).ok() else {
+            return false;
+        };
+        let Some(sample_host) = parsed.host_str() else {
+            return false;
+        };
+        let prefix = format!("w-{}", uuid::Uuid::nil().simple());
+        let Some(domain_suffix) = sample_host.strip_prefix(&prefix) else {
+            return false;
+        };
+        let expected_suffix = match parsed.port() {
+            Some(p) => format!("{domain_suffix}:{p}"),
+            None => domain_suffix.to_owned(),
+        };
+        let actual = req_host.to_ascii_lowercase();
+        let expected_suffix = expected_suffix.to_ascii_lowercase();
+        return actual.len() > expected_suffix.len() && actual.ends_with(&expected_suffix);
+    }
+    reqwest::Url::parse(ws_origin)
+        .ok()
+        .and_then(|u| {
+            u.host_str().map(|h| match u.port() {
+                Some(p) => format!("{h}:{p}"),
+                None => h.to_owned(),
+            })
+        })
+        .is_some_and(|expected| req_host.eq_ignore_ascii_case(&expected))
+}
 /// Strict same-origin check for `/ui-proxy/workspaces/*` HTTP/SSE/WebSocket requests
 /// (`NEW-GUARD-01` & `PISTE-GUARD-04`). Unlike `oidc::same_origin`, allows browser
 /// `Sec-Fetch-Mode: websocket` (and `navigate`) while strictly rejecting any foreign
@@ -1332,11 +1392,22 @@ async fn gateway_security_headers(
     }
     let configured = state.oidc.as_ref();
     let is_ui_proxy = state.aifm.is_some() && ui_proxy::is_ui_proxy_path(request.uri().path());
-    let dedicated_ui_origin = state.aifm.as_ref().and_then(|svc| svc.ui_proxy_origin());
+    // OPUS-033: each workspace UI is bound to its own origin (fixed or `{workspace}` template).
+    let dedicated_ui_origin = state.aifm.as_ref().and_then(|svc| match is_ui_proxy {
+        true => svc.ui_proxy_origin_for(
+            ui_proxy::workspace_id_from_path(request.uri().path()).unwrap_or_default(),
+        ),
+        false => svc.ui_proxy_origin().map(str::to_owned),
+    });
+    let dedicated_ui_origin = dedicated_ui_origin.as_deref();
+    // OPUS-033: without a dedicated origin, the workspace UI is not served at all.
+    if is_ui_proxy && dedicated_ui_origin.is_none() {
+        return apply_security_headers(StatusCode::NOT_FOUND.into_response());
+    }
 
-    // PISTE-GUARD-04: When a dedicated `ui_proxy_origin` is configured, strictly isolate
-    // `/ui-proxy/workspaces/*` from the admin/OIDC origin (and reject admin/OIDC routes
-    // accessed via the workspace Host).
+    // PISTE-GUARD-04 / OPUS-033: When a dedicated `ui_proxy_origin` is configured, strictly
+    // isolate `/ui-proxy/workspaces/*` from the admin/OIDC origin (and reject admin/OIDC
+    // routes accessed via a workspace Host, including `{workspace}` templates).
     if let Some(ws_origin) = dedicated_ui_origin {
         let ws_host = reqwest::Url::parse(ws_origin).ok().and_then(|u| {
             u.host_str().map(|h| match u.port() {
@@ -1368,8 +1439,8 @@ async fn gateway_security_headers(
                     error(StatusCode::FORBIDDEN, "Origine non autorisée.").into_response(),
                 );
             }
-        } else if let (Some(expected), Some(actual)) = (ws_host.as_deref(), req_host)
-            && actual.eq_ignore_ascii_case(expected)
+        } else if let Some(actual) = req_host
+            && host_matches_workspace_origin(ws_origin, actual)
             && (request.uri().path().starts_with("/auth/")
                 || request.uri().path().starts_with("/api/v1/human/"))
         {
@@ -1385,12 +1456,7 @@ async fn gateway_security_headers(
         && request.method() == "GET"
         && request.uri().path() == "/auth/oidc/callback";
     let ui_proxy_trusted_origin = is_ui_proxy
-        && match dedicated_ui_origin {
-            Some(ws_origin) => ui_proxy_same_origin(request.headers(), ws_origin),
-            None => configured.is_some_and(|oidc| {
-                ui_proxy_same_origin(request.headers(), &oidc.config.web_origin)
-            }),
-        };
+        && dedicated_ui_origin.is_some_and(|ws| ui_proxy_same_origin(request.headers(), ws));
     let trusted_origin = ui_proxy_trusted_origin
         || configured.is_some_and(|oidc| {
             (oidc::browser_post(request.method(), request.uri().path())
@@ -2521,6 +2587,43 @@ async fn export(
 /// per-tenant fairness. Stripped by `ingress` on both inbound and outbound edges.
 pub(crate) const STREAM_TENANT_HEADER: &str = "x-aiguard-stream-tenant";
 
+/// OPUS-028: opaque client key named by an ai-guard relay (ingress, then
+/// dashboard) for anonymous OIDC fairness. Never an identity or a permission.
+pub(crate) const RELAY_CLIENT_KEY_HEADER: &str = "x-aiguard-client-key";
+
+/// Set only by an explicit operator flag on a listener that only ai-guard
+/// relays can reach (NetworkPolicy). Never derived from request data.
+#[derive(Clone, Copy)]
+pub(crate) struct TrustedRelayClientKey;
+
+/// Trust the relay client key on every request of `router`.
+pub fn trust_relay_client_key(router: Router) -> Router {
+    router.layer(axum::Extension(TrustedRelayClientKey))
+}
+
+/// 32 lowercase hex digits. One IPv6 subscriber usually owns a whole /64.
+pub(crate) fn client_key_for_ip(ip: std::net::IpAddr) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"aiguard-relay-client-v1:");
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(ip) => hasher.update(ip.octets()),
+        std::net::IpAddr::V6(ip) => hasher.update(&ip.octets()[..8]),
+    }
+    hex::encode(&hasher.finalize()[..16])
+}
+
+/// The single well-formed relay key of `headers`, if any.
+pub(crate) fn relay_client_key(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(RELAY_CLIENT_KEY_HEADER).iter();
+    let value = values.next()?.to_str().ok()?;
+    (values.next().is_none()
+        && value.len() == 32
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    .then_some(value)
+}
+
 pub(super) fn stream_tenant_header_value(tenant_id: &str) -> HeaderValue {
     let mut hasher = Sha256::new();
     hasher.update(b"aiguard-stream-tenant-v1:");
@@ -2792,6 +2895,11 @@ fn dashboard_router_with_bounds(
         .route("/auth/oidc/tokens", post(dashboard_oidc_proxy))
         .route("/auth/oidc/refresh", post(dashboard_oidc_proxy))
         .route("/auth/oidc/logout", post(dashboard_oidc_proxy))
+        // Native CLI routes (OPUS-196): Kubernetes publishes only this origin.
+        .route("/auth/oidc/cli-profile", get(dashboard_oidc_proxy))
+        .route("/auth/oidc/native-intent", post(dashboard_oidc_proxy))
+        .route("/auth/oidc/admit", post(dashboard_oidc_proxy))
+        .route("/auth/oidc/rotate", post(dashboard_oidc_proxy))
         .route_service(
             "/auth/oidc/complete",
             tower_http::services::ServeFile::new(front.join("index.html")),
@@ -2973,8 +3081,9 @@ async fn dashboard_oidc_proxy(
     }
     let corr = crate::observability::correlation_from_request(&request);
     if state.owned_sources && state.oidc_web_origin.is_none() {
-        let allowed = request.method() == "GET"
-            && ["/auth/oidc/status", "/auth/oidc/cli-profile"].contains(&request.uri().path());
+        // Without the OIDC proxy only the public status is relayed; the native
+        // CLI then stops at its preflight (OPUS-196).
+        let allowed = request.method() == "GET" && request.uri().path() == "/auth/oidc/status";
         if !allowed {
             return Err(human_sources::unavailable());
         }
@@ -3012,7 +3121,19 @@ async fn dashboard_oidc_proxy(
     })?;
     let path = request.uri().path();
     let callback = request.method() == "GET" && path == "/auth/oidc/callback";
-    if oidc::browser_post(request.method(), path) && !oidc::same_origin(request.headers(), enabled)
+    let admit = request.method() == "POST" && path == "/auth/oidc/admit";
+    // A native CLI logout carries neither Origin nor browser Fetch Metadata;
+    // the gateway still applies native() or web() to the session kind.
+    let native_logout = request.method() == "POST"
+        && path == "/auth/oidc/logout"
+        && !request.headers().contains_key(header::ORIGIN)
+        && request
+            .headers()
+            .get("sec-fetch-site")
+            .is_none_or(|site| site == "none");
+    if oidc::browser_post(request.method(), path)
+        && !native_logout
+        && !oidc::same_origin(request.headers(), enabled)
     {
         return Err(human::failure(
             StatusCode::FORBIDDEN,
@@ -3055,6 +3176,22 @@ async fn dashboard_oidc_proxy(
             call = call.header(name, value);
         }
     }
+    // OPUS-028: name the browser to the gateway. Behind the ai-guard ingress the
+    // TCP peer is the ingress Pod: only a trusted listener relays its key.
+    let client_key = request
+        .extensions()
+        .get::<TrustedRelayClientKey>()
+        .and_then(|_| relay_client_key(request.headers()))
+        .map(str::to_owned)
+        .or_else(|| {
+            request
+                .extensions()
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .map(|peer| client_key_for_ip(peer.0.ip()))
+        });
+    if let Some(key) = client_key {
+        call = call.header(RELAY_CLIENT_KEY_HEADER, key);
+    }
     let secure_cookie = oidc::secure_cookie_origin(enabled);
     if let Some(cookie) = oidc::correlation_cookie(request.headers(), secure_cookie)? {
         call = call.header(
@@ -3082,7 +3219,8 @@ async fn dashboard_oidc_proxy(
     if !(status.is_client_error()
         || status.is_server_error()
         || status == StatusCode::OK
-        || status == StatusCode::SEE_OTHER)
+        || status == StatusCode::SEE_OTHER
+        || admit && status == StatusCode::CREATED)
     {
         return Err(oidc::invalid_request());
     }

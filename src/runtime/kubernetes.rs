@@ -54,7 +54,7 @@ pub(crate) mod warm_pool;
 pub use job::{
     BackendFuture, DeleteJobOutcome, JobLaunchSpec, JobResumeContextV1, KubernetesJobBackend,
     KubernetesJobError, MissionRequestPurpose, MissionResourceProfileV1, MissionRuntimeBackend,
-    ObservedJob, ObservedJobPod, ProjectedTokenSpec, WorkerMtlsIdentitySpec,
+    ObservedJob, ObservedJobPod, ProjectedTokenSpec, WorkerLaunchContextV1, WorkerMtlsIdentitySpec,
     deterministic_job_name,
 };
 pub use observation::{

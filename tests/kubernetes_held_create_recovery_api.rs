@@ -66,7 +66,7 @@ async fn authenticated_worker_cannot_mutate_or_read_broker_recovery() {
     ));
     let worker = fixture::running_now(&store);
     let token = "public-worker-recovery-role-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let (credential_id, binding_revision) = fixture::bind(&store, &worker, token);
+    let _ = fixture::bind(&store, &worker, token);
     let gateway = GatewayState::for_tenants(
         vec![TenantGateway {
             tenant_id: "recovery-worker-role".into(),
@@ -95,8 +95,8 @@ async fn authenticated_worker_cannot_mutate_or_read_broker_recovery() {
     assert_eq!(store.head().unwrap(), before_canary);
 
     // This existing public route requires VerifiedWorker, then revalidates it
-    // in the real Store. An invalid credential cannot produce a successful
-    // inbox or its worker-attributed durable read event.
+    // in the real Store. An empty page discloses nothing and writes no
+    // worker-attributed read event (OPUS-192).
     let (status, body) = call(
         &router,
         "GET",
@@ -110,20 +110,14 @@ async fn authenticated_worker_cannot_mutate_or_read_broker_recovery() {
     assert_eq!(inbox.version, 1);
     assert!(inbox.items.is_empty());
     assert!(inbox.next_after.is_none());
-    assert_eq!(store.head().unwrap(), before_canary + 1);
+    assert_eq!(store.head().unwrap(), before_canary);
     let reads = store
         .events(&EventQuery {
             kind: Some("control.relay.read".into()),
             ..Default::default()
         })
         .unwrap();
-    assert_eq!(reads.len(), 1);
-    let actor = &reads[0].event.data["actor"];
-    assert_eq!(actor["credential_id"], credential_id);
-    assert_eq!(actor["binding_revision"], binding_revision);
-    assert_eq!(actor["endpoint"]["worker_id"], worker.worker_id);
-    assert_eq!(actor["endpoint"]["attempt_id"], worker.attempt.attempt_id);
-    assert_eq!(actor["endpoint"]["generation"], 1);
+    assert!(reads.is_empty());
 
     let create_id = Uuid::new_v4().to_string();
     let operation_id = Uuid::new_v4().to_string();

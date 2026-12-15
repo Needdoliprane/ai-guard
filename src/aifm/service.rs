@@ -49,6 +49,7 @@ use crate::{
         C12RelayRequestV1, DurableConnectPermitV1,
     },
     guard_v1::kill_switch::{KillSwitchCoordinator, KillSwitchRecord, KillSwitchScope},
+    persistent_session::kill_switch_record_matches_target,
     policy::{
         ActivePolicySnapshot, DEFAULT_POLICY_FRESHNESS_WINDOW_SECONDS, LivePolicyHandle,
         MAX_AIFM_POLICY_BYTES, Policy, canonical_policy_sha256,
@@ -58,8 +59,8 @@ use crate::{
         DeleteJobOutcome, JobLaunchSpec, JobResumeContextV1, KubernetesAuthorityV1,
         KubernetesCredentials, KubernetesError, KubernetesJobBackend, KubernetesJobError,
         MissionRequestPurpose, MissionResourceProfileV1, MissionRuntimeBackend, ObservedJob,
-        ObservedJobPod, ProjectedTokenSpec, RuntimeClassObservation, WorkerMtlsIdentitySpec,
-        deterministic_job_name, valid_dns_subdomain, valid_immutable_image,
+        ObservedJobPod, ProjectedTokenSpec, RuntimeClassObservation, WorkerLaunchContextV1,
+        WorkerMtlsIdentitySpec, deterministic_job_name, valid_dns_subdomain, valid_immutable_image,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -69,7 +70,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fmt,
     io::Read as _,
     path::{Path, PathBuf},
@@ -216,6 +217,7 @@ pub enum PersistentWorkspaceBackendConfigV1 {
         #[serde(default = "default_docker_program")]
         program: PathBuf,
         internal_network: String,
+        runtime: String,
         #[serde(default)]
         key_dir: Option<PathBuf>,
         #[serde(default)]
@@ -249,6 +251,7 @@ impl PersistentWorkspaceBackendConfigV1 {
             Self::Docker {
                 program,
                 internal_network,
+                runtime,
                 ..
             } => {
                 ensure!(
@@ -258,6 +261,10 @@ impl PersistentWorkspaceBackendConfigV1 {
                 ensure!(
                     !internal_network.trim().is_empty() && internal_network.len() <= 128,
                     "persistent_workspaces internal_network must be 1..=128 chars"
+                );
+                ensure!(
+                    crate::aifm::persistent_workspaces::is_sandboxed_docker_runtime(runtime),
+                    "persistent_workspaces docker runtime must be runsc or kata*"
                 );
             }
             Self::Kubernetes {
@@ -454,6 +461,11 @@ impl AifmConfigV1 {
         self.egress_policy.validate()?;
         if let Some(pw) = &self.persistent_workspaces {
             pw.validate()?;
+            // OPUS-033: a workspace UI is never served on the admin/OIDC origin.
+            ensure!(
+                self.ui_proxy_origin.is_some(),
+                "persistent_workspaces requires a dedicated ui_proxy_origin"
+            );
         }
         if let Some(origin) = &self.ui_proxy_origin {
             validate_ui_proxy_origin(origin)?;
@@ -464,6 +476,12 @@ impl AifmConfigV1 {
 
 pub(crate) fn validate_ui_proxy_origin(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
+    if let Some(suffix) =
+        trimmed.strip_prefix(crate::aifm::persistent_workspaces::UI_PROXY_WORKSPACE_ORIGIN_TEMPLATE)
+    {
+        validate_ui_proxy_origin(&format!("https://w-{}.{suffix}", Uuid::nil().simple()))?;
+        return Ok(trimmed.to_owned());
+    }
     let parsed = reqwest::Url::parse(trimmed)
         .map_err(|_| anyhow::anyhow!("invalid ui_proxy_origin: must be a valid http(s) origin"))?;
     ensure!(
@@ -705,25 +723,41 @@ pub struct AifmService {
     data_workspace_policy: std::sync::OnceLock<DataWorkspacePolicyConfigV1>,
     state_dir: PathBuf,
     persistent_workspace_backend: std::sync::OnceLock<Arc<dyn PersistentWorkspaceBackend>>,
-    workspace_transitions: Mutex<HashSet<Uuid>>,
+    workspace_transitions: Mutex<HashMap<Uuid, bool>>,
     workspace_ui_revocations: tokio::sync::broadcast::Sender<(Uuid, u64)>,
 }
 
 // Reserve the workspace ID before reading state. Never hold the mutex during runtime I/O.
+// The value records that a kill, which never reserves, asked meanwhile to remove the volume.
 struct WorkspaceTransition<'a> {
-    active: &'a Mutex<HashSet<Uuid>>,
+    active: &'a Mutex<HashMap<Uuid, bool>>,
     id: Uuid,
 }
 
 impl<'a> WorkspaceTransition<'a> {
-    fn reserve(active: &'a Mutex<HashSet<Uuid>>, id: Uuid) -> Result<Self, AifmServiceError> {
+    fn reserve(active: &'a Mutex<HashMap<Uuid, bool>>, id: Uuid) -> Result<Self, AifmServiceError> {
         let mut active_ids = active
             .lock()
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
-        if !active_ids.insert(id) {
+        if active_ids.contains_key(&id) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
+        active_ids.insert(id, false);
         Ok(Self { active, id })
+    }
+
+    fn request_volume_removal(active: &Mutex<HashMap<Uuid, bool>>, id: Uuid) {
+        if let Ok(mut active_ids) = active.lock()
+            && let Some(remove_volume) = active_ids.get_mut(&id)
+        {
+            *remove_volume = true;
+        }
+    }
+
+    fn volume_removal_requested(&self) -> bool {
+        self.active
+            .lock()
+            .is_ok_and(|active_ids| active_ids.get(&self.id) == Some(&true))
     }
 }
 
@@ -737,7 +771,7 @@ impl Drop for WorkspaceTransition<'_> {
 
 #[test]
 fn workspace_transitions_conflict_only_until_the_previous_action_finishes() {
-    let active = Mutex::new(HashSet::new());
+    let active = Mutex::new(HashMap::new());
     let id = Uuid::new_v4();
     let reserve = |workspace| WorkspaceTransition::reserve(&active, workspace);
     let first = reserve(id).unwrap();
@@ -831,6 +865,7 @@ impl AifmService {
                 PersistentWorkspaceBackendConfigV1::Docker {
                     program,
                     internal_network,
+                    runtime,
                     key_dir,
                     guard_creds_volume,
                 } => {
@@ -847,9 +882,11 @@ impl AifmService {
                         crate::aifm::persistent_workspaces::DockerPersistentWorkspaceBackend::new(
                             program,
                             internal_network,
+                            runtime,
                             keys,
                             guard_creds_volume,
-                        ),
+                        )
+                        .with_ui_proxy_origin(config.ui_proxy_origin.clone()),
                     )
                 }
                 PersistentWorkspaceBackendConfigV1::Kubernetes {
@@ -869,7 +906,8 @@ impl AifmService {
                         service_account_name,
                         runtime_class_name,
                         mtls_secret_name,
-                    ),
+                    )
+                    .with_ui_proxy_origin(config.ui_proxy_origin.clone()),
                 ),
             };
             service.attach_persistent_workspace_backend(pw_backend)?;
@@ -1076,7 +1114,7 @@ impl AifmService {
             data_workspace_policy: std::sync::OnceLock::new(),
             state_dir: state_dir.to_path_buf(),
             persistent_workspace_backend: std::sync::OnceLock::new(),
-            workspace_transitions: Mutex::new(HashSet::new()),
+            workspace_transitions: Mutex::new(HashMap::new()),
             workspace_ui_revocations: tokio::sync::broadcast::channel(256).0,
         });
 
@@ -1090,6 +1128,11 @@ impl AifmService {
         self.egress_policy
             .set(policy)
             .map_err(|_| anyhow::anyhow!("AIFM server egress policy already attached"))
+    }
+
+    fn worker_c12_origin(&self) -> Option<(String, u16)> {
+        let endpoint = self.egress_policy.get()?.c12_control_endpoint.as_ref()?;
+        Some((endpoint.host.clone(), endpoint.port))
     }
 
     /// Attach a dedicated isolated browser origin for `/ui-proxy/workspaces/*` (PISTE-GUARD-04).
@@ -1186,6 +1229,16 @@ impl AifmService {
     /// Return the configured dedicated `/ui-proxy/*` origin, if set.
     pub fn ui_proxy_origin(&self) -> Option<&str> {
         self.ui_proxy_origin.get().map(String::as_str)
+    }
+
+    /// Browser origin serving `workspace_id`'s UI: the fixed origin, or the per-workspace
+    /// origin derived from a `https://{workspace}.<suffix>` template (OPUS-033).
+    pub fn ui_proxy_origin_for(&self, workspace_id: Uuid) -> Option<String> {
+        let origin = self.ui_proxy_origin.get()?;
+        Some(crate::aifm::persistent_workspaces::derive_ui_proxy_origin(
+            origin,
+            workspace_id,
+        ))
     }
 
     /// Attach a durable or in-memory `WarmPoolManager` to this Mode 2 AIFM service
@@ -1451,7 +1504,7 @@ impl AifmService {
         if self.store.is_tenant_revoked(self.tenant_id)? {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
-        let _start = WorkspaceTransition::reserve(&self.workspace_transitions, workspace_id)?;
+        let start = WorkspaceTransition::reserve(&self.workspace_transitions, workspace_id)?;
         let Some((record, proxy_hmac_key)) = self.store.get_persistent_workspace_with_hmac_key(
             self.installation_id,
             self.tenant_id,
@@ -1481,8 +1534,14 @@ impl AifmService {
             &identity.credential_id,
             now,
         )?;
+        // Never leave a launched workload unregistered. A kill that ran meanwhile may have
+        // removed the volume this start recreated.
+        let destroy_launched = || {
+            let _ = backend.kill_workspace(&record, start.volume_removal_requested());
+        };
         let endpoint = backend
             .start_workspace(&record, &proxy_hmac_key)
+            .inspect_err(|_| destroy_launched())
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
         match self.store.mark_persistent_workspace_running(
             self.installation_id,
@@ -1494,8 +1553,7 @@ impl AifmService {
         ) {
             Ok(updated) => Ok(updated),
             Err(err) => {
-                // Fail-closed: never leave an unaudited/unregistered workload running!
-                let _ = backend.kill_workspace(&record, false);
+                destroy_launched();
                 Err(AifmServiceError::from(err))
             }
         }
@@ -1629,7 +1687,8 @@ impl AifmService {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o600));
         }
-        self.store
+        let (receipt, pruned) = self
+            .store
             .record_persistent_workspace_checkpoint(
                 self.installation_id,
                 self.tenant_id,
@@ -1640,7 +1699,14 @@ impl AifmService {
                 &identity.credential_id,
                 now,
             )
-            .map_err(AifmServiceError::from)
+            .map_err(|error| {
+                let _ = std::fs::remove_file(&out_path);
+                AifmServiceError::from(error)
+            })?;
+        for archive in pruned {
+            let _ = std::fs::remove_file(ckpt_dir.join(archive));
+        }
+        Ok(receipt)
     }
 
     pub fn issue_persistent_workspace_ui_ticket(
@@ -1701,6 +1767,11 @@ impl AifmService {
             &workspace_id.to_string(),
             &record.workload_name,
             None,
+        ) || workspace_ui_revoked(
+            kill_switch,
+            &tenant_str,
+            &record.owner_principal_id,
+            workspace_id,
         ) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
@@ -1716,6 +1787,10 @@ impl AifmService {
                 &identity.credential_id,
                 now,
             )
+            .map(|mut response| {
+                response.ui_origin = self.ui_proxy_origin_for(workspace_id);
+                response
+            })
             .map_err(AifmServiceError::from)
     }
 
@@ -1768,6 +1843,7 @@ impl AifmService {
         {
             return Err(UiProxyAccessError::Forbidden("data_workspace_revoked"));
         }
+        self.validate_persistent_workspace_ui_session(workspace_id, &raw_session, kill_switch)?;
         Ok((raw_session, session))
     }
 
@@ -1791,9 +1867,17 @@ impl AifmService {
                     .is_data_workspace_revoked(&tenant_str, dws_id)
                     .is_some()
             })
+            || workspace_ui_revoked(
+                kill_switch,
+                &tenant_str,
+                &session.owner_principal_id,
+                workspace_id,
+            )
         {
             return Err(UiProxyAccessError::Forbidden("kill_switch_revoked"));
         }
+        self.store
+            .touch_persistent_workspace_activity(&session, now)?;
         Ok(session)
     }
 
@@ -1871,6 +1955,11 @@ impl AifmService {
         )?;
         // Cover subscribers that arrived after the first signal but before durable revocation.
         let _ = self.workspace_ui_revocations.send((workspace_id, u64::MAX));
+        // After the durable request: a later start stops at `can_start_at`, and one already in
+        // flight removes the volume it recreated.
+        if remove_volume {
+            WorkspaceTransition::request_volume_removal(&self.workspace_transitions, workspace_id);
+        }
         // 3. Destroy container/Pod (and volume ONLY when remove_volume == true).
         //    If destruction fails, durable state stays non-`Killed` (retryable & idempotent).
         let volume_removed = stop::confirmed(
@@ -1888,6 +1977,13 @@ impl AifmService {
             remove_volume,
             now,
         )?;
+        let prefix = format!("ws-{workspace_id}-");
+        let archives = std::fs::read_dir(self.state_dir.join("persistent-workspace-checkpoints"));
+        for entry in archives.into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
         let ui_sessions_revoked = revoked_pre.saturating_add(revoked_post);
         Ok(PersistentWorkspaceDeleteResponseV1 {
             schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
@@ -2855,6 +2951,39 @@ impl AifmService {
             );
             return Err(AifmServiceError::new(AifmErrorCodeV1::SandboxNotQualified));
         }
+        // OPUS-031: no deployed component enforces permits, kill-switch WorkerEgress and
+        // anti-SSRF on worker-v2-web web egress. Refuse the profile until a mediator is wired.
+        if profile == MissionResourceProfileV1::WorkerV2Web {
+            let _ = self.store.record_refusal(
+                self.installation_id,
+                self.tenant_id,
+                &identity.credential_id,
+                "mission.refused.sandbox_not_qualified",
+                &json!({
+                    "operation_id": operation_id,
+                    "profile": profile_name,
+                    "reason": "web_egress_mediator_unavailable",
+                }),
+                self.clock.now_unix(),
+            );
+            return Err(AifmServiceError::new(AifmErrorCodeV1::SandboxNotQualified));
+        }
+        // OPUS-027: worker-v2* requires the authoritative C12 origin to emit AIGUARD_C12_BASE_URL.
+        if profile.is_worker_v2() && self.worker_c12_origin().is_none() {
+            let _ = self.store.record_refusal(
+                self.installation_id,
+                self.tenant_id,
+                &identity.credential_id,
+                "mission.refused.sandbox_not_qualified",
+                &json!({
+                    "operation_id": operation_id,
+                    "profile": profile_name,
+                    "reason": "missing_c12_control_endpoint",
+                }),
+                self.clock.now_unix(),
+            );
+            return Err(AifmServiceError::new(AifmErrorCodeV1::SandboxNotQualified));
+        }
         if profile.requires_worker_projected_token()
             && ProjectedTokenSpec::is_forbidden_k8s_api_audience_str(&self.projected_token_audience)
         {
@@ -3069,6 +3198,20 @@ impl AifmService {
             _ => None,
         };
 
+        let worker_launch = match profile.is_worker_v2() {
+            false => None,
+            true => {
+                let (host, port) = self
+                    .worker_c12_origin()
+                    .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::SandboxNotQualified))?;
+                Some(WorkerLaunchContextV1::from_c12_endpoint(
+                    &host,
+                    port,
+                    &reserved.request.mission.policy_digest,
+                ))
+            }
+        };
+
         let spec = JobLaunchSpec {
             cluster_id: self.backend.cluster_id().to_owned(),
             namespace: self.backend.namespace().to_owned(),
@@ -3090,6 +3233,7 @@ impl AifmService {
             resume_context,
             data_workspace_id: reserved.data_workspace_id,
             data_workspace_slug: reserved.data_workspace_slug.clone(),
+            worker_launch,
         };
 
         // Pre-dispatch revocation/cancellation guard: abort without creating a K8s Job
@@ -4023,9 +4167,13 @@ impl AifmService {
             _ => return,
         };
         if let Err(err) = res {
-            eprintln!(
-                "warm-pool pod termination failed on live kill-switch callback for tenant={} revocation_id={}",
-                self.tenant_id, record.revocation_id
+            crate::observability::gateway_warn_with(
+                &format!(
+                    "warm-pool pod termination failed on live kill-switch callback for tenant={} revocation_id={}",
+                    self.tenant_id, record.revocation_id
+                ),
+                Some(&my_tenant),
+                record.scope.data_workspace_id(),
             );
             let _ = self.store.record_refusal(
                 self.installation_id,
@@ -4060,9 +4208,14 @@ impl AifmService {
             )
         {
             warm_pool_term_failed = true;
-            eprintln!(
-                "warm-pool pod termination failed during mission kill-switch for tenant={} mission_id={} revocation_id={}",
-                self.tenant_id, mission_id, revocation_id
+            let tenant_str = self.tenant_id.to_string();
+            crate::observability::gateway_warn_with(
+                &format!(
+                    "warm-pool pod termination failed during mission kill-switch for tenant={} mission_id={} revocation_id={}",
+                    self.tenant_id, mission_id, revocation_id
+                ),
+                Some(&tenant_str),
+                None,
             );
             let _ = self.store.record_refusal(
                 self.installation_id,
@@ -4111,9 +4264,14 @@ impl AifmService {
                 wp.terminate_pods_for_tenant(self.tenant_id, now.saturating_mul(1_000).max(1))
         {
             warm_pool_term_failed = true;
-            eprintln!(
-                "warm-pool pod termination failed during tenant kill-switch for tenant={} revocation_id={}",
-                self.tenant_id, revocation_id
+            let tenant_str = self.tenant_id.to_string();
+            crate::observability::gateway_warn_with(
+                &format!(
+                    "warm-pool pod termination failed during tenant kill-switch for tenant={} revocation_id={}",
+                    self.tenant_id, revocation_id
+                ),
+                Some(&tenant_str),
+                None,
             );
             let _ = self.store.record_refusal(
                 self.installation_id,
@@ -5809,6 +5967,22 @@ fn write_canonical_json(value: &Value, output: &mut Vec<u8>) -> Result<()> {
         scalar => serde_json::to_writer(&mut *output, scalar)?,
     }
     Ok(())
+}
+
+/// GuardPort revocations end a workspace UI session under the persistent-session rules.
+pub(crate) fn kill_switch_revokes_workspace_ui(
+    record: &KillSwitchRecord,
+    tenant: &str,
+    owner: &str,
+    ws: Uuid,
+) -> bool {
+    kill_switch_record_matches_target(record, tenant, owner, Some(ws), Some(ws), None)
+}
+
+fn workspace_ui_revoked(ks: &KillSwitchCoordinator, tenant: &str, owner: &str, ws: Uuid) -> bool {
+    ks.active_records(Some(tenant))
+        .iter()
+        .any(|record| kill_switch_revokes_workspace_ui(record, tenant, owner, ws))
 }
 
 #[cfg(test)]

@@ -430,6 +430,19 @@ async fn published_worker_lane_delivers_large_inbox_and_preserves_tenant_audit_c
         .unwrap();
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
     assert_eq!(a.head().unwrap(), head);
+    // OPUS-192 C3: queue one undisclosed message before exhausting capacity so
+    // the post-exhaustion inbox read still requires a mandatory disclosure receipt
+    // and fails closed with 429 (re-reading already-disclosed pages writes no
+    // duplicate receipt).
+    let pending = send(&grant, "undisclosed before capacity exhaustion");
+    let response = http
+        .post(&url)
+        .bearer_auth(&token1)
+        .json(&pending)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
     let mut exhausted = false;
     for _ in 0..512 {
         if a.append(agentsandbox::model::Event::new(

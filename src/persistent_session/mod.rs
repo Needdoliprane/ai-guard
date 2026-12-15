@@ -1695,9 +1695,13 @@ impl PersistentSessionManager {
         // Persist revocation scope durably; on SQLite outage, queue durable catch-up debt
         // (never silently dropping a scope revocation when candidates is empty).
         if let Err(err) = self.store.record_durable_revocation(record) {
-            eprintln!(
-                "persistent_session: durable revocation persist failed for `{}` (queued for catch-up): {err}",
-                record.revocation_id
+            crate::observability::gateway_warn_with(
+                &format!(
+                    "persistent_session: durable revocation persist failed for `{}` (queued for catch-up): {err}",
+                    record.revocation_id
+                ),
+                Some(tenant_id),
+                record.scope.data_workspace_id(),
             );
             if let Ok(mut debt) = self.scope_revocation_debt.lock()
                 && !debt
@@ -1745,9 +1749,13 @@ impl PersistentSessionManager {
             ) {
                 Ok(_) => revoked_ids.push(session.session_id),
                 Err(err) => {
-                    eprintln!(
-                        "persistent_session: kill-switch failed to destroy session {}: {err}",
-                        session.session_id
+                    crate::observability::gateway_warn_with(
+                        &format!(
+                            "persistent_session: kill-switch failed to destroy session {}: {err}",
+                            session.session_id
+                        ),
+                        Some(&session.tenant_id),
+                        record.scope.data_workspace_id(),
                     );
                     if first_err.is_none() {
                         first_err = Some(err);
@@ -1779,9 +1787,13 @@ impl PersistentSessionManager {
             match self.handle_kill_switch_record(record, remove_workspace_volume) {
                 Ok(ids) => killed.extend(ids),
                 Err(err) => {
-                    eprintln!(
-                        "persistent_session: reconciliation failed for revocation `{}`: {err}",
-                        record.revocation_id
+                    crate::observability::gateway_warn_with(
+                        &format!(
+                            "persistent_session: reconciliation failed for revocation `{}`: {err}",
+                            record.revocation_id
+                        ),
+                        Some(record.scope.tenant_id()),
+                        record.scope.data_workspace_id(),
                     );
                     if first_err.is_none() {
                         first_err = Some(err);
@@ -1828,14 +1840,14 @@ impl PersistentSessionManager {
                 {
                     Ok(Ok(_)) => {}
                     Ok(Err(err)) => {
-                        eprintln!(
+                        crate::observability::gateway_warn(&format!(
                             "persistent_session: startup kill-switch reconciliation error (will retry): {err}"
-                        );
+                        ));
                     }
                     Err(join_err) => {
-                        eprintln!(
+                        crate::observability::gateway_error(&format!(
                             "persistent_session: startup reconciliation task panicked: {join_err}"
-                        );
+                        ));
                     }
                 }
             }
@@ -1877,24 +1889,32 @@ impl PersistentSessionManager {
                                 match outcome {
                                     Ok(Ok(_)) => {}
                                     Ok(Err(err)) => {
-                                        eprintln!(
-                                            "persistent_session: kill-switch `{}` failed after retries (queued for reconcile): {err}",
-                                            record.revocation_id
+                                        crate::observability::gateway_warn_with(
+                                            &format!(
+                                                "persistent_session: kill-switch `{}` failed after retries (queued for reconcile): {err}",
+                                                record.revocation_id
+                                            ),
+                                            Some(record.scope.tenant_id()),
+                                            record.scope.data_workspace_id(),
                                         );
                                         pending_retries.push(record);
                                     }
                                     Err(join_err) => {
-                                        eprintln!(
-                                            "persistent_session: kill-switch handler task panicked: {join_err}"
+                                        crate::observability::gateway_error_with(
+                                            &format!(
+                                                "persistent_session: kill-switch handler task panicked: {join_err}"
+                                            ),
+                                            Some(record.scope.tenant_id()),
+                                            record.scope.data_workspace_id(),
                                         );
                                         pending_retries.push(record);
                                     }
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                                eprintln!(
+                                crate::observability::gateway_warn(&format!(
                                     "persistent_session: kill-switch broadcast lagged by {skipped} events; forcing immediate durable reconciliation"
-                                );
+                                ));
                                 let mgr = Arc::clone(&manager);
                                 let src = Arc::clone(&revocation_source);
                                 let remove_vol = config.remove_workspace_volume;
@@ -1905,14 +1925,14 @@ impl PersistentSessionManager {
                                 {
                                     Ok(Ok(_)) => {}
                                     Ok(Err(err)) => {
-                                        eprintln!(
+                                        crate::observability::gateway_warn(&format!(
                                             "persistent_session: lag-triggered reconciliation error (will retry): {err}"
-                                        );
+                                        ));
                                     }
                                     Err(join_err) => {
-                                        eprintln!(
+                                        crate::observability::gateway_error(&format!(
                                             "persistent_session: lag-triggered reconciliation task panicked: {join_err}"
-                                        );
+                                        ));
                                     }
                                 }
                             }
@@ -1938,22 +1958,26 @@ impl PersistentSessionManager {
                             let mut failed = Vec::new();
                             for rec in retries {
                                 if let Err(err) = mgr.handle_kill_switch_record(&rec, remove_vol) {
-                                    eprintln!(
-                                        "persistent_session: retry failed for `{}`: {err}",
-                                        rec.revocation_id
+                                    crate::observability::gateway_warn_with(
+                                        &format!(
+                                            "persistent_session: retry failed for `{}`: {err}",
+                                            rec.revocation_id
+                                        ),
+                                        Some(rec.scope.tenant_id()),
+                                        rec.scope.data_workspace_id(),
                                     );
                                     failed.push(rec);
                                 }
                             }
                             if let Err(err) = mgr.reconcile_against_revocation_source(src.as_ref(), remove_vol) {
-                                eprintln!(
+                                crate::observability::gateway_warn(&format!(
                                     "persistent_session: periodic kill-switch reconciliation error: {err}"
-                                );
+                                ));
                             }
                             if let Err(err) = mgr.drain_audit_catchup() {
-                                eprintln!(
+                                crate::observability::gateway_warn(&format!(
                                     "persistent_session: audit catch-up drain error: {err}"
-                                );
+                                ));
                             }
                             failed
                         })
@@ -3218,5 +3242,89 @@ mod tests {
             "workspace volume must also be cleaned up when aborted mid-launch"
         );
         assert_eq!(inner.removed_containers.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn opus_113_kill_switch_destroy_failure_is_canonical_ndjson_warn() {
+        let capture = crate::observability::LogCaptureGuard::install();
+        let dir = tempfile::tempdir().unwrap();
+        let rt = Arc::new(FakeContainerRuntime::default());
+        let mgr = PersistentSessionManager::open_with_config(
+            dir.path(),
+            Arc::clone(&rt) as _,
+            PersistentSessionManagerConfig {
+                max_removal_retries: 1,
+                removal_retry_backoff: Duration::from_millis(1),
+                ..PersistentSessionManagerConfig::default()
+            },
+        )
+        .unwrap();
+        let now = 1_700_000_000_000i64;
+        let rec = mgr
+            .create_session(base_req("tenant-a", "user:alice", None), now)
+            .unwrap();
+        *rt.fail_remove.lock().unwrap() = true;
+        let ks_rec = KillSwitchRecord {
+            revocation_id: format!("rev-opus-113-{}", Uuid::new_v4()),
+            scope: KillSwitchScope::Tenant {
+                tenant_id: "tenant-a".into(),
+            },
+            reason: "emergency_stop".into(),
+            actor_id: "user:secops".into(),
+            revoked_at_ms: now + 10,
+        };
+        assert!(mgr.handle_kill_switch_record(&ks_rec, false).is_err());
+
+        let session_id = rec.session_id.to_string();
+        let line = capture
+            .snapshot()
+            .into_iter()
+            .find(|line| line.contains(&session_id))
+            .expect(
+                "OPUS-113: kill-switch destroy failure must be a canonical NDJSON line, not raw stderr text",
+            );
+        let event: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(event["level"], "warn");
+        assert_eq!(event["service"], crate::observability::SERVICE_GATEWAY);
+        assert_eq!(event["tenant_id"], "tenant-a");
+        assert!(
+            event["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("kill-switch failed to destroy session"))
+        );
+
+        // Also verify structured `tenant_id` + `data_workspace_id` emission on a
+        // DataWorkspace-scoped kill-switch whose durable store write fails.
+        drop(dir);
+        let dws_id = Uuid::new_v4();
+        let dws_rev_id = format!("rev-opus-113-dws-{}", Uuid::new_v4());
+        let dws_rec = KillSwitchRecord {
+            revocation_id: dws_rev_id.clone(),
+            scope: KillSwitchScope::DataWorkspace {
+                tenant_id: "tenant-dws".into(),
+                data_workspace_id: dws_id,
+            },
+            reason: "workspace_quarantine".into(),
+            actor_id: "user:secops".into(),
+            revoked_at_ms: now + 20,
+        };
+        let _ = mgr.handle_kill_switch_record(&dws_rec, false);
+        let dws_line = capture
+            .snapshot()
+            .into_iter()
+            .find(|line| line.contains(&dws_rev_id))
+            .expect(
+                "OPUS-113: data_workspace durable revocation persist failure must be canonical NDJSON",
+            );
+        let dws_event: serde_json::Value = serde_json::from_str(&dws_line).unwrap();
+        assert_eq!(dws_event["level"], "warn");
+        assert_eq!(dws_event["service"], crate::observability::SERVICE_GATEWAY);
+        assert_eq!(dws_event["tenant_id"], "tenant-dws");
+        assert_eq!(dws_event["data_workspace_id"], dws_id.to_string());
+        assert!(
+            dws_event["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("durable revocation persist failed"))
+        );
     }
 }

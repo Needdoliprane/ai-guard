@@ -794,7 +794,9 @@ async fn operate(
             work.charge_write_quota()?;
             let result = work
                 .run(move |store, access, window, facts, broker| {
-                    store.owned_relay_grant(access, window, facts, broker, &input)
+                    with_oidc_admits(oidc.as_deref(), |check| {
+                        store.owned_relay_grant(access, window, facts, broker, &input, check)
+                    })
                 })
                 .await?;
             published(route, &result)

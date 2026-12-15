@@ -3,3 +3,4 @@ kind: Component
 resources:
   - rbac.yaml
   - networkpolicy.yaml
+  - ingress.yaml

@@ -59,6 +59,15 @@ impl KillSwitchScope {
             | Self::WorkerEgress { tenant_id, .. } => tenant_id,
         }
     }
+
+    pub fn data_workspace_id(&self) -> Option<Uuid> {
+        match self {
+            Self::DataWorkspace {
+                data_workspace_id, ..
+            } => Some(*data_workspace_id),
+            _ => None,
+        }
+    }
 }
 
 /// Immutable kill-switch activation record.

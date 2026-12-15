@@ -257,6 +257,8 @@ identifiant d'opération pour le même message métier serait un second message.
 ## Diagnostiquer
 
 > **Périmètre V1 :** En V1 native (`--human-source-mode owned_sources`), les jetons partagés `runner` et `viewer` sont supprimés et l'ancienne route `GET /api/v1/relay/retention` renvoie `503 identity_unavailable`. Le contrat ci-dessous documente le schéma historique de la charge utile de diagnostic de rétention.
+>
+> Un broker owned lit le même schéma sur `GET /api/v1/owned/brokers/relay-retention` (au plus 32 lignes par liste). Chaque chiffre, bloc `tenant` compris, ne porte que sur les corps dont les workers source et destination sont tous deux attribués à ce broker ; `tenant.limit` reste le plafond de la politique du tenant.
 
 Historiquement, `GET /api/v1/relay/retention?limit=32` rendait l'état de rétention du tenant authentifié à son credential runner ou viewer (une preuve worker était refusée en 401 ; le seul paramètre de requête était `limit`, de 1 à 100, défaut 32). Sa forme JSON était :
 

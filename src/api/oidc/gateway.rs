@@ -346,9 +346,19 @@ enum AnonymousChannel {
 
 fn anonymous_caller_bucket(request: &Request) -> [u8; 16] {
     let mut hasher = Sha256::new();
-    if let Some(axum::extract::ConnectInfo(addr)) = request
+    let relayed = request
         .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .get::<crate::api::TrustedRelayClientKey>()
+        .and_then(|_| crate::api::relay_client_key(request.headers()));
+    if let Some(key) = relayed {
+        // Behind ingress -> dashboard every browser shares the dashboard Pod
+        // as TCP peer; the trusted relay names the client instead (OPUS-028).
+        hasher.update(b"oidc-anon-relay-v1:");
+        hasher.update(key.as_bytes());
+    } else if let Some(axum::extract::ConnectInfo(addr)) =
+        request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
     {
         hasher.update(b"oidc-anon-ip-v1:");
         match addr.ip() {
@@ -617,7 +627,12 @@ fn pending_new_sessions(registry: &Registry) -> usize {
 /// most-occupied bucket so noisy callers cannot displace low-volume logins.
 /// Authenticated refreshes, in-flight exchanges, completed deliveries and
 /// admitted sessions remain strictly immune from anonymous eviction.
-fn evict_unverified_in_channel(registry: &mut Registry, channel: AnonymousChannel) -> bool {
+fn evict_unverified_in_channel(
+    registry: &mut Registry,
+    channel: AnonymousChannel,
+    only: Option<[u8; 16]>,
+) -> bool {
+    let in_scope = |bucket: [u8; 16]| only.is_none_or(|only| only == bucket);
     let mut counts: HashMap<[u8; 16], usize> = HashMap::new();
     match channel {
         AnonymousChannel::Web => {
@@ -627,6 +642,7 @@ fn evict_unverified_in_channel(registry: &mut Registry, channel: AnonymousChanne
             let target = registry
                 .transactions
                 .iter()
+                .filter(|(_, entry)| in_scope(entry.caller_bucket))
                 .min_by_key(|(_, entry)| {
                     let occupancy = counts.get(&entry.caller_bucket).copied().unwrap_or(0);
                     (
@@ -650,6 +666,7 @@ fn evict_unverified_in_channel(registry: &mut Registry, channel: AnonymousChanne
                 .native
                 .iter()
                 .filter(|(_, entry)| entry.previous.is_none() && entry.intention.is_none())
+                .filter(|(_, entry)| in_scope(entry.caller_bucket))
                 .min_by_key(|(_, entry)| {
                     let occupancy = counts.get(&entry.caller_bucket).copied().unwrap_or(0);
                     (
@@ -670,11 +687,10 @@ fn reserve_anonymous(
     channel: AnonymousChannel,
     bucket: [u8; 16],
 ) -> ApiResult<u64> {
-    // Reject noisy caller buckets with 429 before allowing them to churn or
-    // displace legitimate users' pending logins.
-    if bucket_channel_count(registry, channel, bucket) >= ANONYMOUS_BUCKET_SLOTS {
-        return Err(capacity());
-    }
+    // A saturated caller bucket recycles its own oldest unverified start: a
+    // 429 here would lock out every browser behind one relay peer for
+    // pkce_ttl (OPUS-028). Other buckets are never displaced by this path.
+    let recycle_own = bucket_channel_count(registry, channel, bucket) >= ANONYMOUS_BUCKET_SLOTS;
     let anonymous = anonymous_slots(registry);
     let in_channel = channel_slots(registry, channel);
     let cap = channel_cap(channel);
@@ -700,8 +716,11 @@ fn reserve_anonymous(
         .next_anonymous_order
         .checked_add(1)
         .ok_or_else(audit_unavailable)?;
-    for _ in 0..needed {
-        if !evict_unverified_in_channel(registry, channel) {
+    if recycle_own && !evict_unverified_in_channel(registry, channel, Some(bucket)) {
+        return Err(capacity());
+    }
+    for _ in 0..needed.saturating_sub(usize::from(recycle_own)) {
+        if !evict_unverified_in_channel(registry, channel, None) {
             return Err(capacity());
         }
     }
@@ -4070,13 +4089,13 @@ pub(super) fn settle_owned_close_debt(
     }
 }
 
-/// Retire at most `SETTLE_LIMIT` admitted owned sessions in `scope` that are
-/// no longer fresh (token expiry, absolute age or idle bound): their access
-/// and contexts end and each one is owed its Expired close, which the caller
-/// then settles. An admission sweeps only the sessions charged to its own
-/// tenants. There is no other owned reap: expiry is made durable lazily, by
-/// the next owned admission of the tenant, the next logout, or a startup.
-/// Memory only.
+/// Retire at most `SETTLE_LIMIT` admitted owned sessions in `scope`, web or
+/// native alike, that are no longer fresh (token expiry, absolute age or idle
+/// bound): their access and contexts end and each one is owed its Expired
+/// close, which the caller then settles. An admission sweeps only the
+/// sessions charged to its own tenants. There is no other owned reap: expiry
+/// is made durable lazily, by the next owned admission of the tenant, the
+/// next logout, or a startup. Memory only.
 fn sweep_expired_owned(state: &GatewayState, oidc: &OidcGateway, scope: &SettleScope<'_>) {
     let retired: Vec<OidcHumanProof> = {
         let mut registry = oidc
@@ -4088,8 +4107,7 @@ fn sweep_expired_owned(state: &GatewayState, oidc: &OidcGateway, scope: &SettleS
             .sessions
             .iter()
             .filter(|(_, session)| {
-                session.binding.kind == SessionKind::NativeCli
-                    && !session.rotating
+                !session.rotating
                     && session.pending_refresh.is_none()
                     && !session_fresh(session)
                     && in_scope(keys.as_deref(), session.capacity_tenant)

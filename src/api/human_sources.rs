@@ -1550,6 +1550,19 @@ impl OwnedHumanGateway {
         self.check()
     }
 
+    /// Pre-body readiness check for an owned SQLite business writer (such as
+    /// GuardPort approval decisions that commit under `StoreOperationClass::Business`):
+    /// verifies gateway health, read-epoch availability (with bounded retry behind
+    /// active identity-authority writers), and live discovery generation without
+    /// acquiring an exclusive write epoch or starving concurrent UI reads with `GateBusy`.
+    pub(super) fn verify_business_writer_generation(
+        &self,
+        index: usize,
+        store: &Store,
+    ) -> ApiResult<()> {
+        self.read_for_writer(index, store, |_| Ok(()))
+    }
+
     #[cfg(test)]
     pub(super) fn force_stale_generation_for_test(&self, index: usize) {
         if let Some(slot) = self.discovery_generations.get(index) {
@@ -1621,6 +1634,58 @@ impl OwnedHumanGateway {
         epoch.validate_source(source).map_err(|_| unavailable())?;
         self.check()?;
         Ok(receipt)
+    }
+
+    /// Test-only: apply one identity mutation under the live exclusive write epoch
+    /// and advance `discovery_generation` atomically without invalidating `SupervisionLease`.
+    #[cfg(test)]
+    pub(in crate::api) fn mutate_identity_for_test(
+        &self,
+        index: usize,
+        store: &Store,
+        principal: &crate::identity::PrincipalRefV1,
+        edit: impl FnOnce(&mut crate::identity::MembershipV1),
+    ) -> ApiResult<()> {
+        self.check()?;
+        let source = self.sources.get(index).ok_or_else(unavailable)?;
+        let generation = self
+            .discovery_generations
+            .get(index)
+            .ok_or_else(unavailable)?;
+        let epoch = writer_epoch(&self.owner).map_err(epoch_failure)?;
+        self.check()?;
+        epoch.validate_source(source).map_err(|_| unavailable())?;
+        let access = HumanSourceAccess::write(&epoch, source).map_err(|_| unavailable())?;
+        let membership = store
+            .identity_memberships_scoped(&access, principal)
+            .map_err(human::store_failure)?
+            .into_iter()
+            .next()
+            .ok_or_else(unavailable)?;
+        let mut changed = membership.clone();
+        changed.revision += 1;
+        edit(&mut changed);
+        let mutation = crate::identity::IdentityMutationV1 {
+            version: 1,
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            actor: crate::identity::PrincipalRefV1::trusted_control(
+                source.descriptor().installation_id,
+                crate::identity::TrustedControlComponentV1::Installer,
+            ),
+            change: crate::identity::IdentityChangeV1::Membership {
+                expected_revision: membership.revision,
+                membership: changed,
+            },
+        };
+        store
+            .mutate_identity_scoped(&epoch, source, &mutation)
+            .map_err(human::store_failure)?;
+        let next = store
+            .modern_discovery_generation(&access)
+            .map_err(human::store_failure)?;
+        generation.store(Arc::new(next));
+        epoch.validate_source(source).map_err(|_| unavailable())?;
+        self.check()
     }
 
     #[cfg(test)]
