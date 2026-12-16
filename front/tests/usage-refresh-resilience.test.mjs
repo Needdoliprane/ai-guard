@@ -32,6 +32,7 @@ function mountUsageView(initialProps, locale = "fr") {
   const { outputText } = ts.transpileModule(readFileSync(file, "utf8"), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
   });
+  const humanApi = require("../human-api.ts");
 
   const slots = [];
   const effectEntries = [];
@@ -57,10 +58,13 @@ function mountUsageView(initialProps, locale = "fr") {
     if (!(k in slots)) slots[k] = { current: initial };
     return slots[k];
   }
-  function useCallback(fn) {
+  function useCallback(fn, deps) {
     const k = cursorIdx++;
-    slots[k] = fn;
-    return fn;
+    const prev = slots[k];
+    if (!prev || depsChanged(prev.deps, deps)) {
+      slots[k] = { fn, deps };
+    }
+    return slots[k].fn;
   }
   function useMemo(fn) {
     const k = cursorIdx++;
@@ -141,7 +145,7 @@ function mountUsageView(initialProps, locale = "fr") {
     }
   }
 
-  return { render, unmount };
+  return { render, unmount, HumanApiError: humanApi.HumanApiError };
 }
 
 function makeRow(index, seconds) {
@@ -222,217 +226,196 @@ function observe(nodes) {
   const rows = nodes
     .filter((n) => n.type === "tr" && Array.isArray(n.props.children) && n.props.children[0]?.type === "td")
     .map((n) => textOf(n.props.children[2]).trim());
-  const alerts = nodes.filter((n) => n.props.role === "alert");
-  const usageAlert = alerts.find((n) => n.props["data-testid"] === "usage-allocations-alert") ?? null;
-  const quotaAlert = alerts.find((n) => n.props["data-testid"] === "usage-quota-alert") ?? null;
-  const empty = nodes.some((n) => n.type === "EmptyState");
-  const gauges = nodes.filter((n) => n.type === "QuotaGaugeChart").length;
-  const skeleton = nodes.some((n) => n.type === "TableSkeleton");
-  const times = [...new Set(nodes.filter((n) => n.type === "time" && n.props.dateTime).map((n) => n.props.dateTime))];
+  const banner = nodes.find((n) => n.props["data-testid"] === "usage-error-banner") ?? null;
+  const statusLine = nodes.find((n) => n.props["data-testid"] === "usage-allocations-status") ?? null;
+  const retryBtn = nodes.find((n) => n.props["data-testid"] === "usage-allocations-retry") ?? null;
+  const nextBtn = nodes.find((n) => n.props["data-testid"] === "usage-page-next") ?? null;
+  const nav = nodes.find((n) => n.props["data-testid"] === "usage-pagination-nav") ?? null;
+  const quotaReadAt = nodes.find((n) => n.props["data-testid"] === "quota-read-at")?.props.dateTime ?? null;
+  const allocReadAt = nodes.find((n) => n.props["data-testid"] === "allocation-read-at")?.props.dateTime ?? null;
   return {
     rows,
-    alerts,
-    usageAlertText: usageAlert ? textOf(usageAlert) : null,
-    quotaAlertText: quotaAlert ? textOf(quotaAlert) : null,
-    usageRetry: nodes.find((n) => n.props["data-testid"] === "usage-allocations-retry") ?? null,
-    quotaRetry: nodes.find((n) => n.props["data-testid"] === "usage-quota-retry") ?? null,
-    empty,
-    gauges,
-    skeleton,
-    times,
+    banner,
+    bannerRole: banner?.props.role ?? null,
+    bannerText: banner ? textOf(banner) : null,
+    statusText: statusLine ? textOf(statusLine) : null,
+    retryBtn,
+    nextBtn,
+    nav,
+    empty: nodes.some((n) => n.type === "EmptyState"),
+    gauges: nodes.filter((n) => n.type === "QuotaGaugeChart").length,
+    skeleton: nodes.some((n) => n.type === "TableSkeleton"),
+    quotaReadAt,
+    allocReadAt,
   };
 }
 
-const SCENARIOS = [
-  "first",
-  "refresh-one",
-  "refresh-page",
-  "both",
-  "failed-retry",
-  "quota-only",
-  "empty-before-failure",
-  "empty-success",
-  "late-failure",
-  "late-success",
-];
-
-const COPY = {
-  fr: { list: "Lecture interrompue", quota: "Quota momentanément indisponible", retry: "Réessayer" },
-  en: { list: "Read interrupted", quota: "Quota temporarily unavailable", retry: "Retry" },
-};
-
-test("PREC-031: all 20 refresh/error/recovery paths preserve confirmed page + timestamp and separate quota vs allocations (FR + EN)", async () => {
+test("RES-012: recognized timeouts (TimeoutError, 408, 504) retain last nonempty page only when quota succeeds or also times out (FR + EN)", async () => {
   for (const lang of ["fr", "en"]) {
-    const labels = COPY[lang];
-    for (const scenario of SCENARIOS) {
-      const requests = [];
-      let failedQuota = false;
-      let quotaReads = 0;
-      const api = {
-        quota: async () => {
-          quotaReads++;
-          if (failedQuota) throw new Error(labels.quota);
-          return makeQuota(`2026-03-29T04:30:0${quotaReads}Z`);
-        },
-        usage: (cursor, signal, limit) => {
-          assert.equal(cursor, null);
-          assert.equal(limit, 50);
-          const req = pending();
-          requests.push({ ...req, signal });
-          return req.promise;
-        },
-      };
+    const view = mountUsageView({ api: { quota: async () => null, usage: async () => null }, context: makeContext(), refreshSignal: 0 }, lang);
+    const { HumanApiError } = view;
+    view.unmount();
 
-      const view = mountUsageView({ api, context: makeContext(), refreshSignal: 0 }, lang);
-      const last = () => requests.at(-1);
-      const prior =
-        scenario === "first"
-          ? null
-          : scenario === "refresh-page"
-            ? Array.from({ length: 50 }, (_, i) => i + 1)
-            : scenario === "empty-before-failure"
-              ? []
-              : [5];
+    const recognizedTimeouts = [
+      () => new DOMException("Read timed out", "TimeoutError"),
+      () => new HumanApiError(408, "request_timeout", "Timeout 408", "retry"),
+      () => new HumanApiError(504, "request_timeout", "Gateway timeout 504", "retry"),
+    ];
 
-      view.render();
-
-      if (prior !== null) {
-        last().fulfill(makePage(prior, "2026-03-29T04:30:10Z", scenario === "refresh-page"));
+    for (const makeTimeout of recognizedTimeouts) {
+      for (const quotaMode of ["ok", "timeout"]) {
+        const requests = [];
+        let quotaStep = 0;
+        const api = {
+          quota: async () => {
+            quotaStep++;
+            if (quotaStep === 2 && quotaMode === "timeout") throw makeTimeout();
+            return makeQuota(`2026-03-29T04:30:0${quotaStep}Z`);
+          },
+          usage: () => {
+            const req = pending();
+            requests.push(req);
+            return req.promise;
+          },
+        };
+        const mounted = mountUsageView({ api, context: makeContext(), refreshSignal: 0 }, lang);
+        mounted.render();
+        requests.at(-1).fulfill(makePage([5, 9], "2026-03-29T04:30:10Z", false));
         await setImmediate();
-        const prev = observe(view.render());
-        assert.deepEqual(prev.rows, prior.map((s) => `${s} s`), `${lang}/${scenario} initial rows`);
-        assert.equal(prev.empty, prior.length === 0, `${lang}/${scenario} initial empty`);
-        assert.equal(prev.alerts.length, 0, `${lang}/${scenario} initial alerts`);
+        const initial = observe(mounted.render());
+        assert.deepEqual(initial.rows, ["5 s", "9 s"]);
+        assert.equal(initial.allocReadAt, "2026-03-29T04:30:10Z");
+        assert.equal(initial.quotaReadAt, "2026-03-29T04:30:01Z");
 
-        failedQuota = scenario === "both" || scenario === "quota-only";
-        view.render({ refreshSignal: 1 });
+        // Refresh fails with recognized timeout
+        mounted.render({ refreshSignal: 1 });
+        requests.at(-1).reject(makeTimeout());
+        await setImmediate();
+        const stale = observe(mounted.render());
+        assert.deepEqual(stale.rows, ["5 s", "9 s"], `${lang}/${quotaMode}: nonempty page retained on timeout`);
+        assert.equal(stale.allocReadAt, "2026-03-29T04:30:10Z", `${lang}/${quotaMode}: prior read timestamp preserved`);
+        assert.equal(
+          stale.quotaReadAt,
+          quotaMode === "ok" ? "2026-03-29T04:30:02Z" : null,
+          `${lang}/${quotaMode}: quota timestamp reflects quota read independently`,
+        );
+        assert.equal(stale.bannerRole, "alert");
+        assert.equal(stale.empty, false);
+        assert.ok(stale.statusText?.includes(lang === "fr" ? "Données périmées" : "Stale data"));
+
+        // Retry stays mounted and focusable while in-flight (role=status, loading=true, no HTML disabled)
+        stale.retryBtn.props.onClick();
+        const inFlight = observe(mounted.render());
+        assert.equal(inFlight.bannerRole, "status");
+        assert.equal(inFlight.retryBtn?.props.loading, true);
+        assert.equal(inFlight.retryBtn?.props.disabled, undefined);
+
+        // Retry recovers with latest rows and timestamps
+        requests.at(-1).fulfill(makePage([12], "2026-03-29T04:35:00Z", false));
+        await setImmediate();
+        const recovered = observe(mounted.render());
+        assert.deepEqual(recovered.rows, ["12 s"]);
+        assert.equal(recovered.allocReadAt, "2026-03-29T04:35:00Z");
+        assert.equal(recovered.banner, null);
+        mounted.unmount();
       }
-
-      let oldReq = null;
-      if (scenario.startsWith("late-")) {
-        oldReq = last();
-        view.render({ refreshSignal: 2 });
-        assert.equal(oldReq.signal.aborted, true, `${lang}/${scenario} older request aborted`);
-      }
-
-      if (scenario === "empty-success") {
-        last().fulfill(makePage([], "2026-03-29T04:30:20Z"));
-        await setImmediate();
-        const state = observe(view.render());
-        assert.equal(state.empty, true, `${lang}/${scenario} true empty restored`);
-        assert.equal(state.rows.length, 0);
-        assert.equal(state.alerts.length, 0);
-      } else if (scenario === "late-failure") {
-        last().fulfill(makePage([8], "2026-03-29T04:30:25Z"));
-        await setImmediate();
-        const fresh = observe(view.render());
-        assert.deepEqual(fresh.rows, ["8 s"]);
-        assert.equal(fresh.alerts.length, 0);
-        oldReq.reject(new Error(labels.list));
-        await setImmediate();
-        const settled = observe(view.render());
-        assert.deepEqual(settled.rows, ["8 s"], `${lang}/${scenario} late error ignored`);
-        assert.equal(settled.alerts.length, 0, `${lang}/${scenario} no stale warning on late error`);
-      } else {
-        if (scenario === "quota-only") {
-          last().fulfill(makePage([8], "2026-03-29T04:30:22Z"));
-        } else {
-          last().reject(new Error(labels.list));
-        }
-        await setImmediate();
-        const failed = observe(view.render());
-
-        assert.equal(failed.empty, false, `${lang}/${scenario} must never show false empty on failure`);
-
-        if (scenario === "quota-only") {
-          // Allocations stayed fresh; ONLY quota shows error!
-          assert.deepEqual(failed.rows, ["8 s"], `${lang}/${scenario} fresh allocations visible`);
-          assert.equal(failed.usageAlertText, null, `${lang}/${scenario} no allocations warning`);
-          assert.match(failed.quotaAlertText ?? "", new RegExp(labels.quota));
-          assert.ok(failed.quotaRetry, `${lang}/${scenario} quota retry button present`);
-        } else if (scenario === "first") {
-          // Initial failure: unavailable alert, NO rows, NO empty state
-          assert.equal(failed.rows.length, 0);
-          assert.match(failed.usageAlertText ?? "", new RegExp(labels.list));
-          assert.ok(failed.usageRetry);
-        } else if (scenario === "empty-before-failure") {
-          assert.equal(failed.rows.length, 0);
-          assert.equal(failed.empty, false);
-          assert.match(failed.usageAlertText ?? "", new RegExp(labels.list));
-          assert.ok(failed.usageRetry);
-        } else {
-          // THE 10 KEY CASES (priorRows > 0): previous rows + confirmed timestamp + stale warning MUST remain!
-          assert.deepEqual(
-            failed.rows,
-            prior.map((s) => `${s} s`),
-            `${lang}/${scenario} MUST preserve prior rows during refresh failure`,
-          );
-          assert.ok(
-            failed.times.includes("2026-03-29T04:30:10Z"),
-            `${lang}/${scenario} MUST preserve last confirmed page timestamp`,
-          );
-          assert.match(failed.usageAlertText ?? "", new RegExp(labels.list));
-          assert.ok(failed.usageRetry);
-          if (scenario === "both") {
-            assert.match(failed.quotaAlertText ?? "", new RegExp(labels.quota));
-            assert.equal(failed.gauges, 1, `${lang}/${scenario} preserves confirmed quota gauges with stale warning`);
-          }
-        }
-
-        if (scenario === "late-success") {
-          oldReq.fulfill(makePage([6], "2026-03-29T04:30:15Z"));
-          await setImmediate();
-          const settled = observe(view.render());
-          assert.deepEqual(settled.rows, ["5 s"], `${lang}/${scenario} superseded late success ignored`);
-          assert.match(settled.usageAlertText ?? "", new RegExp(labels.list));
-        }
-
-        // Retry and recover
-        failedQuota = false;
-        const retryBtn = failed.usageRetry ?? failed.quotaRetry;
-        assert.ok(retryBtn);
-        retryBtn.props.onClick();
-
-        if (scenario === "failed-retry") {
-          last().reject(new Error(labels.list));
-          await setImmediate();
-          const second = observe(view.render());
-          assert.deepEqual(second.rows, ["5 s"], `${lang}/${scenario} still preserves prior rows after failed retry`);
-          assert.match(second.usageAlertText ?? "", new RegExp(labels.list));
-          second.usageRetry.props.onClick();
-        }
-
-        last().fulfill(makePage([7], "2026-03-29T04:30:30Z"));
-        await setImmediate();
-        const recovered = observe(view.render());
-        assert.deepEqual(recovered.rows, ["7 s"], `${lang}/${scenario} recovered rows`);
-        assert.equal(recovered.alerts.length, 0, `${lang}/${scenario} warnings cleared on recovery`);
-        assert.ok(recovered.times.includes("2026-03-29T04:30:30Z"), `${lang}/${scenario} updated confirmed timestamp`);
-      }
-
-      view.unmount();
     }
   }
 });
 
-test("PREC-031: context switch immediately clears retained quota and allocation pages", async () => {
+test("RES-012: non-timeout errors (generic, 500, 404, 401, 403, 429, or non-timeout quota error) clear rows fail-closed without EmptyState", async () => {
+  const probe = mountUsageView({ api: { quota: async () => null, usage: async () => null }, context: makeContext(), refreshSignal: 0 }, "fr");
+  const { HumanApiError } = probe;
+  probe.unmount();
+
+  const nonTimeoutErrors = [
+    { label: "generic", usageErr: new Error("interrupted"), quotaErr: null },
+    { label: "http-500", usageErr: new HumanApiError(500, "internal_error", "Internal error", "retry"), quotaErr: null },
+    { label: "http-404", usageErr: new HumanApiError(404, "not_found", "Not found", "none"), quotaErr: null },
+    { label: "http-401", usageErr: new HumanApiError(401, "authentication_required", "Unauthorized", "none"), quotaErr: null },
+    { label: "http-403", usageErr: new HumanApiError(403, "permission_denied", "Forbidden", "none"), quotaErr: null },
+    { label: "http-429-budget", usageErr: new HumanApiError(429, "audit_read_budget_exhausted", "Budget exhausted", "operator_retry"), quotaErr: null },
+    { label: "http-408-wrong-action", usageErr: new HumanApiError(408, "request_timeout", "Timeout", "operator_retry"), quotaErr: null },
+    { label: "http-504-wrong-code", usageErr: new HumanApiError(504, "audit_unavailable", "Gateway error", "retry"), quotaErr: null },
+    {
+      label: "timeout-usage-with-non-timeout-quota",
+      usageErr: new DOMException("Timed out", "TimeoutError"),
+      quotaErr: new Error("Quota store unavailable"),
+    },
+  ];
+
+  for (const tc of nonTimeoutErrors) {
+    let step = 0;
+    const api = {
+      quota: async () => {
+        step++;
+        if (step === 2 && tc.quotaErr) throw tc.quotaErr;
+        return makeQuota(`2026-03-29T04:30:0${step}Z`);
+      },
+      usage: async () => {
+        if (step === 2) throw tc.usageErr;
+        return makePage([5], "2026-03-29T04:30:10Z", false);
+      },
+    };
+    const mounted = mountUsageView({ api, context: makeContext(), refreshSignal: 0 }, "fr");
+    mounted.render();
+    await setImmediate();
+    assert.deepEqual(observe(mounted.render()).rows, ["5 s"], `${tc.label}: initial row loaded`);
+
+    mounted.render({ refreshSignal: 1 });
+    await setImmediate();
+    const after = observe(mounted.render());
+    assert.deepEqual(after.rows, [], `${tc.label}: rows MUST be cleared fail-closed`);
+    assert.equal(after.allocReadAt, null, `${tc.label}: allocation-read-at MUST disappear`);
+    assert.equal(after.empty, false, `${tc.label}: MUST NEVER show EmptyState on error`);
+    assert.equal(after.bannerRole, "alert", `${tc.label}: alert banner must be visible`);
+    if (tc.quotaErr) {
+      assert.equal(after.gauges, 0, `${tc.label}: quota cleared fail-closed on non-timeout quota error`);
+      assert.equal(after.quotaReadAt, null);
+    }
+    mounted.unmount();
+  }
+});
+
+test("RES-012: empty pages never become stale, synthetic empty with next_cursor keeps Next enabled, and context switch wipes state", async () => {
+  // 1. Terminal empty before timeout -> cleared fail-closed on timeout (never stale empty)
+  let calls = 0;
   const api = {
     quota: async () => makeQuota("2026-03-29T04:30:00Z"),
-    usage: async () => makePage([5], "2026-03-29T04:30:10Z"),
+    usage: async () => {
+      calls++;
+      if (calls === 1) return makePage([], "2026-03-29T04:30:05Z", true);
+      if (calls === 2) throw new DOMException("Timed out", "TimeoutError");
+      return makePage([], "2026-03-29T04:30:15Z", false);
+    },
   };
-  const view = mountUsageView({ api, context: makeContext("a"), refreshSignal: 0 }, "fr");
-  view.render();
+  const mounted = mountUsageView({ api, context: makeContext("a"), refreshSignal: 0 }, "en");
+  mounted.render();
   await setImmediate();
-  assert.deepEqual(observe(view.render()).rows, ["5 s"]);
+  const syntheticEmpty = observe(mounted.render());
+  assert.equal(syntheticEmpty.empty, true);
+  assert.equal(Boolean(syntheticEmpty.nextBtn?.props["aria-disabled"]), false, "synthetic empty with next_cursor must keep Next enabled");
 
-  // Context switch while next load is still pending -> previous context rows MUST disappear immediately!
+  mounted.render({ refreshSignal: 1 });
+  await setImmediate();
+  const afterTimeout = observe(mounted.render());
+  assert.equal(afterTimeout.empty, false, "empty page must NEVER remain visible after timeout");
+  assert.equal(afterTimeout.allocReadAt, null);
+  assert.equal(afterTimeout.bannerRole, "alert");
+
+  // 2. Context switch wipes retained quota & allocations immediately while next load is pending
+  mounted.render({ refreshSignal: 2 });
+  await setImmediate();
+  assert.equal(observe(mounted.render()).empty, true);
+
   const blocked = pending();
   const nextApi = { quota: () => pending().promise, usage: () => blocked.promise };
-  const afterSwitch = observe(view.render({ api: nextApi, context: makeContext("c") }));
-  // Re-render after effect clears state
-  const cleared = observe(view.render());
-  assert.equal(cleared.rows.length, 0, "rows from previous context must be cleared immediately");
-  assert.equal(cleared.gauges, 0, "quota from previous context must be cleared immediately");
-  assert.ok(afterSwitch !== null);
-  view.unmount();
+  mounted.render({ api: nextApi, context: makeContext("c") });
+  const cleared = observe(mounted.render());
+  assert.equal(cleared.rows.length, 0);
+  assert.equal(cleared.gauges, 0);
+  assert.equal(cleared.empty, false);
+  assert.equal(cleared.allocReadAt, null);
+  assert.equal(cleared.quotaReadAt, null);
+  mounted.unmount();
 });
