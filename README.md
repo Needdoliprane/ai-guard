@@ -28,6 +28,7 @@ The decision total uses telemetry for the selected period or a complete activity
 <summary>Reading the charts and counts</summary>
 
 - In the Activity Log, changing the period clears the chart until the selected period loads.
+- If the activity chart is unavailable, choose **Retry** to reload that period without reloading the event list. The button keeps focus while loading. When the chart returns, it receives focus if you stayed on the button.
 - The Activity Log bars include events with no recorded outcome under “Unspecified”.
 - If the list in **Quotas & Usage** fails to load, choose **Retry**. An empty list means the read succeeded.
 - Durations retain fractional seconds. Small reservations use MiB or bytes. Positive allocations under 0.1 GiB·s display as “< 0.1 GiB·s”.

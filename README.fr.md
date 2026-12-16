@@ -28,6 +28,7 @@ Le total des décisions utilise la télémétrie de la période choisie ou le jo
 <summary>Lire les graphiques et les compteurs</summary>
 
 - Dans le Journal d’activité, le graphique attend les données de la période choisie.
+- Si le graphique du Journal indique « Indisponible », choisissez **Réessayer** pour relire la période sans recharger la liste des événements. Le bouton conserve le focus pendant la lecture. En cas de succès, le focus passe au graphique si vous ne l’avez pas déplacé.
 - Les barres du Journal incluent les événements sans décision dans « Sans avis ».
 - Si le chargement des allocations échoue dans **Quotas & consommation**, choisissez **Réessayer**. Une liste vide signifie que la lecture a réussi.
 - Les durées conservent les fractions de seconde. Les petites réservations apparaissent en Mio ou en octets. Les allocations positives sous 0,1 Gio·s affichent « < 0,1 Gio·s ».
