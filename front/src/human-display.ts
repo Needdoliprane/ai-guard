@@ -11,7 +11,7 @@ export type Locale = "fr" | "en";
 /** French treats 0 and 1 as singular; English treats only 1 as singular. */
 export function isPlural(count: number | bigint, locale: Locale): boolean {
   const n = typeof count === "bigint" ? (count < 0n ? -count : count) : Math.abs(count);
-  return locale === "fr" ? n > 1 : n !== 1;
+  return locale === "fr" ? n > 1 : n !== 1 && n !== 1n;
 }
 
 export function pluralize(

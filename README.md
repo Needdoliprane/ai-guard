@@ -33,6 +33,7 @@ The decision total uses telemetry for the selected period or a complete activity
 - Durations retain fractional seconds. Small reservations use MiB or bytes. Positive allocations under 0.1 GiB·s display as “< 0.1 GiB·s”.
 - Quota gauges show tenths of a percent. A dash means the maximum is zero. A positive ratio below 0.1% appears as “< 0.1%”.
 - Day labels such as “yesterday” match the local date in the tooltip.
+- Resource counts follow the selected language, including “1 session” and “1 agent”.
 </details>
 
 | Local Overview | Egress Wizard & Anti-SSRF Simulation | Action Simulator |

@@ -33,6 +33,7 @@ Le total des décisions utilise la télémétrie de la période choisie ou le jo
 - Les durées conservent les fractions de seconde. Les petites réservations apparaissent en Mio ou en octets. Les allocations positives sous 0,1 Gio·s affichent « < 0,1 Gio·s ».
 - Les jauges indiquent les dixièmes de pourcentage. Un tiret indique un maximum nul. Une proportion positive inférieure à 0,1 % affiche « < 0,1 % ».
 - Les mentions comme « hier » reprennent la date locale de l’infobulle.
+- Les compteurs suivent la langue choisie, y compris au singulier pour « 1 session » et « 1 agent ».
 </details>
 
 | Vue d’ensemble locale | Assistant Egress & simulation anti-SSRF | Simulateur d’actions |
