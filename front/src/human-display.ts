@@ -921,7 +921,9 @@ export function formatRelativeTime(iso: string | null | undefined, locale: Local
   if (Math.abs(diffHour) < 24) {
     return { relative: rtf.format(diffHour, "hour"), exact };
   }
-  const diffDay = Math.round(diffHour / 24);
+  // Day words refer to the local calendar, including days with a clock change.
+  const localDay = (ms: number) => Math.floor((ms - new Date(ms).getTimezoneOffset() * 60_000) / 86_400_000);
+  const diffDay = localDay(ts) - localDay(nowMs);
   if (Math.abs(diffDay) < 30) {
     return { relative: rtf.format(diffDay, "day"), exact };
   }
