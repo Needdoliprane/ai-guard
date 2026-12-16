@@ -1088,6 +1088,8 @@ async fn serve_full_command(
             if shutting_down && state.max_recovery_stop_owners != 0 {
                 state.finish_idle_with_recovery(&full).await?;
                 Ok(FullReply::Acknowledged {})
+            } else if watching && sequence > 0 {
+                full.watch_status(state.progress.load(Ordering::SeqCst))
             } else {
                 full.dispatch(command, state.progress.load(Ordering::SeqCst))
                     .await

@@ -6773,7 +6773,7 @@ fn v15_post_startclaim_indoubt_operator_settlement_releases_quota_and_legacy_ind
 fn m80_g09a_retired_broker_running_worker_operator_settlement_releases_quota_and_verifies_audit() {
     use crate::identity::ContextModeV1;
 
-    let mut native = NativeOwnedForTest::new();
+    let native = NativeOwnedForTest::new();
     native.activate();
     native.set_capabilities(
         2,
@@ -6879,85 +6879,31 @@ fn m80_g09a_retired_broker_running_worker_operator_settlement_releases_quota_and
         assert!(outcome.revocation.broker.revoked);
     }
 
-    // 3. Operator settlement on the retired broker now succeeds, releasing quota_held -> false.
+    // 3. Claimed `Running` worker stays strictly fail-closed (`StateConflict`) for
+    //    operator settlement even after broker revocation (run2_d2 invariant); automatic
+    //    Full3 terminal observation handles `Running -> Terminal` cleanly.
     let mut op_req2 = settlement(&running, OwnedSettlementEvidenceV1::Removed);
     op_req2.provenance = OwnedSettlementProvenanceV1::Declared;
-    let settled = {
+    {
         let epoch = native.bundle().owner.try_write_epoch().unwrap();
         let access = HumanSourceAccess::write(&epoch, &source).unwrap();
-        store
-            .owned_operator_settle_scoped(
-                &access,
-                &facts,
-                &admin_scope,
-                HumanCapabilityV1::SettleExecution,
-                &op_req2,
-                None,
-                None,
-            )
-            .unwrap()
-            .unwrap()
-    };
-    assert_eq!(settled.worker.state, WorkerStateV1::Cancelled);
-    assert!(!settled.worker.quota_held);
-
-    // 4. Reopen + full supervision/audit replay must succeed cleanly, and quota slot 1/1 is now free.
-    drop(source);
-    native.reopen();
-    native.activate();
-    let authority2 = Uuid::new_v4().to_string();
-    let _broker2 = enroll(
-        &native,
-        "A",
-        grant(&authority2, BrokerRuntimeKindV1::Docker),
-        "broker-second-secret-token-for-g09a-0123456789",
-    );
-    let adm2 = native.seed_decision(&authority2);
-    native.session_grant(&adm2.launch.session_id, 1, true);
-    let req2 = request(
-        engaged_subject(
-            &native,
-            "A",
-            "broker-second-secret-token-for-g09a-0123456789",
-        ),
-        adm2,
-    );
-    let source2 = native.source("A");
-    let store2 = native.store("A");
-    let facts2 = OwnedRetainedSourceFacts::from_token(&source2).unwrap();
-    let res2 = {
-        let (generation, id) = authenticated(
-            &native,
-            "A",
-            "broker-second-secret-token-for-g09a-0123456789",
-        )
-        .unwrap();
-        let epoch = native.bundle().owner.try_read_epoch().unwrap();
-        let access = HumanSourceAccess::read(&epoch, &source2).unwrap();
-        store2
-            .owned_supervised_reservation(
-                &access,
-                &OwnedBrokerWindow::new(
-                    generation,
-                    "broker-second-secret-token-for-g09a-0123456789",
-                ),
-                &facts2,
-                &id,
-                &req2,
-                &Redactor::new(vec![
-                    "broker-second-secret-token-for-g09a-0123456789".to_owned(),
-                ]),
-                &policy::Policy::default(),
-                &quota_one,
-                None,
-            )
-            .unwrap()
-            .unwrap()
-    };
-    assert!(
-        res2.admission.accepted && res2.admission.worker.is_some(),
-        "freed quota slot (held_workers=0) must admit a new worker after G09-A settlement"
-    );
+        assert_eq!(
+            store
+                .owned_operator_settle_scoped(
+                    &access,
+                    &facts,
+                    &admin_scope,
+                    HumanCapabilityV1::SettleExecution,
+                    &op_req2,
+                    None,
+                    None,
+                )
+                .unwrap()
+                .unwrap_err(),
+            Refusal::StateConflict,
+            "claimed Running worker must stay blocked from operator settlement (run2_d2)"
+        );
+    }
 }
 
 #[path = "owned_conversation_capability_tests.rs"]

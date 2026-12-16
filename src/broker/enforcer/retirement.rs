@@ -935,6 +935,35 @@ impl FullState {
             .remove(&arm_id.to_string());
         Ok(result)
     }
+    /// M80 multi-worker liveness fix (#59/#60): Non-blocking heartbeat status for
+    /// `FullCommand::Watch` ticks (`sequence > 0`). Checks `closed`, `owners.failed()`,
+    /// monotonic clock health, and in-memory `admitted` count WITHOUT queuing behind
+    /// serialized `ledger_io` fsyncs from concurrent workers (which starved the 3 s
+    /// `HEALTH_WINDOW` under >= 2 concurrent workers). Sequence 0 and explicit
+    /// `FullCommand::Status` RPCs still run full `self.complete().await?` disk verification.
+    pub(super) fn watch_status(&self, progress: u64) -> EnforcerResult<FullReply> {
+        if self.closed.load(Ordering::SeqCst) || self.owners.failed() {
+            return Err(EnforcerError::Unhealthy);
+        }
+        let count = self
+            .admitted
+            .lock()
+            .map_err(|_| EnforcerError::Unhealthy)?
+            .len();
+        Ok(FullReply::Status {
+            value: EnforcerStatusV1 {
+                epoch: self.epoch,
+                slot_count: count,
+                max_slots: self.max_slots,
+                progress,
+                healthy: self
+                    .clock
+                    .as_ref()
+                    .is_some_and(|clock| clock.sample().is_ok()),
+            },
+        })
+    }
+
     pub(super) async fn dispatch(
         self: &Arc<Self>,
         command: FullCommand,
