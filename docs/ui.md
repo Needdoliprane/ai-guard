@@ -62,6 +62,8 @@ Chaque requête de recherche examine au plus 256 positions candidates. Une page 
 
 ### Lire les tendances du Journal
 
+Le compteur de décisions et sa répartition utilisent la télémétrie de la période choisie. À défaut, seule une synthèse complète du journal couvrant cette même période peut fournir un total. Sur 30 jours, la synthèse fournit le total et le graphique d’activité indique sa propre fenêtre de 7 jours. Sur une heure, le total reste indisponible si la télémétrie manque.
+
 La répartition locale compte jusqu’aux 25 événements les plus récents parmi les lignes chargées qui passent les filtres. **Lire les tendances** interroge séparément `GET /api/v1/human/journal/trends?window=…` lorsque le contexte offre `journal_trends_read`. Le serveur groupe les événements lisibles selon leur date de réception UTC. La première borne de chaque tranche est incluse et la dernière exclue.
 
 | Fenêtre | Tranches |
