@@ -1,0 +1,142 @@
+{
+  "timestamp_utc": "2026-12-16T18:49:15Z",
+  "overall": "PASS",
+  "g01_archived_cli": {
+    "archive": "ai-guard-v0.0.1-aarch64-apple-darwin.tar.gz",
+    "version": "agentsandbox 0.0.1\nbuild: unknown\nrevision: unknown"
+  },
+  "runtime": "podman",
+  "podman_rootless": true,
+  "image": "agentsandbox-worker:local",
+  "image_id": "sha256:9a10c0021ab7360ead6796886974fd6c0380475a17f0bc44b2b01aefa5f0bb8d",
+  "g02_confinement": {
+    "containers_observed": 3,
+    "all_readonly_rootfs": true,
+    "all_network_none": true,
+    "samples": [
+      {
+        "ReadonlyRootfs": true,
+        "NetworkMode": "none",
+        "User": "1000:1000"
+      },
+      {
+        "ReadonlyRootfs": true,
+        "NetworkMode": "none",
+        "User": "1000:1000"
+      },
+      {
+        "ReadonlyRootfs": true,
+        "NetworkMode": "none",
+        "User": "1000:1000"
+      }
+    ]
+  },
+  "g03_exports": {
+    "count": 3,
+    "exports": [
+      {
+        "tenant_id": "tenant-a",
+        "operation_id": "284b17b2-18da-8e9a-ae0b-f8bb1716662e",
+        "files": [
+          "README.md",
+          "out-a2.txt"
+        ],
+        "marker": "MARKER_A2_TENANT_A",
+        "env_excluded": true,
+        "existing_dest_refused": true
+      },
+      {
+        "tenant_id": "tenant-b",
+        "operation_id": "996f85b0-4ad6-84d6-a665-e63483fe7396",
+        "files": [
+          "README.md",
+          "out-b1.txt"
+        ],
+        "marker": "MARKER_B1_TENANT_B",
+        "env_excluded": true,
+        "existing_dest_refused": true
+      },
+      {
+        "tenant_id": "tenant-a",
+        "operation_id": "c3e5953f-b886-83d1-b393-5797e865691d",
+        "files": [
+          "README.md",
+          "out-a1.txt"
+        ],
+        "marker": "MARKER_A1_TENANT_A",
+        "env_excluded": true,
+        "existing_dest_refused": true
+      }
+    ],
+    "original_source_trees_untouched": {
+      "A1": true,
+      "A2": true,
+      "B1": true
+    }
+  },
+  "g10_multi_tenant_3workers": {
+    "cross_tenant_404": {
+      "a_reads_b_session_conversation": 403,
+      "a_reads_own_session_conversation_positive_control": 200,
+      "b_reads_a_session_conversation": 403,
+      "b_stops_a_session": 404
+    },
+    "quotas_after": {
+      "tenant-a": {
+        "version": 1,
+        "context_id": "3ca35195d9d53176f32c0e8a65bc47c2bd890e2c8fd962563a11f23c0930b7a0",
+        "authorization_version": "11fd8ff4f4a18e8b97cef37053fe3575c02a2e01d680564fcc7d5a4ef2d61b16",
+        "evaluated_at": "2026-12-16T18:49:04.456Z",
+        "source": "tenant_worker_reservations",
+        "quota": {
+          "max_active_workers": "4",
+          "max_cpu_millis": "8000",
+          "max_memory_bytes": "4294967296",
+          "held_workers": "0",
+          "held_cpu_millis": "0",
+          "held_memory_bytes": "0"
+        },
+        "max_timeout_seconds": "600",
+        "read_receipt": {
+          "request_id": "587e59bf-bc3f-4c11-b400-104b6ff1c38f",
+          "audit_event_id": "42b9b17e-f204-480c-a746-b6129de2b158",
+          "received_at": "2026-12-16T18:49:04.456Z"
+        }
+      },
+      "tenant-b": {
+        "version": 1,
+        "context_id": "fde5cfa91a2fe7d52e3786524a10175e4de0f6929d783da9b0af94a177990ba1",
+        "authorization_version": "1b7f122a49fc2581910242df7eaf00d6fc85d454e7d1ffc15e1254a7aa9b23a3",
+        "evaluated_at": "2026-12-16T18:49:07.877Z",
+        "source": "tenant_worker_reservations",
+        "quota": {
+          "max_active_workers": "2",
+          "max_cpu_millis": "4000",
+          "max_memory_bytes": "2147483648",
+          "held_workers": "0",
+          "held_cpu_millis": "0",
+          "held_memory_bytes": "0"
+        },
+        "max_timeout_seconds": "600",
+        "read_receipt": {
+          "request_id": "c729c9f9-2929-475a-9a24-ccc3d81fe3be",
+          "audit_event_id": "46c2dca2-a432-47f3-8a83-081a97872bdd",
+          "received_at": "2026-12-16T18:49:07.877Z"
+        }
+      }
+    },
+    "verify_audit": {
+      "tenant-a": {
+        "valid": true,
+        "events": 211
+      },
+      "tenant-b": {
+        "valid": true,
+        "events": 157
+      }
+    },
+    "residual_containers_before_cleanup": 0,
+    "residual_containers_after": 0,
+    "residual_volumes_after": 0
+  }
+}

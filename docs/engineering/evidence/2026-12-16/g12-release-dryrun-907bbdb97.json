@@ -1,0 +1,46 @@
+{
+  "timestamp_utc": "2026-12-16T17:51:31Z",
+  "gate": "G12",
+  "overall": "PASS",
+  "git_sha": "907bbdb975414b529edb5a608d7bf896511c10aa",
+  "version": "0.0.1",
+  "target": "aarch64-apple-darwin",
+  "version_parity": true,
+  "public_distribution": {
+    "sha256": "f088b995cad53b8de07849412ab3ba81daf76048a2fad48df00e02e541f7b04a",
+    "files": 1122,
+    "bytes": 26415357,
+    "shared_writable": 0
+  },
+  "release_manifest_sha256": "8a1e4532f1e3cc8d4ee39bb880e9f1d457ae27752eef7920c97c3da42b529367",
+  "sbom_cyclonedx_1_6": {
+    "components": 593,
+    "sha256": "c1def37f83c7b06ca64ef40aef157bf8dac3d9ff79b51f4dab090b1eb7ec3115"
+  },
+  "third_party_notices_crates": 339,
+  "native_binaries": [
+    "agentsandbox",
+    "ai-guard-activity",
+    "ai-guard-audit-checkpoint",
+    "ai-guard-diagnose",
+    "ai-guard-provider",
+    "ai-guard-relay"
+  ],
+  "archives": {
+    "ai-guard-v0.0.1-aarch64-apple-darwin.tar.gz": {
+      "sha256": "e89ab62f4aa2f956a921c7e13568fe946b78235b4095e58ee6f347aa7eda540e",
+      "verify_archive": "PASS"
+    },
+    "ai-guard-v0.0.1-release-metadata.tar.gz": {
+      "sha256": "e14b4b77d5dd328e8d4c6634665df5ab1d2124e97959791fbc87df2ef0ce3b0b",
+      "verify_archive": "PASS"
+    }
+  },
+  "tampered_archive_rejected_fail_closed": true,
+  "zero_secret_scan": "PASS",
+  "github_security_advisories_readonly_check": {
+    "private_vulnerability_reporting_enabled": true,
+    "published_advisories_count": 0,
+    "repo_admin_capability": true
+  }
+}

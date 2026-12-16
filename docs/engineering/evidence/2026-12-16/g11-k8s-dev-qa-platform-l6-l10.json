@@ -1,0 +1,79 @@
+{
+  "timestamp_utc": "2026-12-16T23:11:00Z",
+  "gate": "G11 (OPUS-031 L6..L10 + Platform Verifiers DEV & QA)",
+  "attested_image_digest": "sha256:d96dca4ec20f58e6264f7b11bd881cac65c5111bc902a09c195c384478f0c252",
+  "image_id_parity_dev_qa": true,
+  "l6_rbac_tokenreviews_subject_access_review": {
+    "dev": {
+      "ai-guard-web-egress": true,
+      "ai-guard-gateway": false,
+      "default": false
+    },
+    "qa": {
+      "ai-guard-web-egress": true,
+      "ai-guard-gateway": false,
+      "default": false
+    },
+    "verdict": "PASS"
+  },
+  "mission_operations_202_accepted_receipt": "g11-mission-operations-202-dev-qa.json",
+  "l7_l8_l9_dev_receipt": "g11-opus031-l7-l8-l9-dev.json",
+  "l7_l8_l9_qa_receipt": "g11-opus031-l7-l8-l9-qa.json",
+  "l10_cilium_bpf_and_netpol": {
+    "dev": {
+      "cnp_gateway_kube_apiserver_valid": true,
+      "cnp_web_egress_kube_apiserver_valid": true,
+      "bpf_web_egress_reserved_kube_apiserver_443_6443": true,
+      "bpf_web_egress_reserved_world_443": true,
+      "worker_v2_web_netpol_public_ipblock_count": 0,
+      "web_egress_netpol_except_cidrs": ["10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"]
+    },
+    "qa": {
+      "cnp_gateway_kube_apiserver_valid": true,
+      "cnp_web_egress_kube_apiserver_valid": true,
+      "bpf_gateway_reserved_kube_apiserver_443_6443": true,
+      "bpf_web_egress_reserved_kube_apiserver_443_6443": true,
+      "bpf_web_egress_reserved_world_443": true,
+      "worker_v2_web_netpol_public_ipblock_count": 0,
+      "web_egress_netpol_except_cidrs": ["10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"]
+    },
+    "verdict": "PASS"
+  },
+  "platform_verifiers": {
+    "verify_k8s_interconnect_dev_require_worker_v2": "PASS",
+    "verify_k8s_interconnect_qa_require_worker_v2": "PASS",
+    "verify_k8s_ha_qa": {
+      "pass": 23,
+      "exempt": 5,
+      "gap": 1,
+      "gap_detail": "ai-guard Dep/ai-guard-web-egress: replicas=1/1 (<2), nodes=1 (<2), no-PDB, no-spread/antiAffinity, no-preStop/drain (dashboard 2/2 PASS, ingress 2/2 PASS, gateway 1/1 EXEMPT)"
+    },
+    "verify_k8s_logs": {
+      "dev_ai_guard": {"lines": 3000, "json_pct": 100.0, "invalid": 0, "leaks": 0, "status": "PASS"},
+      "qa_ai_guard": {"lines": 3000, "json_pct": 99.5, "invalid": 15, "leaks": 0, "status": "NOTE_15_PRE_ROLLOUT_LINES"},
+      "web_egress_ndjson": "100% valid JSON, 0 leaks on DEV & QA"
+    },
+    "verify_k8s_keycloak_qa_compare_dev": {
+      "namespaces_pss_immutable_images": "PASS",
+      "external_note": "Failed on pre-existing keycloak-pg-2 restartCount=3 (outside ai-guard scope)"
+    }
+  },
+  "strict_tls_http_probes": {
+    "dev": {
+      "healthz": 200,
+      "api_v1_status": 200,
+      "api_v1_gateway_status": 200,
+      "auth_oidc_cli_profile": 200,
+      "dashboard_bundle": "assets/index-CGs2gOJn.js",
+      "ws_ai_guard_unauthenticated": 401
+    },
+    "qa": {
+      "healthz": 200,
+      "api_v1_status": 200,
+      "api_v1_gateway_status": 200,
+      "auth_oidc_cli_profile": 200,
+      "dashboard_bundle": "assets/index-CGs2gOJn.js",
+      "ws_ai_guard_unauthenticated": 401
+    }
+  }
+}

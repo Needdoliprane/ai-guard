@@ -821,7 +821,7 @@ fn opus_031_g9a_g9b_web_egress_mediator_and_cilium_kube_apiserver_manifests() {
         "readOnlyRootFilesystem: true",
         "allowPrivilegeEscalation: false",
         "containerPort: 3128",
-        "defaultMode: 256",
+        "defaultMode: 288",
     ] {
         assert!(
             deploy.contains(required),
