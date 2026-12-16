@@ -129,8 +129,8 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
                   dataKey="p50Ms"
                   stroke="var(--indigo-solid)"
                   strokeWidth={2}
-                  dot={false}
-                  connectNulls
+                  dot={{ r: 2 }}
+                  connectNulls={false}
                   isAnimationActive={false}
                 />
                 <Line
@@ -140,8 +140,8 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
                   stroke="var(--ink)"
                   strokeWidth={2}
                   strokeDasharray="4 3"
-                  dot={false}
-                  connectNulls
+                  dot={{ r: 2 }}
+                  connectNulls={false}
                   isAnimationActive={false}
                 />
               </>
