@@ -22,6 +22,8 @@ Besoin d’un pas-à-pas illustré avec les sorties attendues ? Lire **[docs/qui
 
 ### Aperçu du Dashboard OVPT
 
+Le total des décisions utilise la télémétrie de la période choisie ou le journal complet de cette période. Sans ces données, la répartition indique « Indisponible ». Le graphique d’activité et la carte de latence affichent leur propre période, limitée à sept jours.
+
 | Vue d’ensemble locale | Assistant Egress & simulation anti-SSRF | Simulateur d’actions |
 |---|---|---|
 | ![Vue d’ensemble locale](docs/evidence/v2-ux-2026-12-09/01-local-compose-overview-desktop.png) | ![Assistant Egress & simulation](docs/evidence/v2-ux-2026-12-09/02-egress-wizard-simulate-ai-desktop.png) | ![Simulateur d’actions](docs/evidence/v2-ux-2026-12-09/03-action-simulator-modal-desktop.png) |

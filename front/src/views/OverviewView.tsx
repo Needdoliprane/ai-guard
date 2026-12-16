@@ -21,6 +21,7 @@ import { type HumanSummary, type SummaryWindow } from "../summary-model.ts";
 import type { JournalTrends, TrendWindow } from "../journal-trends-model.ts";
 import type { GuardTelemetry, GuardTelemetryWindow } from "../guard-telemetry-model.ts";
 import { formatCount, formatGroupedInteger, humanAttentionKind, humanTenantName } from "../human-display.ts";
+import { overviewVerdicts } from "../overview-verdicts.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card, CardHeader, KpiCard } from "../ui/Card.tsx";
 import { Badge } from "../ui/Badge.tsx";
@@ -194,28 +195,14 @@ export function OverviewView({
     return () => clearInterval(timer);
   }, [cadenceMs, api.readBudgetStopped, loadData]);
 
-  // Derive verdict breakdown (prefer GuardPort v1.1 real telemetry if served, else audited summary decisions)
-  const verdictData = useMemo(() => {
-    if (telemetry) {
-      return {
-        allow: telemetry.verdicts.allow,
-        deny: telemetry.verdicts.deny,
-        requireApproval: telemetry.verdicts.require_approval,
-      };
-    }
-    const sec = summary?.sections.decisions;
-    if (sec?.status === "ready") {
-      return {
-        allow: Number(sec.data.by_outcome.allow ?? "0"),
-        deny: Number(sec.data.by_outcome.deny ?? "0"),
-        requireApproval: 0,
-        review: Number(sec.data.by_outcome.review ?? "0"),
-      };
-    }
-    return { allow: 0, deny: 0, requireApproval: 0 };
-  }, [summary, telemetry]);
+  const verdictData = overviewVerdicts(period, summary, telemetry);
+  const totalVerdicts = verdictData
+    ? verdictData.allow + verdictData.deny + verdictData.requireApproval + (verdictData.review ?? 0)
+    : null;
+  const verdictSource = telemetry?.window === period ? "GuardPort" : t("navJournal");
 
-  const totalVerdicts = verdictData.allow + verdictData.deny + verdictData.requireApproval + (verdictData.review ?? 0);
+  const activityWindow = telemetry?.buckets.length ? telemetry.window : trends?.window;
+  const windowLabel = (win: string) => locale === "fr" ? win.replace("d", "j") : win;
 
   // Build trend points for Recharts ComposedChart
   const activityPoints = useMemo<ActivityLatencyPoint[]>(() => {
@@ -428,7 +415,7 @@ export function OverviewView({
         <div data-testid="overview-kpi-grid" className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
           {(() => {
             const cards: ReactNode[] = [];
-            cards.push(
+            if (verdictData && totalVerdicts !== null) cards.push(
               <KpiCard
                 key="decisions"
                 label={t("decisionsTotal")}
@@ -451,7 +438,7 @@ export function OverviewView({
               cards.push(
                 <KpiCard
                   key="latency"
-                  label={t("latencyP95")}
+                  label={`${t("latencyP95")} · ${windowLabel(telemetry.window)}`}
                   value={`${telemetry.latency_ms.p95.toFixed(1)} ms`}
                   sublabel={
                     telemetry.latency_ms.p50 != null
@@ -557,7 +544,7 @@ export function OverviewView({
         <Card className="lg:col-span-5 flex flex-col">
           <CardHeader
             title={t("verdictDistribution")}
-            subtitle={t("verdictDistributionSub")}
+            subtitle={verdictData ? `${t("verdictDistributionSub")} · ${verdictSource}` : undefined}
             icon={<ShieldCheck className="h-4 w-4" />}
             action={
               <Button variant="ghost" size="sm" onClick={() => onNavigate("journal")}>
@@ -571,7 +558,7 @@ export function OverviewView({
               <Skeleton className="h-44 w-full" />
             ) : (
               <div className="w-full">
-                <VerdictDistributionChart data={verdictData} />
+                {verdictData ? <VerdictDistributionChart data={verdictData} /> : t("unavailable")}
               </div>
             )}
           </div>
@@ -580,7 +567,7 @@ export function OverviewView({
         <Card className="lg:col-span-7 flex flex-col">
           <CardHeader
             title={telemetry ? t("activityLatencyTitle") : t("activityOnlyTitle")}
-            subtitle={telemetry ? t("activityLatencySub") : t("activityOnlySub")}
+            subtitle={activityWindow && `${telemetry ? t("activityLatencySub") : t("activityOnlySub")} · ${windowLabel(activityWindow)}`}
             icon={<Activity className="h-4 w-4" />}
           />
           <div className="px-5 pb-5 flex-1">
