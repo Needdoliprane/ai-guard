@@ -386,11 +386,20 @@ fn explicit_conversation_is_pinned_before_execution_and_unknown_clients_are_refu
     let incompatible_settings: [fn(&mut SessionLaunchTemplateV1); 3] = [
         |template| template.command.argv.push("--unexpected".into()),
         |template| template.capture_output = true,
-        |template| template.runtime_kind = RuntimeKindV1::Podman,
+        |template| {
+            template.profile = "observe".into();
+            template.network = NetworkV1::Bridge;
+        },
     ];
     for change in incompatible_settings {
         let mut incompatible = conversation.clone();
         change(&mut incompatible);
         assert!(incompatible.validate().is_err());
     }
+    // M80: Podman + mediated broker_proxy_v1 on network=none + observe is admitted.
+    let mut podman_egress = conversation.clone();
+    podman_egress.runtime_kind = RuntimeKindV1::Podman;
+    podman_egress.profile = "observe".into();
+    podman_egress.egress = Some(crate::control::EgressLaunchV1::broker_proxy(3128).unwrap());
+    assert!(podman_egress.validate().is_ok());
 }

@@ -741,3 +741,158 @@ fn opus_033_workspace_ui_component_routes_wildcard_host_directly_to_gateway() {
         "OPUS-033: workspace UI networkpolicy.yaml must allow Traefik -> gateway:8787"
     );
 }
+
+/// OPUS-031 (G9a/G9b) & M80 Cilium kube-apiserver fix:
+/// Verifies the dedicated `web-egress-mediator` component in both DEV and QA overlays,
+/// minimal `create tokenreviews` RBAC, worker-v2-web -> mediator:3128 policy (zero public ipBlock),
+/// mediator RFC1918/link-local/CGNAT exclusions, and Cilium `toEntities: [kube-apiserver]` TCP 443/6443
+/// policies for both `app: gateway` and `app.kubernetes.io/name: ai-guard-web-egress`.
+#[test]
+fn opus_031_g9a_g9b_web_egress_mediator_and_cilium_kube_apiserver_manifests() {
+    let manifest = |rel: &str| read_manifest(&format!("deploy/kubernetes/homelab/{rel}"));
+
+    for overlay in ["dev", "qa"] {
+        let kust = manifest(&format!("overlays/{overlay}/kustomization.yaml"));
+        assert!(
+            kust.lines()
+                .any(|l| l.trim() == "- ../../components/web-egress-mediator"),
+            "OPUS-031 G9a: overlays/{overlay} must include components/web-egress-mediator"
+        );
+    }
+
+    let comp_dir = "components/web-egress-mediator";
+    let comp_kust = manifest(&format!("{comp_dir}/kustomization.yaml"));
+    for res in [
+        "serviceaccount.yaml",
+        "rbac.yaml",
+        "deployment.yaml",
+        "service.yaml",
+        "networkpolicies.yaml",
+        "cilium-kube-apiserver-egress.yaml",
+    ] {
+        assert!(
+            comp_kust.contains(res),
+            "OPUS-031 G9a: web-egress-mediator kustomization missing {res}"
+        );
+    }
+
+    // SA automount only on ai-guard-web-egress; gateway remains false.
+    let sa = manifest(&format!("{comp_dir}/serviceaccount.yaml"));
+    assert!(
+        sa.contains("name: ai-guard-web-egress")
+            && sa.contains("automountServiceAccountToken: true"),
+        "OPUS-031 G9a: mediator SA must enable automountServiceAccountToken for TokenReview"
+    );
+    let base_gw = manifest("base/gateway.yaml");
+    assert!(
+        base_gw.contains("automountServiceAccountToken: false"),
+        "OPUS-031 G9a: gateway Deployment must keep automountServiceAccountToken: false"
+    );
+
+    // RBAC strictly `create tokenreviews` on `authentication.k8s.io` only.
+    let rbac = manifest(&format!("{comp_dir}/rbac.yaml"));
+    for required in [
+        "kind: ClusterRole",
+        "kind: ClusterRoleBinding",
+        "authentication.k8s.io",
+        "tokenreviews",
+        "\"create\"",
+        "name: ai-guard-web-egress",
+    ] {
+        assert!(
+            rbac.contains(required),
+            "OPUS-031 G9a: rbac.yaml missing {required}"
+        );
+    }
+    for forbidden in ["secrets", "pods", "\"*\"", "list", "watch", "delete"] {
+        assert!(
+            !rbac.contains(forbidden),
+            "OPUS-031 G9a: rbac.yaml must not grant broad access ({forbidden})"
+        );
+    }
+
+    // Deployment runs `web-egress-mediator` in PSS restricted without egress-mode label.
+    let deploy = manifest(&format!("{comp_dir}/deployment.yaml"));
+    for required in [
+        "web-egress-mediator",
+        "/run/mediator/web-egress-mediator.json",
+        "serviceAccountName: ai-guard-web-egress",
+        "runAsNonRoot: true",
+        "readOnlyRootFilesystem: true",
+        "allowPrivilegeEscalation: false",
+        "containerPort: 3128",
+        "defaultMode: 256",
+    ] {
+        assert!(
+            deploy.contains(required),
+            "OPUS-031 G9a: deployment.yaml missing {required}"
+        );
+    }
+    assert!(
+        !deploy.contains("ai-guard.ovpt.io/egress-mode"),
+        "OPUS-031 G9b: mediator Pod must not carry ai-guard.ovpt.io/egress-mode label"
+    );
+
+    // Service exposes TCP 3128 ClusterIP.
+    let svc = manifest(&format!("{comp_dir}/service.yaml"));
+    assert!(
+        svc.contains("name: ai-guard-web-egress")
+            && svc.contains("type: ClusterIP")
+            && svc.contains("port: 3128"),
+        "OPUS-031 G9a: service.yaml must expose ClusterIP :3128"
+    );
+
+    // Mediator NetworkPolicies: worker-v2-web ingress only + gateway:8443 + public 443 w/ RFC1918/link-local/CGNAT except.
+    let med_np = manifest(&format!("{comp_dir}/networkpolicies.yaml"));
+    for required in [
+        "ai-guard.ovpt.io/egress-mode: c12-and-web-permits",
+        "port: 3128",
+        "app: gateway",
+        "port: 8443",
+        "cidr: 0.0.0.0/0",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "port: 443",
+    ] {
+        assert!(
+            med_np.contains(required),
+            "OPUS-031 G9b: mediator networkpolicies.yaml missing {required}"
+        );
+    }
+
+    // Worker-v2-web egress NetworkPolicy allows mediator:3128 with ZERO ipBlock.
+    let worker_np = manifest("components/aifm-worker-v2-egress/networkpolicies.yaml");
+    assert!(
+        worker_np.contains("ai-guard-web-egress") && worker_np.contains("3128"),
+        "OPUS-031 G9b: worker-v2-web NetworkPolicy must allow egress to ai-guard-web-egress:3128"
+    );
+    assert!(
+        !worker_np.contains("ipBlock"),
+        "OPUS-031 G1/G9b: worker-v2* NetworkPolicy must never contain any ipBlock"
+    );
+
+    // M80 CiliumNetworkPolicy: explicit `toEntities: [kube-apiserver]` TCP 443 & 6443
+    // for BOTH `app: gateway` and `app.kubernetes.io/name: ai-guard-web-egress`.
+    let cilium_np = manifest(&format!("{comp_dir}/cilium-kube-apiserver-egress.yaml"));
+    for required in [
+        "apiVersion: cilium.io/v2",
+        "kind: CiliumNetworkPolicy",
+        "name: ai-guard-gateway-kube-apiserver-egress",
+        "name: ai-guard-web-egress-kube-apiserver-egress",
+        "app: gateway",
+        "app.kubernetes.io/name: ai-guard-web-egress",
+        "toEntities:",
+        "- kube-apiserver",
+        "port: \"443\"",
+        "port: \"6443\"",
+    ] {
+        assert!(
+            cilium_np.contains(required),
+            "M80 Cilium fix: cilium-kube-apiserver-egress.yaml missing {required}"
+        );
+    }
+}

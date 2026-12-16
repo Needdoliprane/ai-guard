@@ -116,10 +116,12 @@ impl Store {
             Err(error) => return Err(error),
         };
         Ok(broker.incarnation_id == offer.incarnation
-            && broker
-                .authorities
-                .iter()
-                .any(|authority| authority.runtime_kind == BrokerRuntimeKindV1::Docker)
+            && broker.authorities.iter().any(|authority| {
+                matches!(
+                    authority.runtime_kind,
+                    BrokerRuntimeKindV1::Docker | BrokerRuntimeKindV1::Podman
+                )
+            })
             && broker.view_at(&format_time(now))?.state == BrokerStateV1::Current)
     }
 }

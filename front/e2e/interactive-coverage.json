@@ -1061,6 +1061,94 @@
       "api_route": "POST /api/v1/human/data-workspaces/{data_workspace_id}/kill-switch",
       "f5_persistence": "Unchecked by default; explicit opt-in purges workspace volumes on server",
       "spec": "e2e/demos/44-m58-surgical-killswitch-dual-live-proxy-sessions-b-cut-d-alive-checkpoints.spec.ts"
+    },
+    {
+      "id": "egress.live_simulator",
+      "view": "EgressView",
+      "label": "Simulateur live de destination réseau lecture seule (POST /api/v1/human/egress/simulate)",
+      "selector": "[data-testid=\"egress-sim-submit-btn\"]",
+      "modes": ["local_compose", "enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard", "user-1"],
+      "api_route": "POST /api/v1/human/egress/simulate",
+      "f5_persistence": "Pure read-only evaluation (mutated=false); zero state mutation",
+      "spec": "e2e/18-egress-7-views-live-and-rbac.spec.ts"
+    },
+    {
+      "id": "egress.tab_coverage",
+      "view": "EgressView",
+      "label": "Onglet État & Couverture réseau (capteur honnête, TLS opaque, médiateur)",
+      "selector": "[data-testid=\"egress-tab-coverage\"]",
+      "modes": ["local_compose", "enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard", "user-1"],
+      "api_route": "GET /api/v1/human/egress/coverage",
+      "f5_persistence": "Fresh server-evaluated coverage with honest macOS unobserved direct-attempt status",
+      "spec": "e2e/18-egress-7-views-live-and-rbac.spec.ts"
+    },
+    {
+      "id": "egress.tab_pending",
+      "view": "EgressView",
+      "label": "Onglet Demandes réseau en attente (file d'approbation temporaire)",
+      "selector": "[data-testid=\"egress-tab-pending\"]",
+      "modes": ["local_compose", "enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard", "user-1"],
+      "api_route": "GET /api/v1/human/egress/attempts",
+      "f5_persistence": "Pending review queue backed by durable audit events",
+      "spec": "e2e/18-egress-7-views-live-and-rbac.spec.ts"
+    },
+    {
+      "id": "egress.tab_grants",
+      "view": "EgressView",
+      "label": "Onglet Approbations temporaires bornées avec TTL et approbateur",
+      "selector": "[data-testid=\"egress-tab-grants\"]",
+      "modes": ["local_compose", "enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard", "user-1"],
+      "api_route": "GET /api/v1/human/egress/grants",
+      "f5_persistence": "Durable bounded grants and policy scopes reloaded across F5",
+      "spec": "e2e/18-egress-7-views-live-and-rbac.spec.ts"
+    },
+    {
+      "id": "egress.tab_revocations",
+      "view": "EgressView",
+      "label": "Onglet Révocations en direct avec progression durable Active → En application → Révoquée",
+      "selector": "[data-testid=\"egress-tab-revocations\"]",
+      "modes": ["local_compose", "enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard", "user-1"],
+      "api_route": "POST /api/v1/egress/policies/revoke",
+      "f5_persistence": "Revocation state persists across hard F5 reload",
+      "spec": "e2e/18-egress-7-views-live-and-rbac.spec.ts"
+    },
+    {
+      "id": "egress.tab_attempts",
+      "view": "EgressView",
+      "label": "Onglet Journal corrélé des décisions, permis et connexions observées",
+      "selector": "[data-testid=\"egress-tab-attempts\"]",
+      "modes": ["local_compose", "enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard", "user-1"],
+      "api_route": "GET /api/v1/human/egress/attempts",
+      "f5_persistence": "Cursor-paginated correlated audit trail with InspectionDrawer technical details",
+      "spec": "e2e/18-egress-7-views-live-and-rbac.spec.ts"
+    },
+    {
+      "id": "egress.tab_denied",
+      "view": "EgressView",
+      "label": "Onglet Tentatives refusées & blocages directs (default-deny, SSRF, CNI)",
+      "selector": "[data-testid=\"egress-tab-denied\"]",
+      "modes": ["local_compose", "enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard", "user-1"],
+      "api_route": "GET /api/v1/human/egress/attempts",
+      "f5_persistence": "Categorized denied attempts and direct-attempt drop records",
+      "spec": "e2e/18-egress-7-views-live-and-rbac.spec.ts"
+    },
+    {
+      "id": "egress.live_revoke_btn",
+      "view": "EgressView",
+      "label": "Révocation en direct depuis l'onglet Révocations",
+      "selector": "[data-testid=\"egress-live-revoke-btn\"]",
+      "modes": ["local_compose", "enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard"],
+      "api_route": "POST /api/v1/egress/policies/revoke",
+      "f5_persistence": "Audited revocation persisted across F5; absent for standard personal user",
+      "spec": "e2e/18-egress-7-views-live-and-rbac.spec.ts"
     }
   ]
 }

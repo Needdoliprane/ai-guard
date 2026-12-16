@@ -187,15 +187,20 @@ pub(super) fn check_material_with_egress(
     };
     let managed_egress_ok = match (&template.provider_resolution, &template.egress) {
         (None, None) => !profile.managed_clients && profile_egress.is_none(),
+        (None, Some(egress)) => {
+            !profile.managed_clients
+                && profile.policy_profile == "observe"
+                && profile_egress == Some(egress)
+                && template.conversation.is_some()
+        }
         (Some(resolution), Some(egress)) => {
             profile.managed_clients
                 && profile.providers_file.is_some()
                 && profile.policy_profile == "observe"
                 && profile_egress == Some(egress)
-                && template.conversation.is_none()
                 && resolution.transport == crate::provider::ClientTransport::Batch
         }
-        (Some(_), None) | (None, Some(_)) => false,
+        (Some(_), None) => false,
     };
     if template.image_ref != profile.image
         || template.profile != profile.policy_profile

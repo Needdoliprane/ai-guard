@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: ai-guard-web-egress
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard-web-egress
+    app.kubernetes.io/component: web-egress-mediator
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: ai-guard-web-egress
+  ports:
+    - name: proxy
+      port: 3128
+      targetPort: proxy
+      protocol: TCP

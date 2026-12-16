@@ -8,7 +8,9 @@ export const OPERATION_ORDER = ["resources_read", "events_read_metadata", "event
   "session_message_send", "session_messages_read", "session_attribution_read", "egress_policies_read", "egress_attempts_read", "egress_grants_read", "egress_coverage_read", "egress_summary_read", "egress_grant_approve", "egress_grant_revoke"];
 /** Operations served by the native build these fixtures describe; every other one is not_in_this_build unless a fixture says otherwise. */
 const SERVED = ["resources_read", "events_read_metadata", "events_read_content", "events_export", "events_stream", "journal_trends_read",
-  "summary_read", "brokers_read", "workers_read", "quota_read", "usage_read", "memberships_read", "configuration_read"];
+  "summary_read", "brokers_read", "workers_read", "quota_read", "usage_read", "memberships_read", "configuration_read",
+  "egress_policies_read", "egress_attempts_read", "egress_grants_read", "egress_coverage_read", "egress_summary_read",
+  "egress_grant_approve", "egress_grant_revoke"];
 const defaultAvailability = (operation) => SERVED.includes(operation) ? "available" : "not_in_this_build";
 /**
  * Explicit catalogue of one fixture context: `entries` maps an operation to [permission, scope, availability].

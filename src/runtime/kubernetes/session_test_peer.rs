@@ -250,6 +250,12 @@ impl SessionTestPeer {
     pub(crate) fn ca(&self) -> &Path {
         &self.material.ca
     }
+    pub(crate) fn certificate(&self) -> &Path {
+        &self.material.certificate
+    }
+    pub(crate) fn key(&self) -> &Path {
+        &self.material.key
+    }
     pub(crate) fn respond(
         &self,
         responder: impl FnMut(&PeerRequest) -> PeerReply + Send + 'static,

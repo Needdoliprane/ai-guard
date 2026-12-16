@@ -327,6 +327,10 @@ const fn served(operation: HumanOperationV1, owned_profile: bool) -> bool {
                 | O::SessionLaunch
                 | O::SessionMessageSend
                 | O::EgressPoliciesRead
+                | O::EgressAttemptsRead
+                | O::EgressGrantsRead
+                | O::EgressCoverageRead
+                | O::EgressSummaryRead
                 | O::EgressGrantApprove
                 | O::EgressGrantRevoke
         ))

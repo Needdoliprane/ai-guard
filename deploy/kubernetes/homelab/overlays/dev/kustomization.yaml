@@ -6,6 +6,7 @@ resources:
 components:
   - ../../components/interconnect-aifm-guardport
   - ../../components/aifm-worker-v2-egress
+  - ../../components/web-egress-mediator
 patches:
   - path: gateway-pvc-patch.yaml
   - path: ingress-trusted-forwarder-patch.yaml

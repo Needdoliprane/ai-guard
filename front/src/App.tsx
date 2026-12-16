@@ -57,7 +57,11 @@ import { EgressView } from "./views/EgressView.tsx";
 import { SupervisionView } from "./views/SupervisionView.tsx";
 import { JournalView } from "./views/JournalView.tsx";
 import { UsersView } from "./views/UsersView.tsx";
-import { UsageView } from "./views/UsageView.tsx";
+import {
+  INITIAL_USAGE_NAVIGATION,
+  UsageView,
+  type UsageNavigationState,
+} from "./views/UsageView.tsx";
 import { ConfigurationView } from "./views/ConfigurationView.tsx";
 import { cn } from "./ui/cn.ts";
 
@@ -149,6 +153,7 @@ function WorkspaceApp() {
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const [egressAutoDraft, setEgressAutoDraft] = useState<EgressWizardInitialDraft | null>(null);
   const [sessionAutoWizard, setSessionAutoWizard] = useState(false);
+  const [usageNavigation, setUsageNavigation] = useState<UsageNavigationState>(INITIAL_USAGE_NAVIGATION);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [now, setNow] = useState(() => Date.now());
 
@@ -212,6 +217,7 @@ function WorkspaceApp() {
     setMobileMenuOpen(false);
     setEgressAutoDraft(null);
     setSessionAutoWizard(false);
+    setUsageNavigation(INITIAL_USAGE_NAVIGATION);
     if (notice) setLoginNotice({ text: notice, tone });
   }, [toast]);
 
@@ -267,6 +273,7 @@ function WorkspaceApp() {
       setPaletteOpen(false);
       setSimulatorOpen(false);
       setMobileMenuOpen(false);
+      setUsageNavigation(INITIAL_USAGE_NAVIGATION);
 
       const client = new HumanApiClient(bearer, {
         onAuthentication: (err) => {
@@ -287,6 +294,7 @@ function WorkspaceApp() {
           setPendingApprovals(0);
           setPaletteOpen(false);
           setSimulatorOpen(false);
+          setUsageNavigation(INITIAL_USAGE_NAVIGATION);
           if (freshIdentity) setIdentity(freshIdentity);
           toast.info(errorMessage(err, localeRef.current));
         },
@@ -377,6 +385,7 @@ function WorkspaceApp() {
     setPendingApprovals(0);
     setSimulatorOpen(false);
     setPaletteOpen(false);
+    setUsageNavigation(INITIAL_USAGE_NAVIGATION);
 
     if (oidc) {
       try {
@@ -416,6 +425,7 @@ function WorkspaceApp() {
       const selected = api.selectContext(next.id);
       toast.clear();
       setContext(selected);
+      setUsageNavigation(INITIAL_USAGE_NAVIGATION);
       navigateView(can(selected, "summary_read") ? "overview" : "sessions", true);
     } catch (err) {
       toast.error(errorMessage(err, locale));
@@ -487,8 +497,17 @@ function WorkspaceApp() {
       });
     }
 
-    // 4. Accès réseau
-    if (can(context, "egress_policies_read") || can(context, "egress_grant_approve") || isAdmin) {
+    // 4. Accès réseau (any granted & served egress operation, or administration)
+    if (
+      can(context, "egress_policies_read") ||
+      can(context, "egress_attempts_read") ||
+      can(context, "egress_grants_read") ||
+      can(context, "egress_coverage_read") ||
+      can(context, "egress_summary_read") ||
+      can(context, "egress_grant_approve") ||
+      can(context, "egress_grant_revoke") ||
+      isAdmin
+    ) {
       primary.push({
         id: "egress",
         label: t("navEgress"),
@@ -1107,6 +1126,7 @@ function WorkspaceApp() {
           />
         ) : view === "egress" ? (
           <EgressView
+            key={JSON.stringify([context.id, context.authorization_version])}
             api={api}
             context={context}
             capabilities={runtimeCaps}
@@ -1132,7 +1152,13 @@ function WorkspaceApp() {
             onContextChanged={() => void refreshIdentity()}
           />
         ) : view === "usage" ? (
-          <UsageView api={api} context={context} refreshSignal={refreshSignal} />
+          <UsageView
+            api={api}
+            context={context}
+            refreshSignal={refreshSignal}
+            navigation={usageNavigation}
+            onNavigationChange={setUsageNavigation}
+          />
         ) : view === "configuration" ? (
           <ConfigurationView api={api} capabilities={runtimeCaps} refreshSignal={refreshSignal} />
         ) : null}

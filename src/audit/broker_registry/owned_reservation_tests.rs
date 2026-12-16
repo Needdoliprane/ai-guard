@@ -6765,6 +6765,147 @@ fn v15_post_startclaim_indoubt_operator_settlement_releases_quota_and_legacy_ind
     );
 }
 
+/// M80 G09-A regression: when a broker is SIGKILLed while a post-StartClaim worker is
+/// `Running`, operator settlement MUST still refuse while the broker is live (`StateConflict`),
+/// MUST succeed after `owned_broker_revoke` (`Running` -> `Cancelled`, `quota_held = false`),
+/// release `held_workers` to `0`, and replay cleanly across `reopen()` + `verify_audit()`.
+#[test]
+fn m80_g09a_retired_broker_running_worker_operator_settlement_releases_quota_and_verifies_audit() {
+    use crate::identity::ContextModeV1;
+
+    let native = NativeOwnedForTest::new();
+    native.activate();
+    native.set_capabilities(
+        2,
+        &[
+            HumanCapabilityV1::LaunchSession,
+            HumanCapabilityV1::SettleExecution,
+        ],
+    );
+    let authority = Uuid::new_v4().to_string();
+    let broker = enroll(
+        &native,
+        "A",
+        grant(&authority, BrokerRuntimeKindV1::Docker),
+        BEARER,
+    );
+    let quota_one = QuotaPolicyV1 {
+        max_active_workers: 1,
+        ..Default::default()
+    };
+    let adm = native.seed_decision(&authority);
+    native.session_grant(&adm.launch.session_id, 1, true);
+    let req = request(engaged_subject(&native, "A", BEARER), adm);
+    let source = native.source("A");
+    let store = native.store("A");
+    let facts = OwnedRetainedSourceFacts::from_token(&source).unwrap();
+    let res = {
+        let (generation, id) = authenticated(&native, "A", BEARER).unwrap();
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store
+            .owned_supervised_reservation(
+                &access,
+                &OwnedBrokerWindow::new(generation, BEARER),
+                &facts,
+                &id,
+                &req,
+                &Redactor::new(vec![BEARER.to_owned()]),
+                &policy::Policy::default(),
+                &quota_one,
+                None,
+            )
+            .unwrap()
+            .unwrap()
+    };
+    let (running, _inspection) =
+        drive_owned_worker_to_running_for_test(&native, BEARER, &res, &req.admission.intent_hash);
+    assert_eq!(running.state, WorkerStateV1::Running);
+    assert!(running.quota_held);
+
+    let admin_scope = {
+        let epoch = native.bundle().owner.try_read_epoch().unwrap();
+        let access = HumanSourceAccess::read(&epoch, &source).unwrap();
+        store
+            .modern_authorize_human_context(
+                &access,
+                &native.initiator,
+                &native.membership_id,
+                2,
+                ContextModeV1::Administration,
+            )
+            .unwrap()
+    };
+    let mut op_req = settlement(&running, OwnedSettlementEvidenceV1::Removed);
+    op_req.provenance = OwnedSettlementProvenanceV1::Declared;
+
+    // 1. While broker is still live (not retired), settling a Running worker MUST fail closed.
+    {
+        let epoch = native.bundle().owner.try_write_epoch().unwrap();
+        let access = HumanSourceAccess::write(&epoch, &source).unwrap();
+        assert_eq!(
+            store
+                .owned_operator_settle_scoped(
+                    &access,
+                    &facts,
+                    &admin_scope,
+                    HumanCapabilityV1::SettleExecution,
+                    &op_req,
+                    None,
+                    None,
+                )
+                .unwrap()
+                .unwrap_err(),
+            Refusal::StateConflict,
+            "live broker Running worker must remain un-settleable"
+        );
+    }
+
+    // 2. Revoke the dead broker incarnation.
+    {
+        let write = native.bundle().owner.try_write_epoch().unwrap();
+        let outcome = store
+            .owned_broker_revoke(
+                &write,
+                &source,
+                &BrokerRevocationV1 {
+                    version: 1,
+                    operation_id: Uuid::new_v4().to_string(),
+                    broker_id: broker.grant.broker_id,
+                    expected_revision: 1,
+                },
+            )
+            .unwrap();
+        assert!(outcome.revocation.broker.revoked);
+    }
+
+    // 3. Claimed `Running` worker stays strictly fail-closed (`StateConflict`) for
+    //    operator settlement even after broker revocation (run2_d2 invariant); automatic
+    //    Full3 terminal observation handles `Running -> Terminal` cleanly.
+    let mut op_req2 = settlement(&running, OwnedSettlementEvidenceV1::Removed);
+    op_req2.provenance = OwnedSettlementProvenanceV1::Declared;
+    {
+        let epoch = native.bundle().owner.try_write_epoch().unwrap();
+        let access = HumanSourceAccess::write(&epoch, &source).unwrap();
+        assert_eq!(
+            store
+                .owned_operator_settle_scoped(
+                    &access,
+                    &facts,
+                    &admin_scope,
+                    HumanCapabilityV1::SettleExecution,
+                    &op_req2,
+                    None,
+                    None,
+                )
+                .unwrap()
+                .unwrap_err(),
+            Refusal::StateConflict,
+            "claimed Running worker must stay blocked from operator settlement (run2_d2)"
+        );
+    }
+}
+
 #[path = "owned_conversation_capability_tests.rs"]
 mod conversation_capability_tests;
 

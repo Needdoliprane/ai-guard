@@ -884,7 +884,7 @@ pub(super) fn inspection(
     })
 }
 
-pub(super) fn observation_dto(
+pub(crate) fn observation_dto(
     worker: &WorkerV1,
     observation: &ContainerObservation,
 ) -> Result<RuntimeObservationV1> {

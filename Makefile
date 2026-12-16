@@ -169,7 +169,7 @@ CFG_K8S                := $(AIGUARD_CONFIG)/kubernetes
 	demo test-quick test-quick-ci examples \
 	example-quickstart example-egress example-broker-export example-persistent-session \
 	example-sso example-guardport-unleash example-k8s-aifm \
-	status logs verify-audit down down-all reset check-ports \
+	status logs verify-audit qualify-g07-oauth down down-all reset check-ports \
 	check-prereqs check-docker check-podman check-k8s \
 	build-cli build-front build-images-docker build-images-podman \
 	native-local-sqlite native-local-guardport native-local-aifm \
@@ -616,6 +616,18 @@ verify-audit:
 	fi; \
 	printf '[audit] Vérification cryptographique de la chaîne d’audit via http://127.0.0.1:%s...\n' "$(GATEWAY_PORT)"; \
 	"$$bin" verify-audit --gateway "http://127.0.0.1:$(GATEWAY_PORT)" --credential-file "$$cred"
+
+qualify-g07-oauth:
+	@set -eu; \
+	bin=""; \
+	for b in "$(CARGO_TARGET_DIR)/debug/agentsandbox" "$(CARGO_TARGET_DIR)/release/agentsandbox" "$(AIGUARD_BIN)"; do \
+	  [ -x "$$b" ] && bin="$$b" && break; \
+	done; \
+	if [ -z "$$bin" ]; then \
+	  $(MAKE) --no-print-directory build-cli; \
+	  bin="$(AIGUARD_BIN)"; \
+	fi; \
+	"$$bin" qualify-g07-oauth $(QUALIFY_G07_ARGS)
 
 down: down-native-local-sqlite
 	@set -eu; \

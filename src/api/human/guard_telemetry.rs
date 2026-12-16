@@ -1,19 +1,28 @@
-//! Human API routes for UI 2026 Gaps 1–3:
+//! Human API routes for UI 2026 Gaps 1–3 & Egress 7-view suite:
 //! - `GET /api/v1/human/guard/telemetry?window=1h|6h|24h|7d`
 //! - `GET /api/v1/human/approvals`
 //! - `POST /api/v1/human/approvals/{approval_id}/decide`
 //! - `GET /api/v1/human/egress/policies`
+//! - `GET /api/v1/human/egress/attempts`
+//! - `GET /api/v1/human/egress/grants`
+//! - `GET /api/v1/human/egress/coverage`
+//! - `GET /api/v1/human/egress/summary`
+//! - `POST /api/v1/human/egress/simulate`
 
 use super::*;
 use crate::audit::human::{
     guard_telemetry::{
-        GuardTelemetryResponseV1, HumanApprovalsResponseV1, HumanEgressPoliciesResponseV1,
+        GuardTelemetryResponseV1, HumanApprovalsResponseV1, HumanEgressAttemptsQueryV1,
+        HumanEgressAttemptsResponseV1, HumanEgressCoverageResponseV1, HumanEgressGrantsQueryV1,
+        HumanEgressGrantsResponseV1, HumanEgressPoliciesResponseV1, HumanEgressSimulateInputV1,
+        HumanEgressSimulateResponseV1, HumanEgressSummaryResponseV1,
     },
     trends::TrendWindow,
 };
 use chrono::Utc;
 
 pub(crate) const APPROVAL_DECIDE_BODY_MAX_BYTES: usize = 8 * 1024;
+pub(crate) const EGRESS_SIMULATE_BODY_MAX_BYTES: usize = 8 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -362,6 +371,359 @@ pub(super) async fn egress_policies_list(
         if store.redactor_union(&proof.redactor).value(&value) != value {
             return Err(store_failure(anyhow::anyhow!(
                 "human egress policies require redaction"
+            )));
+        }
+        current.ensure_valid().map_err(state_failure)?;
+        Ok(Json(body))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct EgressAttemptsQuery {
+    #[serde(default)]
+    limit: Option<u16>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    outcome: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    host: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct EgressGrantsQuery {
+    #[serde(default)]
+    limit: Option<u16>,
+    #[serde(default)]
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HumanEgressSimulateRequestV1 {
+    version: u8,
+    host: String,
+    port: u16,
+    #[serde(default)]
+    protocol: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+pub(super) async fn egress_attempts_list(
+    proof: VerifiedHuman,
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    query: Result<Query<EgressAttemptsQuery>, QueryRejection>,
+) -> ApiResult<Json<HumanEgressAttemptsResponseV1>> {
+    let Query(query) = query.map_err(|_| invalid_request())?;
+    let limit = match query.limit {
+        Some(0) | Some(101..) => return Err(invalid_request()),
+        Some(n) => usize::from(n),
+        None => 50,
+    };
+    let cursor_seq = match query.cursor {
+        Some(raw) => {
+            let parsed = raw
+                .parse::<i64>()
+                .ok()
+                .filter(|v| *v > 0 && v.to_string() == raw)
+                .ok_or_else(invalid_request)?;
+            Some(parsed)
+        }
+        None => None,
+    };
+    let outcome = match query.outcome {
+        Some(raw) if matches!(raw.as_str(), "allow" | "deny" | "review" | "direct_drop") => {
+            Some(raw)
+        }
+        Some(_) => return Err(invalid_request()),
+        None => None,
+    };
+    let session_id = match query.session_id {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(|c| c.is_control())
+            {
+                return Err(invalid_request());
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+    let host = match query.host {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(|c| c.is_control())
+            {
+                return Err(invalid_request());
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+    let parsed_query = HumanEgressAttemptsQueryV1 {
+        limit,
+        cursor_seq,
+        outcome,
+        session_id,
+        host,
+    };
+    let selected = headers.clone();
+    run_human(&state, &proof, Some(&selected), move |state, proof| {
+        let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
+        let owned = state
+            .owned_human
+            .as_ref()
+            .ok_or_else(human_sources::unavailable)?;
+        let index = owned_context_source(&state, &proof, &tenant)?;
+        let store = tenant.store.sqlite_api()?;
+        let body =
+            owned.human_egress_attempts(index, store, &scope, &parsed_query, &proof.redactor)?;
+        reauthenticate(&state, &proof)?;
+        let (current, _, _) = selected_context(&state, &proof, &headers)?;
+        if current.id != context.id
+            || current.authorization_version != context.authorization_version
+        {
+            return Err(context_failure("context_revoked"));
+        }
+        let value = serde_json::to_value(&body).map_err(|_| invalid_request())?;
+        if store.redactor_union(&proof.redactor).value(&value) != value {
+            return Err(store_failure(anyhow::anyhow!(
+                "human egress attempts require redaction"
+            )));
+        }
+        current.ensure_valid().map_err(state_failure)?;
+        Ok(Json(body))
+    })
+    .await
+}
+
+pub(super) async fn egress_grants_list(
+    proof: VerifiedHuman,
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    query: Result<Query<EgressGrantsQuery>, QueryRejection>,
+) -> ApiResult<Json<HumanEgressGrantsResponseV1>> {
+    let Query(query) = query.map_err(|_| invalid_request())?;
+    let limit = match query.limit {
+        Some(0) | Some(101..) => return Err(invalid_request()),
+        Some(n) => usize::from(n),
+        None => 50,
+    };
+    let status = match query.status {
+        Some(raw)
+            if matches!(
+                raw.as_str(),
+                "active" | "pending" | "expired" | "revoked" | "revoke_requested"
+            ) =>
+        {
+            Some(raw)
+        }
+        Some(_) => return Err(invalid_request()),
+        None => None,
+    };
+    let parsed_query = HumanEgressGrantsQueryV1 { limit, status };
+    let selected = headers.clone();
+    run_human(&state, &proof, Some(&selected), move |state, proof| {
+        let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
+        let owned = state
+            .owned_human
+            .as_ref()
+            .ok_or_else(human_sources::unavailable)?;
+        let index = owned_context_source(&state, &proof, &tenant)?;
+        let store = tenant.store.sqlite_api()?;
+        let body =
+            owned.human_egress_grants(index, store, &scope, &parsed_query, &proof.redactor)?;
+        reauthenticate(&state, &proof)?;
+        let (current, _, _) = selected_context(&state, &proof, &headers)?;
+        if current.id != context.id
+            || current.authorization_version != context.authorization_version
+        {
+            return Err(context_failure("context_revoked"));
+        }
+        let value = serde_json::to_value(&body).map_err(|_| invalid_request())?;
+        if store.redactor_union(&proof.redactor).value(&value) != value {
+            return Err(store_failure(anyhow::anyhow!(
+                "human egress grants require redaction"
+            )));
+        }
+        current.ensure_valid().map_err(state_failure)?;
+        Ok(Json(body))
+    })
+    .await
+}
+
+pub(super) async fn egress_coverage_get(
+    proof: VerifiedHuman,
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    request_uri: axum::http::Uri,
+) -> ApiResult<Json<HumanEgressCoverageResponseV1>> {
+    if request_uri.query().is_some() {
+        return Err(invalid_request());
+    }
+    let selected = headers.clone();
+    run_human(&state, &proof, Some(&selected), move |state, proof| {
+        let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
+        let owned = state
+            .owned_human
+            .as_ref()
+            .ok_or_else(human_sources::unavailable)?;
+        let index = owned_context_source(&state, &proof, &tenant)?;
+        let store = tenant.store.sqlite_api()?;
+        let mediator_configured = state
+            .aifm
+            .as_ref()
+            .is_some_and(|svc| svc.web_egress_mediator_configured());
+        let body = owned.human_egress_coverage(
+            index,
+            store,
+            &scope,
+            mediator_configured,
+            &proof.redactor,
+        )?;
+        reauthenticate(&state, &proof)?;
+        let (current, _, _) = selected_context(&state, &proof, &headers)?;
+        if current.id != context.id
+            || current.authorization_version != context.authorization_version
+        {
+            return Err(context_failure("context_revoked"));
+        }
+        let value = serde_json::to_value(&body).map_err(|_| invalid_request())?;
+        if store.redactor_union(&proof.redactor).value(&value) != value {
+            return Err(store_failure(anyhow::anyhow!(
+                "human egress coverage requires redaction"
+            )));
+        }
+        current.ensure_valid().map_err(state_failure)?;
+        Ok(Json(body))
+    })
+    .await
+}
+
+pub(super) async fn egress_summary_get(
+    proof: VerifiedHuman,
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    request_uri: axum::http::Uri,
+) -> ApiResult<Json<HumanEgressSummaryResponseV1>> {
+    if request_uri.query().is_some() {
+        return Err(invalid_request());
+    }
+    let selected = headers.clone();
+    run_human(&state, &proof, Some(&selected), move |state, proof| {
+        let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
+        let owned = state
+            .owned_human
+            .as_ref()
+            .ok_or_else(human_sources::unavailable)?;
+        let index = owned_context_source(&state, &proof, &tenant)?;
+        let store = tenant.store.sqlite_api()?;
+        let live_ks = state
+            .guard_v1
+            .kill_switch()
+            .active_records(Some(&tenant.tenant_id));
+        let body = owned.human_egress_summary(index, store, &scope, &live_ks, &proof.redactor)?;
+        reauthenticate(&state, &proof)?;
+        let (current, _, _) = selected_context(&state, &proof, &headers)?;
+        if current.id != context.id
+            || current.authorization_version != context.authorization_version
+        {
+            return Err(context_failure("context_revoked"));
+        }
+        let value = serde_json::to_value(&body).map_err(|_| invalid_request())?;
+        if store.redactor_union(&proof.redactor).value(&value) != value {
+            return Err(store_failure(anyhow::anyhow!(
+                "human egress summary requires redaction"
+            )));
+        }
+        current.ensure_valid().map_err(state_failure)?;
+        Ok(Json(body))
+    })
+    .await
+}
+
+pub(super) async fn egress_simulate_post(
+    State(state): State<GatewayState>,
+    request: Request,
+) -> ApiResult<Json<HumanEgressSimulateResponseV1>> {
+    let (mut parts, body) = request.into_parts();
+    if parts.uri.query().is_some() {
+        return Err(invalid_request());
+    }
+    let proof = VerifiedHuman::from_request_parts(&mut parts, &state).await?;
+    let headers = parts.headers.clone();
+    let (_, req) = delegated_change_body::<HumanEgressSimulateRequestV1>(
+        Request::from_parts(parts, body),
+        EGRESS_SIMULATE_BODY_MAX_BYTES,
+        invalid_request,
+    )
+    .await?;
+    if req.version != 1
+        || req.host.trim().is_empty()
+        || req.host.len() > 253
+        || req.host.chars().any(|c| c.is_control())
+        || req.port == 0
+    {
+        return Err(invalid_request());
+    }
+    let protocol = match req.protocol.as_deref() {
+        None | Some("tcp") => "tcp".to_owned(),
+        Some("https") => "https".to_owned(),
+        Some("http") => "http".to_owned(),
+        Some(_) => return Err(invalid_request()),
+    };
+    let session_id = match req.session_id {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() > 128 || trimmed.chars().any(|c| c.is_control()) {
+                return Err(invalid_request());
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        None => None,
+    };
+    let input = HumanEgressSimulateInputV1 {
+        host: req.host,
+        port: req.port,
+        protocol,
+        session_id,
+    };
+    let selected = headers.clone();
+    run_human(&state, &proof, Some(&selected), move |state, proof| {
+        let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
+        let owned = state
+            .owned_human
+            .as_ref()
+            .ok_or_else(human_sources::unavailable)?;
+        let index = owned_context_source(&state, &proof, &tenant)?;
+        let store = tenant.store.sqlite_api()?;
+        let live_ks = state
+            .guard_v1
+            .kill_switch()
+            .active_records(Some(&tenant.tenant_id));
+        let body =
+            owned.human_egress_simulate(index, store, &scope, &input, &live_ks, &proof.redactor)?;
+        reauthenticate(&state, &proof)?;
+        let (current, _, _) = selected_context(&state, &proof, &headers)?;
+        if current.id != context.id
+            || current.authorization_version != context.authorization_version
+        {
+            return Err(context_failure("context_revoked"));
+        }
+        let value = serde_json::to_value(&body).map_err(|_| invalid_request())?;
+        if store.redactor_union(&proof.redactor).value(&value) != value {
+            return Err(store_failure(anyhow::anyhow!(
+                "human egress simulate requires redaction"
             )));
         }
         current.ensure_valid().map_err(state_failure)?;

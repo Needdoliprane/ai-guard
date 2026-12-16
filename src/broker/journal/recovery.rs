@@ -1403,6 +1403,15 @@ fn admit_claimed_report(
     Ok(ExistingProfileV1::Stops(stops))
 }
 
+#[derive(Clone)]
+pub(in crate::broker) struct RecoveredUnobservedWorkerV1 {
+    pub operation_id: Uuid,
+    pub source_revision: u64,
+    pub worker: WorkerV1,
+    pub authority: RuntimeAuthority,
+    pub owned: OwnedContainerSnapshot,
+}
+
 impl StopRecoveryReportV1 {
     #[cfg(test)]
     pub(super) fn test_retained_core(&self) -> JournalResult<Arc<Inner>> {
@@ -1601,6 +1610,70 @@ impl StopRecoveryReportV1 {
     }
     pub fn jobs(&self) -> &[RecoveredJobV1] {
         &self.jobs
+    }
+
+    /// M80 G09-A: Extract unretired, non-terminal post-StartClaim workers from the verified
+    /// recovery report (whether or not a local `Cancel` command was recorded) so
+    /// `--enforcer-full3-existing` can observe the exact journal-bound container handle and
+    /// publish its verified terminal exit back to the gateway without admitting any new start.
+    pub(in crate::broker) fn unobserved_full3_workers(&self) -> Vec<RecoveredUnobservedWorkerV1> {
+        let mut out = Vec::new();
+        for summary in &self.jobs {
+            let Some(target) = summary.stops().iter().find(|target| {
+                matches!(&target.arm().subject, ArmSubjectV1::Worker)
+                    && target.retirement().is_none()
+                    && !target.observed_terminal()
+            }) else {
+                continue;
+            };
+            let Ok((Some(job), None, false)) = self.reader.ordinary().read_job(
+                summary.operation_id(),
+                &mut Usage::default(),
+                &mut RecoveryBlobBytes::default(),
+            ) else {
+                continue;
+            };
+            let Some(metadata) = job.metadata.as_ref() else {
+                continue;
+            };
+            let Some(v5) = metadata.checkpoint.retirement() else {
+                continue;
+            };
+            let expected_cid = target.owned().handle.id();
+            let mut latest_worker: Option<WorkerV1> = None;
+            for entry in v5.outbox().lifecycle().broker().supervision().operations() {
+                let candidate = match entry {
+                    SupervisionOperationV1::WorkerClaim {
+                        response: Some(resp),
+                        ..
+                    } => Some(&resp.worker),
+                    SupervisionOperationV1::WorkerMutation {
+                        response: Some(resp),
+                        ..
+                    } => Some(&resp.worker),
+                    _ => None,
+                };
+                if let Some(worker) = candidate
+                    && worker.quota_held
+                    && worker.attempt.container_id.as_deref() == Some(expected_cid)
+                    && latest_worker
+                        .as_ref()
+                        .is_none_or(|prev| worker.revision >= prev.revision)
+                {
+                    latest_worker = Some(worker.clone());
+                }
+            }
+            if let Some(worker) = latest_worker {
+                out.push(RecoveredUnobservedWorkerV1 {
+                    operation_id: summary.operation_id(),
+                    source_revision: summary.head().revision(),
+                    worker,
+                    authority: target.authority().clone(),
+                    owned: target.owned().clone(),
+                });
+            }
+        }
+        out
     }
 
     /// Select a Running attempt still confirmed by the latest worker change,

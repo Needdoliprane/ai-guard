@@ -371,7 +371,12 @@ pub(crate) fn prepare_native_launch_submission(
         "native launch preparation refuses bridged worker networking"
     );
     match (&template.provider_resolution, &template.egress) {
-        (None, None) => {
+        (None, maybe_egress)
+            if maybe_egress.is_none()
+                || (template.conversation.is_some()
+                    && template.profile == "observe"
+                    && options.profile == "observe") =>
+        {
             ensure!(
                 options.client.is_none()
                     && options.auth_mode.is_none()
@@ -387,7 +392,7 @@ pub(crate) fn prepare_native_launch_submission(
                     operation_id,
                     session_id: material.session_id,
                     control_literals,
-                    egress: None,
+                    egress: maybe_egress.as_ref(),
                     provider_binding_id: None,
                 },
             )
@@ -405,7 +410,7 @@ pub(crate) fn prepare_native_launch_submission(
                 "the broker profile does not reproduce the native launch template"
             );
             plan.request = request;
-            validate_provider_plan(&plan, None)?;
+            validate_provider_plan(&plan, maybe_egress.as_ref())?;
             let intent = ExecutionIntentV1::from_projection(
                 plan.version,
                 plan.operation_id,
@@ -414,7 +419,7 @@ pub(crate) fn prepare_native_launch_submission(
                 plan.request,
                 plan.provider_input,
                 None,
-                None,
+                maybe_egress.clone(),
                 Some(crate::broker::intent::OwnedLaunchCommitmentV1 {
                     conversation: template.conversation.clone(),
                     launch_operation_id: material.launch_operation_id,
@@ -430,11 +435,10 @@ pub(crate) fn prepare_native_launch_submission(
         }
         (Some(expected_resolution), Some(expected_egress)) => {
             ensure!(
-                template.conversation.is_none()
-                    && template.profile == "observe"
+                template.profile == "observe"
                     && options.profile == "observe"
                     && expected_resolution.transport == ClientTransport::Batch,
-                "native managed egress launch requires batch mode with observe policy"
+                "native managed egress launch requires observe policy and mediated broker_proxy_v1"
             );
             let expected_client = match expected_resolution.client {
                 ClientKind::Codex => "codex",
@@ -511,7 +515,7 @@ pub(crate) fn prepare_native_launch_submission(
                     .map(|reference| (reference.binding_id, reference.file_name, reference.digest)),
                 Some(expected_egress.clone()),
                 Some(crate::broker::intent::OwnedLaunchCommitmentV1 {
-                    conversation: None,
+                    conversation: template.conversation.clone(),
                     launch_operation_id: material.launch_operation_id,
                     material_hash,
                 }),
@@ -523,8 +527,8 @@ pub(crate) fn prepare_native_launch_submission(
                 launch: None,
             })
         }
-        (Some(_), None) | (None, Some(_)) => Err(anyhow!(
-            "owned mediated egress requires a managed batch provider launch"
+        (Some(_), None) | (None, _) => Err(anyhow!(
+            "owned mediated egress requires a managed or conversation launch with observe policy"
         )),
     }
 }

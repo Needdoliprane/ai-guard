@@ -1,0 +1,86 @@
+# OPUS-031 (G9b): NetworkPolicies for the Web Egress Mediator PEP.
+# 1. Mediator Ingress: ONLY `ai-guard.ovpt.io/egress-mode: c12-and-web-permits` worker pods on TCP 3128.
+# 2. Mediator Egress: gateway:8443 (mTLS mediated-connect), CoreDNS:53, and public TCP 443
+#    excluding RFC 1918, loopback, link-local, CGNAT, and cluster Service CIDRs.
+# 3. Gateway Ingress: allow `ai-guard-web-egress` -> `app: gateway` TCP 8443.
+# NOTE: Mediator pod does NOT carry `ai-guard.ovpt.io/egress-mode`, so worker-v2* policies never select it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-guard-web-egress-mediator
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard-web-egress
+    app.kubernetes.io/component: web-egress-mediator
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: ai-guard-web-egress
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/managed-by: ai-guard
+              ai-guard.ovpt.io/egress-mode: c12-and-web-permits
+      ports:
+        - protocol: TCP
+          port: 3128
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: gateway
+      ports:
+        - protocol: TCP
+          port: 8443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-guard-gateway-from-web-egress
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard-web-egress
+    app.kubernetes.io/component: web-egress-mediator
+spec:
+  podSelector:
+    matchLabels:
+      app: gateway
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ai-guard-web-egress
+      ports:
+        - protocol: TCP
+          port: 8443

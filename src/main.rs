@@ -102,6 +102,10 @@ enum Command {
     HttpRelay(HttpRelayArgs),
     /// Isolated model TLS transport; fixed model:8080 upstream, no control credentials.
     ModelIngress(ModelIngressArgs),
+    /// OPUS-031 Phase 2: Dedicated Web Egress CONNECT Mediator PEP for worker-v2-web pods.
+    WebEgressMediator(agentsandbox::egress::web_mediator_cli::WebEgressMediatorArgs),
+    /// Guided Gate G07 OAuth subscription qualification (Codex + Claude Code, zero-secret receipt).
+    QualifyG07Oauth(agentsandbox::qualify_g07_oauth::QualifyG07OauthArgs),
     /// Provision local TLS volumes explicitly, without starting model/gateway.
     ModelTls(agentsandbox::model_tls::ModelTlsArgs),
     #[command(name = "__model-tls-import", hide = true)]
@@ -1523,6 +1527,12 @@ async fn run(matches: clap::ArgMatches) -> Result<()> {
                 ],
             );
             agentsandbox::tls::serve(listener, router, identity, shutdown).await?;
+        }
+        Command::WebEgressMediator(args) => {
+            agentsandbox::egress::web_mediator_cli::run_cli(args).await?;
+        }
+        Command::QualifyG07Oauth(args) => {
+            agentsandbox::qualify_g07_oauth::run_cli(args)?;
         }
         Command::Healthcheck { url: urls, ca_file } => {
             anyhow::ensure!(urls.len() <= 8, "Healthcheck limité à huit destinations");

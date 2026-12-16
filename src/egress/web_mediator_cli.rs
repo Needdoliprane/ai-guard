@@ -1,0 +1,477 @@
+//! OPUS-031 Phase 2 (G8): CLI runner & closed configuration for
+//! `agentsandbox web-egress-mediator`.
+//!
+//! Enforces `deny_unknown_fields`, mandatory pinned HTTPS + mTLS to the gateway
+//! (`POST /api/v1/installations/{id}/egress/mediated-connect`), `0600`/`0400`
+//! `PrivateFile` credential loading for the `egress_mediator` token, and bounded
+//! concurrency over `WebEgressMediator`.
+
+use crate::aifm::{MediatedConnectDecisionV1, MediatedConnectRequestV1};
+use crate::control_fs::PrivateFile;
+use crate::egress::web_mediator::{
+    BoxFuture, DEFAULT_WEB_EGRESS_AUDIENCE, Evaluator, MediatorConfig, MediatorError, SystemClock,
+    TcpPinnedDialer, TokioDnsResolver, WebEgressMediator,
+};
+use crate::runtime::kubernetes::KubernetesTokenReviewClient;
+use anyhow::{Context, Result, ensure};
+use clap::Args;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use serde::Deserialize;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use uuid::Uuid;
+
+const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+const MAX_CERT_BYTES: u64 = 256 * 1024;
+const MAX_TOKEN_BYTES: u64 = 8192;
+const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 128;
+
+#[derive(Args, Debug, Clone)]
+pub struct WebEgressMediatorArgs {
+    /// Path to the closed JSON configuration file (`deny_unknown_fields`).
+    #[arg(long)]
+    pub config: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebEgressMediatorConfigFileV1 {
+    pub listen_addr: String,
+    pub gateway_url: String,
+    pub installation_id: Uuid,
+    pub credential_token_file: PathBuf,
+    pub gateway_ca_cert: PathBuf,
+    pub gateway_client_cert: PathBuf,
+    pub gateway_client_key: PathBuf,
+    pub k8s_api_endpoint: String,
+    pub k8s_ca_cert: PathBuf,
+    pub k8s_token_file: PathBuf,
+    #[serde(default = "default_token_audience")]
+    pub token_audience: String,
+    #[serde(default = "default_reeval_interval_seconds")]
+    pub reeval_interval_seconds: u64,
+}
+
+fn default_token_audience() -> String {
+    DEFAULT_WEB_EGRESS_AUDIENCE.to_string()
+}
+
+fn default_reeval_interval_seconds() -> u64 {
+    30
+}
+
+/// Validated runtime bundle ready to bind and serve CONNECT tunnels.
+pub struct PreparedWebEgressMediator {
+    pub listen_addr: SocketAddr,
+    pub mediator: WebEgressMediator<
+        KubernetesTokenReviewClient,
+        TokioDnsResolver,
+        GatewayMediatedConnectEvaluator,
+        TcpPinnedDialer,
+        SystemClock,
+    >,
+}
+
+/// Production `Evaluator` calling `POST /api/v1/installations/{id}/egress/mediated-connect`
+/// over pinned HTTPS + mTLS with the `egress_mediator` bearer token.
+pub struct GatewayMediatedConnectEvaluator {
+    client: reqwest::Client,
+    endpoint: String,
+    credential_file: PrivateFile,
+}
+
+impl GatewayMediatedConnectEvaluator {
+    pub fn build(
+        gateway_url: &str,
+        installation_id: Uuid,
+        ca_file: &PrivateFile,
+        client_cert: &PrivateFile,
+        client_key: &PrivateFile,
+        credential_file: PrivateFile,
+    ) -> Result<Self> {
+        ensure!(!installation_id.is_nil(), "installation_id must be non-nil");
+        let parsed = reqwest::Url::parse(gateway_url).context("invalid gateway_url")?;
+        ensure!(
+            parsed.scheme() == "https",
+            "gateway_url must use https:// with pinned mTLS"
+        );
+        ensure!(
+            parsed.host_str().is_some()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.query().is_none()
+                && parsed.fragment().is_none(),
+            "gateway_url must be a clean https origin"
+        );
+
+        let token = std::str::from_utf8(credential_file.bytes())
+            .context("egress_mediator token must be UTF-8")?
+            .trim();
+        ensure!(
+            (16..=8192).contains(&token.len())
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b)),
+            "egress_mediator credential token has invalid format"
+        );
+
+        let ca_certs =
+            crate::tls::certificates(ca_file.bytes()).context("invalid gateway_ca_cert PEM")?;
+        crate::tls::ServerIdentity::from_pem(client_cert.bytes(), client_key.bytes())
+            .context("gateway_client_cert and gateway_client_key do not match")?;
+
+        let mut pem = client_cert.bytes().to_vec();
+        pem.push(b'\n');
+        pem.extend_from_slice(client_key.bytes());
+        let identity =
+            reqwest::Identity::from_pem(&pem).context("failed to load mTLS client identity")?;
+
+        let mut builder = reqwest::Client::builder()
+            .https_only(true)
+            .tls_built_in_root_certs(false)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(8))
+            .identity(identity);
+        for cert in ca_certs {
+            builder = builder.add_root_certificate(
+                reqwest::Certificate::from_der(cert.as_ref())
+                    .context("invalid DER certificate in gateway_ca_cert")?,
+            );
+        }
+
+        let mut headers = HeaderMap::new();
+        let mut auth_val = HeaderValue::from_str(&format!("Bearer {token}"))
+            .context("invalid Authorization header")?;
+        auth_val.set_sensitive(true);
+        headers.insert(AUTHORIZATION, auth_val);
+
+        let client = builder
+            .default_headers(headers)
+            .build()
+            .context("failed to construct pinned mTLS gateway client")?;
+
+        let endpoint = format!(
+            "{}/api/v1/installations/{installation_id}/egress/mediated-connect",
+            gateway_url.trim_end_matches('/')
+        );
+        Ok(Self {
+            client,
+            endpoint,
+            credential_file,
+        })
+    }
+}
+
+impl Evaluator for GatewayMediatedConnectEvaluator {
+    fn evaluate<'a>(
+        &'a self,
+        pod_uid: &'a str,
+        target_url: &'a str,
+        resolved_ips: &'a [IpAddr],
+    ) -> BoxFuture<'a, Result<MediatedConnectDecisionV1, MediatorError>> {
+        let req_body = MediatedConnectRequestV1 {
+            pod_uid: pod_uid.to_string(),
+            target_url: target_url.to_string(),
+            resolved_ips: resolved_ips.to_vec(),
+        };
+        Box::pin(async move {
+            self.credential_file
+                .revalidate()
+                .map_err(|_| MediatorError::Evaluation("credential revalidation failed".into()))?;
+            let resp = self
+                .client
+                .post(&self.endpoint)
+                .json(&req_body)
+                .send()
+                .await
+                .map_err(|_| MediatorError::Evaluation("gateway request failed".into()))?;
+            if resp.status() != reqwest::StatusCode::OK {
+                return Err(MediatorError::Evaluation(format!(
+                    "gateway returned HTTP {}",
+                    resp.status().as_u16()
+                )));
+            }
+            resp.json::<MediatedConnectDecisionV1>()
+                .await
+                .map_err(|_| MediatorError::Evaluation("invalid gateway decision JSON".into()))
+        })
+    }
+}
+
+/// Loads and validates `WebEgressMediatorConfigFileV1` strictly fail-closed.
+pub fn load_and_prepare(config_path: &Path) -> Result<PreparedWebEgressMediator> {
+    let config_file = PrivateFile::open(config_path, MAX_CONFIG_BYTES).with_context(|| {
+        format!(
+            "failed to open private mediator config {}",
+            config_path.display()
+        )
+    })?;
+    let cfg: WebEgressMediatorConfigFileV1 = serde_json::from_slice(config_file.bytes())
+        .context("invalid web-egress-mediator JSON config")?;
+    prepare_from_config(&cfg)
+}
+
+pub fn prepare_from_config(
+    cfg: &WebEgressMediatorConfigFileV1,
+) -> Result<PreparedWebEgressMediator> {
+    let listen_addr: SocketAddr = cfg
+        .listen_addr
+        .parse()
+        .context("listen_addr must be a valid host:port socket address")?;
+    ensure!(
+        (1..=30).contains(&cfg.reeval_interval_seconds),
+        "reeval_interval_seconds must be within 1..=30"
+    );
+    ensure!(
+        !cfg.token_audience.trim().is_empty() && cfg.token_audience.len() <= 256,
+        "token_audience must be non-empty"
+    );
+
+    // Gateway credential & mTLS files MUST pass PrivateFile (regular file, no symlink, mode 0600/0400).
+    let credential_file = PrivateFile::open(&cfg.credential_token_file, MAX_TOKEN_BYTES)
+        .context("credential_token_file must be a private 0600/0400 regular file")?;
+    let gateway_ca = PrivateFile::open(&cfg.gateway_ca_cert, MAX_CERT_BYTES)
+        .context("gateway_ca_cert must be a private regular file")?;
+    let gateway_cert = PrivateFile::open(&cfg.gateway_client_cert, MAX_CERT_BYTES)
+        .context("gateway_client_cert must be a private regular file")?;
+    let gateway_key = PrivateFile::open(&cfg.gateway_client_key, MAX_CERT_BYTES)
+        .context("gateway_client_key must be a private regular file")?;
+
+    let evaluator = GatewayMediatedConnectEvaluator::build(
+        &cfg.gateway_url,
+        cfg.installation_id,
+        &gateway_ca,
+        &gateway_cert,
+        &gateway_key,
+        credential_file,
+    )?;
+
+    // Kubernetes ServiceAccount CA & token may be mounted by kubelet (projected symlinks).
+    let k8s_ca_bytes = std::fs::read(&cfg.k8s_ca_cert).context("failed to read k8s_ca_cert")?;
+    ensure!(
+        !k8s_ca_bytes.is_empty() && (k8s_ca_bytes.len() as u64) <= MAX_CERT_BYTES,
+        "k8s_ca_cert exceeds size bounds"
+    );
+    let k8s_token_raw =
+        std::fs::read_to_string(&cfg.k8s_token_file).context("failed to read k8s_token_file")?;
+    ensure!(
+        (k8s_token_raw.len() as u64) <= MAX_TOKEN_BYTES,
+        "k8s_token_file exceeds size bounds"
+    );
+    let reviewer = KubernetesTokenReviewClient::connect(
+        &cfg.k8s_api_endpoint,
+        &k8s_ca_bytes,
+        k8s_token_raw.trim(),
+        cfg.token_audience.clone(),
+    )
+    .map_err(|err| {
+        anyhow::anyhow!("failed to initialize Kubernetes TokenReview client: {err:?}")
+    })?;
+
+    let mediator = WebEgressMediator::new(
+        Arc::new(reviewer),
+        Arc::new(TokioDnsResolver),
+        Arc::new(evaluator),
+        Arc::new(TcpPinnedDialer),
+        Arc::new(SystemClock),
+        MediatorConfig::with_reeval_interval_ms(cfg.reeval_interval_seconds * 1_000),
+    );
+    Ok(PreparedWebEgressMediator {
+        listen_addr,
+        mediator,
+    })
+}
+
+/// Entrypoint for `agentsandbox web-egress-mediator --config <path>`.
+pub async fn run_cli(args: WebEgressMediatorArgs) -> Result<()> {
+    let prepared = load_and_prepare(&args.config)?;
+    let listener = TcpListener::bind(prepared.listen_addr)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to bind web-egress-mediator on {}",
+                prepared.listen_addr
+            )
+        })?;
+    let bound = listener.local_addr()?;
+    eprintln!(
+        "{{\"component\":\"web-egress-mediator\",\"event\":\"listening\",\"addr\":\"{bound}\"}}"
+    );
+    serve_listener(listener, prepared.mediator).await
+}
+
+async fn serve_listener(
+    listener: TcpListener,
+    mediator: WebEgressMediator<
+        KubernetesTokenReviewClient,
+        TokioDnsResolver,
+        GatewayMediatedConnectEvaluator,
+        TcpPinnedDialer,
+        SystemClock,
+    >,
+) -> Result<()> {
+    let slots = Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_CONNECTIONS));
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    loop {
+        tokio::select! {
+            _ = terminate.recv() => return Ok(()),
+            _ = interrupt.recv() => return Ok(()),
+            accepted = listener.accept() => {
+                let (stream, _peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(_) => continue,
+                };
+                let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let m = mediator.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = m.handle_connection(stream).await;
+                });
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::runtime::kubernetes::session_test_peer::SessionTestPeer;
+    use serde_json::json;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_private(dir: &Path, name: &str, bytes: &[u8], mode: u32) -> PathBuf {
+        let p = dir.join(name);
+        fs::write(&p, bytes).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+        p
+    }
+
+    #[tokio::test]
+    async fn opus_031_g8_closed_config_enforces_deny_unknown_fields_mtls_and_0600_credential() {
+        let peer = SessionTestPeer::start().await;
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let root_buf = dir.path().canonicalize().unwrap();
+        let root = root_buf.as_path();
+
+        // Reuse SessionTestPeer's generated CA + matching cert/key for mTLS config verification.
+        let ca_bytes = fs::read(peer.ca()).unwrap();
+        let cert_bytes = fs::read(peer.certificate()).unwrap();
+        let key_bytes = fs::read(peer.key()).unwrap();
+        let ca_path = write_private(root, "ca.crt", &ca_bytes, 0o600);
+        let cert_path = write_private(root, "client.crt", &cert_bytes, 0o600);
+        let key_path = write_private(root, "client.key", &key_bytes, 0o600);
+        let cred_ok = write_private(
+            root,
+            "mediator.token",
+            b"egress-mediator-token-0123456789abcdef",
+            0o600,
+        );
+        let cred_world = write_private(
+            root,
+            "mediator-bad.token",
+            b"egress-mediator-token-0123456789abcdef",
+            0o644,
+        );
+        let k8s_tok = write_private(
+            root,
+            "k8s.token",
+            b"k8s-sa-token-012345678901234567890123456789",
+            0o600,
+        );
+
+        // 1. deny_unknown_fields rejects unknown key.
+        let bad_unknown = json!({
+            "listen_addr": "127.0.0.1:0",
+            "gateway_url": "https://gateway-mtls.ai-guard.svc.cluster.local:8443",
+            "installation_id": Uuid::new_v4(),
+            "credential_token_file": cred_ok,
+            "gateway_ca_cert": ca_path,
+            "gateway_client_cert": cert_path,
+            "gateway_client_key": key_path,
+            "k8s_api_endpoint": peer.endpoint(),
+            "k8s_ca_cert": ca_path,
+            "k8s_token_file": k8s_tok,
+            "unexpected_extra": true
+        });
+        assert!(
+            serde_json::from_value::<WebEgressMediatorConfigFileV1>(bad_unknown).is_err(),
+            "deny_unknown_fields must reject unknown keys"
+        );
+
+        // 2. Plaintext http:// gateway_url refused fail-closed.
+        let http_cfg: WebEgressMediatorConfigFileV1 = serde_json::from_value(json!({
+            "listen_addr": "127.0.0.1:0",
+            "gateway_url": "http://gateway.ai-guard.svc.cluster.local:8787",
+            "installation_id": Uuid::new_v4(),
+            "credential_token_file": cred_ok,
+            "gateway_ca_cert": ca_path,
+            "gateway_client_cert": cert_path,
+            "gateway_client_key": key_path,
+            "k8s_api_endpoint": peer.endpoint(),
+            "k8s_ca_cert": ca_path,
+            "k8s_token_file": k8s_tok
+        }))
+        .unwrap();
+        assert!(
+            prepare_from_config(&http_cfg).is_err(),
+            "plaintext gateway_url must be refused"
+        );
+
+        // 3. Non-0600 credential file refused fail-closed.
+        let bad_mode_cfg: WebEgressMediatorConfigFileV1 = serde_json::from_value(json!({
+            "listen_addr": "127.0.0.1:0",
+            "gateway_url": "https://gateway-mtls.ai-guard.svc.cluster.local:8443",
+            "installation_id": Uuid::new_v4(),
+            "credential_token_file": cred_world,
+            "gateway_ca_cert": ca_path,
+            "gateway_client_cert": cert_path,
+            "gateway_client_key": key_path,
+            "k8s_api_endpoint": peer.endpoint(),
+            "k8s_ca_cert": ca_path,
+            "k8s_token_file": k8s_tok
+        }))
+        .unwrap();
+        assert!(
+            prepare_from_config(&bad_mode_cfg).is_err(),
+            "mode 0644 credential_token_file must be refused"
+        );
+
+        // 4. Valid closed config prepares & binds 127.0.0.1:0 cleanly.
+        let valid_cfg_path = write_private(
+            root,
+            "web-egress-mediator.json",
+            &serde_json::to_vec(&json!({
+                "listen_addr": "127.0.0.1:0",
+                "gateway_url": "https://gateway-mtls.ai-guard.svc.cluster.local:8443",
+                "installation_id": Uuid::new_v4(),
+                "credential_token_file": cred_ok,
+                "gateway_ca_cert": ca_path,
+                "gateway_client_cert": cert_path,
+                "gateway_client_key": key_path,
+                "k8s_api_endpoint": peer.endpoint(),
+                "k8s_ca_cert": ca_path,
+                "k8s_token_file": k8s_tok
+            }))
+            .unwrap(),
+            0o600,
+        );
+        let prepared = load_and_prepare(&valid_cfg_path).unwrap();
+        let listener = TcpListener::bind(prepared.listen_addr).await.unwrap();
+        assert!(listener.local_addr().unwrap().port() > 0);
+    }
+}

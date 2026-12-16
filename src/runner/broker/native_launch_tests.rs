@@ -527,23 +527,37 @@ fn managed_provider_mediated_egress_refuses_silent_fallback_bridge_conversation_
     manual_opts.secret_env_file = Some(api_env.clone());
     assert!(prepare_native_launch_submission(manual_opts, Uuid::new_v4(), &api_mat, &[]).is_err());
 
-    // 7. Conversation + mediated egress MUST be refused in this lot (Q3).
+    // 7. M80: Conversation + mediated egress (`broker_proxy_v1` + `network: none`) is admitted
+    //    and carries the exact conversation commitment, while `bridge` remains refused.
     let mut conv_mat = api_mat;
+    conv_mat.execution.template.capture_output = false;
     conv_mat.execution.template.conversation = Some(
         crate::control::owned_conversation::ConversationSelectionV2 {
             profile: crate::control::owned_conversation::PROFILE.into(),
             protocol:
                 crate::control::owned_conversation::ConversationProtocolV2::DeterministicPeerV1,
-            client_revision: "peer-1".into(),
+            client_revision: "1".into(),
         },
     );
+    let prepared_conv = prepare_native_launch_submission(
+        make_opts(AuthPreference::Api, "codex-api"),
+        Uuid::new_v4(),
+        &conv_mat,
+        &[],
+    )
+    .expect("conversation + broker_proxy_v1 on network=none must be admitted");
     assert!(
-        prepare_native_launch_submission(
-            make_opts(AuthPreference::Api, "codex-api"),
-            Uuid::new_v4(),
-            &conv_mat,
-            &[],
-        )
-        .is_err()
+        prepared_conv
+            .intent
+            .native_launch()
+            .and_then(|nl| nl.conversation.as_ref())
+            .is_some()
+    );
+    assert_eq!(prepared_conv.intent.egress(), Some(&egress));
+    let mut conv_bridge = make_opts(AuthPreference::Api, "codex-api");
+    conv_bridge.network = crate::runtime::NetworkMode::Bridge;
+    assert!(
+        prepare_native_launch_submission(conv_bridge, Uuid::new_v4(), &conv_mat, &[]).is_err(),
+        "conversation + bridge must stay refused"
     );
 }

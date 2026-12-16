@@ -369,6 +369,11 @@ impl Registry {
                         let offline_generic = !profile.managed_clients
                             && profile.providers_file.is_none()
                             && profile.egress.is_none();
+                        let generic_mediated_egress = !profile.managed_clients
+                            && profile.providers_file.is_none()
+                            && profile.egress.is_some()
+                            && profile.policy_profile == "observe"
+                            && egress_resolver.is_some();
                         let managed_mediated_egress = profile.managed_clients
                             && profile.providers_file.is_some()
                             && profile.egress.is_some()
@@ -380,7 +385,9 @@ impl Registry {
                                 && profile.manual_credential_file.is_none()
                                 && profile.relay.is_none()
                                 && profile.network == NetworkMode::None
-                                && (offline_generic || managed_mediated_egress),
+                                && (offline_generic
+                                    || generic_mediated_egress
+                                    || managed_mediated_egress),
                             "owned execution profile carries a runner key or an unqualified option"
                         );
                         native_launch_sources.insert(

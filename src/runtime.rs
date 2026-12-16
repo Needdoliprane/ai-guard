@@ -514,7 +514,8 @@ impl ContainerSpec {
                 && self.image == launch.image_id
                 && matches!(self.purpose, ContainerPurpose::Run)
                 && self.network == NetworkMode::None
-                && self.secret_env_file.is_none()
+                && (self.secret_env_file.is_none()
+                    || (launch.provider_resolution.is_some() && launch.egress.is_some()))
                 && self.security_preset == launch.security_preset
                 && self.managed_names.is_some(),
             "conversation specification differs from the authorized worker"

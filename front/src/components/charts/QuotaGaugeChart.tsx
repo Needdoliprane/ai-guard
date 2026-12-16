@@ -56,13 +56,18 @@ export const QuotaGaugeChart = memo(function QuotaGaugeChart({ quota }: { quota:
                 ? "var(--border-strong)"
                 : "var(--emerald-solid)";
         const barData = [{ name: m.label, value: pct, fill }];
+        const percent = m.max === 0n
+          ? "—"
+          : pct === 0 && m.held > 0n
+            ? (locale === "fr" ? "< 0,1%" : "< 0.1%")
+            : pct.toLocaleString(locale === "fr" ? "fr-FR" : "en-US") + "%";
 
         return (
           <div
             key={m.key}
             className="flex flex-col items-center rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/50 p-3.5 text-center"
           >
-            <div className="relative h-28 w-28" role="img" aria-label={`${m.label}: ${m.heldText} / ${m.maxText} (${Math.round(pct)}%)`}>
+            <div className="relative h-28 w-28" role="img" aria-label={`${m.label}: ${m.heldText} / ${m.maxText} (${percent})`}>
               <ResponsiveContainer width="100%" height="100%">
                 <RadialBarChart
                   cx="50%"
@@ -94,7 +99,7 @@ export const QuotaGaugeChart = memo(function QuotaGaugeChart({ quota }: { quota:
                         : "text-[var(--ink)]",
                   )}
                 >
-                  {m.max > 0n ? `${Math.round(pct)}%` : "—"}
+                  {percent}
                 </span>
               </div>
             </div>
