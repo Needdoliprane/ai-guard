@@ -28,6 +28,7 @@ The decision total uses telemetry for the selected period or a complete activity
 <summary>Reading the charts and counts</summary>
 
 - In the Activity Log, changing the period clears the chart until the selected period loads.
+- The Activity Log bars include events with no recorded outcome under “Unspecified”.
 </details>
 
 | Local Overview | Egress Wizard & Anti-SSRF Simulation | Action Simulator |

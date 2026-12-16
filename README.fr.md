@@ -28,6 +28,7 @@ Le total des décisions utilise la télémétrie de la période choisie ou le jo
 <summary>Lire les graphiques et les compteurs</summary>
 
 - Dans le Journal d’activité, le graphique attend les données de la période choisie.
+- Les barres du Journal incluent les événements sans décision dans « Sans avis ».
 </details>
 
 | Vue d’ensemble locale | Assistant Egress & simulation anti-SSRF | Simulateur d’actions |
