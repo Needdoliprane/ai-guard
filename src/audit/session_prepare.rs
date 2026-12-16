@@ -530,10 +530,7 @@ impl Store {
             .validate()
             .map_err(|_| failure(IdentityFailureV1::InvalidRequest))?;
         let access = HumanSourceAccess::write(epoch, source)?;
-        let mut db = self
-            .db
-            .try_lock()
-            .map_err(|_| crate::human_authority::HumanAuthorityFailure::StorageUnavailable)?;
+        let mut db = self.lock_session_prepare_db(&access, StoreOperationClass::Business)?;
         let tx = self.begin_checked_scoped(&mut db, &access, StoreOperationClass::Business)?;
         tx.require_business_access()?;
         if !installed(&tx)? {
@@ -654,10 +651,7 @@ impl Store {
             .validate()
             .map_err(|_| failure(IdentityFailureV1::InvalidRequest))?;
         let access = HumanSourceAccess::write(epoch, source)?;
-        let mut db = self
-            .db
-            .try_lock()
-            .map_err(|_| crate::human_authority::HumanAuthorityFailure::StorageUnavailable)?;
+        let mut db = self.lock_session_prepare_db(&access, StoreOperationClass::Business)?;
         let tx = self.begin_checked_scoped(&mut db, &access, StoreOperationClass::Business)?;
         tx.require_business_access()?;
         if human_modern::discovery_generation(&tx)? != expected {
@@ -849,10 +843,8 @@ impl Store {
             .validate()
             .map_err(|_| failure(IdentityFailureV1::InvalidRequest))?;
         let access = HumanSourceAccess::write(epoch, source)?;
-        let mut db = self
-            .db
-            .try_lock()
-            .map_err(|_| crate::human_authority::HumanAuthorityFailure::StorageUnavailable)?;
+        let mut db =
+            self.lock_session_prepare_db(&access, StoreOperationClass::IdentityAuthority)?;
         // Launch creates a nominative grant: it is an identity-authority effect,
         // not a Business read. The same checked transaction also appends the
         // mandatory launch audit and retains the binding before commit.
@@ -1338,4 +1330,109 @@ fn preparation_event_id(operation_id: Uuid) -> String {
 #[allow(dead_code)]
 fn provision_event_id(operation_id: Uuid) -> String {
     bound_event_id(b"ai-guard:session-launch-target:v1", operation_id)
+}
+
+const SESSION_PREPARE_DB_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+impl Store {
+    /// M80 G10 concurrency fix: bounded `try_lock` wait on `Store.db` under an
+    /// active `HumanSourcesWriteEpoch`, re-checking `access` on every 2 ms retry
+    /// so brief concurrent reads/broker transactions never cause spurious 503
+    /// `identity_unavailable` while revoked/expired epochs or deadlocks still fail closed.
+    fn lock_session_prepare_db(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        class: StoreOperationClass,
+    ) -> anyhow::Result<std::sync::MutexGuard<'_, rusqlite::Connection>> {
+        self.lock_session_prepare_db_with_timeout(access, class, SESSION_PREPARE_DB_LOCK_WAIT)
+    }
+
+    fn lock_session_prepare_db_with_timeout(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        class: StoreOperationClass,
+        max_wait: std::time::Duration,
+    ) -> anyhow::Result<std::sync::MutexGuard<'_, rusqlite::Connection>> {
+        let deadline = std::time::Instant::now() + max_wait;
+        loop {
+            match self.db.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(
+                        crate::human_authority::HumanAuthorityFailure::StorageUnavailable.into(),
+                    );
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    access.check(class)?;
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return Err(
+                            crate::human_authority::HumanAuthorityFailure::StorageUnavailable
+                                .into(),
+                        );
+                    }
+                    std::thread::sleep(
+                        std::time::Duration::from_millis(2)
+                            .min(deadline.saturating_duration_since(now)),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod bounded_lock_tests {
+    use super::*;
+    use crate::human_authority::native_fixture::NativeFixture;
+    use std::time::Duration;
+
+    #[test]
+    fn m80_session_prepare_db_lock_waits_bounded_and_fails_closed_on_timeout() {
+        let fixture = NativeFixture::new_owned();
+        let opened = fixture.open();
+        let token = opened.owner().source_token(opened.source_id("A")).unwrap();
+        let store = opened.store("A");
+
+        // 1. Hold `store.db` for 40 ms on a scoped thread -> bounded wait (500 ms) MUST succeed.
+        let epoch = opened.owner().try_write_epoch().unwrap();
+        let access = HumanSourceAccess::write(&epoch, &token).unwrap();
+        std::thread::scope(|s| {
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            s.spawn(move || {
+                let _guard = store.db.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(40));
+            });
+            locked_rx.recv().unwrap();
+            let acquired = store
+                .lock_session_prepare_db(&access, StoreOperationClass::Business)
+                .expect("bounded wait must succeed once brief contender releases Store.db");
+            drop(acquired);
+        });
+
+        // 2. Hold `store.db` longer than test bound (25 ms) -> MUST fail closed with StorageUnavailable.
+        std::thread::scope(|s| {
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            s.spawn(move || {
+                let _guard = store.db.lock().unwrap();
+                locked_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            });
+            locked_rx.recv().unwrap();
+            let err = store
+                .lock_session_prepare_db_with_timeout(
+                    &access,
+                    StoreOperationClass::IdentityAuthority,
+                    Duration::from_millis(25),
+                )
+                .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<crate::human_authority::HumanAuthorityFailure>(),
+                Some(&crate::human_authority::HumanAuthorityFailure::StorageUnavailable)
+            );
+            let _ = release_tx.send(());
+        });
+    }
 }

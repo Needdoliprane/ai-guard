@@ -4,6 +4,7 @@
 //! - `GET /api/v1/human/egress/coverage`
 //! - `GET /api/v1/human/egress/summary`
 //! - `POST /api/v1/human/egress/simulate`
+//!
 //! Verified end-to-end through the real `dashboard_router` proxy -> `gateway_router` -> Store16.
 
 #![cfg(unix)]
