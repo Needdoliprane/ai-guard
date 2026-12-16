@@ -5060,7 +5060,7 @@ impl AifmService {
         };
         let tenant_str = self.tenant_id.to_string();
         let attempt_str = req.attempt_id.to_string();
-        let Some((auth_op_id, auth_pod_uid)) = self.store.active_mission_operation_binding(
+        let Some(binding) = self.store.active_mission_operation_binding_with_profile(
             self.installation_id,
             self.tenant_id,
             req.mission_id,
@@ -5070,8 +5070,12 @@ impl AifmService {
         else {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         };
-        let auth_op_str = auth_op_id.to_string();
-        let auth_pod_str = auth_pod_uid.as_deref().unwrap_or("");
+        // OPUS-031 (G4): Browser egress permits are strictly bound to active `worker-v2-web` operations.
+        if binding.resource_profile != "worker-v2-web" {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        let auth_op_str = binding.operation_id.to_string();
+        let auth_pod_str = binding.pod_uid.as_deref().unwrap_or("");
         if self.store.is_tenant_revoked(self.tenant_id)?
             || self.store.is_mission_revoked(req.mission_id)?
             || kill_switch.is_tenant_revoked(&tenant_str).is_some()
@@ -5254,7 +5258,7 @@ impl AifmService {
         kill_switch: &KillSwitchCoordinator,
     ) -> std::result::Result<BrowserEgressDecisionV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
-        if !identity.role.can_operate_mission() {
+        if !identity.role.can_evaluate_egress() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         if req.profile.tenant_id != self.tenant_id {
@@ -5286,29 +5290,50 @@ impl AifmService {
         let now_ms = now_unix.saturating_mul(1_000).max(1);
         let tenant_str = self.tenant_id.to_string();
         let attempt_str = req.profile.attempt_id.to_string();
-        let active_binding = self.store.active_mission_operation_binding(
+        let active_binding = self.store.active_mission_operation_binding_with_profile(
             self.installation_id,
             self.tenant_id,
             req.profile.mission_id,
             req.profile.attempt_id,
             now_unix,
         )?;
-        // Reject caller-supplied operation_id / pod_uid mismatches against server-owned binding.
-        if let Some((auth_op_id, auth_pod_uid)) = &active_binding {
+        // OPUS-031 (G4): browser egress evaluation requires an active `worker-v2-web` operation.
+        if let Some(binding) = &active_binding {
+            if binding.resource_profile != "worker-v2-web" {
+                return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+            }
             if let Some(caller_op) = req.operation_id
-                && caller_op != *auth_op_id
+                && caller_op != binding.operation_id
             {
                 return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
             }
             if let (Some(caller_pod), Some(server_pod)) =
-                (req.pod_uid.as_deref(), auth_pod_uid.as_deref())
+                (req.pod_uid.as_deref(), binding.pod_uid.as_deref())
                 && caller_pod != server_pod
             {
                 return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
             }
         }
+        // OPUS-031 (G5a): `egress_mediator` MUST present a `pod_uid` matching the server binding.
+        if identity.role == AifmMachineRole::EgressMediator {
+            let caller_pod = req
+                .pod_uid
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::Forbidden))?;
+            let server_pod = active_binding
+                .as_ref()
+                .and_then(|b| b.pod_uid.as_deref())
+                .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::Forbidden))?;
+            if caller_pod != server_pod {
+                return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+            }
+        }
         let (auth_session_str, auth_worker_str) = match &active_binding {
-            Some((op_id, pod_uid)) => (op_id.to_string(), pod_uid.as_deref().unwrap_or("")),
+            Some(b) => (
+                b.operation_id.to_string(),
+                b.pod_uid.as_deref().unwrap_or(""),
+            ),
             None => (String::new(), ""),
         };
         let caller_session_str = req
@@ -5406,7 +5431,158 @@ impl AifmService {
         )?;
         Ok(decision)
     }
+}
 
+/// OPUS-031 (G5b): Request sent by the off-pod `ai-guard-web-egress` mediator.
+/// Mission, attempt, profile, and durable permits are derived exclusively server-side
+/// from `pod_uid` (never supplied by the mediator).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediatedConnectRequestV1 {
+    pub pod_uid: String,
+    pub target_url: String,
+    pub resolved_ips: Vec<std::net::IpAddr>,
+}
+
+/// OPUS-031 (G5b): Decision returned to the off-pod `ai-guard-web-egress` mediator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediatedConnectDecisionV1 {
+    pub allowed: bool,
+    pub reason_code: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_resolved_ips: Vec<std::net::IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permit_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permit_expires_at_ms: Option<i64>,
+}
+
+impl AifmService {
+    /// OPUS-031 (G5b): Evaluate a mediated web CONNECT request deriving `(operation_id,
+    /// mission_id, attempt_id, profile, durable permits)` strictly server-side from `pod_uid`.
+    /// Persists durable audit before returning and returns `pinned_resolved_ips` to prevent DNS rebinding.
+    pub fn evaluate_mediated_connect(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        req: MediatedConnectRequestV1,
+        kill_switch: &KillSwitchCoordinator,
+    ) -> std::result::Result<MediatedConnectDecisionV1, AifmServiceError> {
+        self.verify_installation_scope(identity, path_installation_id)?;
+        if !identity.role.can_evaluate_egress() {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        let pod_uid = req.pod_uid.trim();
+        if pod_uid.is_empty() || pod_uid.len() > 128 || pod_uid.chars().any(char::is_control) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        let policy = self
+            .egress_policy
+            .get()
+            .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        let server_c12 = policy
+            .c12_control_endpoint
+            .as_ref()
+            .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        let now_unix = self.clock.now_unix();
+        let now_ms = now_unix.saturating_mul(1_000).max(1);
+        let binding = self
+            .store
+            .active_worker_v2_web_by_pod_uid(
+                self.installation_id,
+                self.tenant_id,
+                pod_uid,
+                now_unix,
+            )?
+            .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::Forbidden))?;
+        let tenant_str = self.tenant_id.to_string();
+        let op_str = binding.operation_id.to_string();
+        let attempt_str = binding.attempt_id.to_string();
+
+        let (decision, permit_expires_at_ms) = if self.store.is_tenant_revoked(self.tenant_id)?
+            || self.store.is_mission_revoked(binding.mission_id)?
+            || kill_switch.is_tenant_revoked(&tenant_str).is_some()
+            || kill_switch
+                .is_mission_revoked(&tenant_str, binding.mission_id)
+                .is_some()
+            || kill_switch.is_egress_revoked(&tenant_str, &op_str, pod_uid, Some(&attempt_str))
+        {
+            (
+                BrowserEgressDecisionV1 {
+                    allowed: false,
+                    route: None,
+                    deny_reason: Some(BrowserEgressDenyReasonV1::PermitRevoked),
+                    pinned_resolved_ips: Vec::new(),
+                    audit_record: crate::egress::browser_profile::BrowserEgressAuditRecordV1 {
+                        tenant_id: self.tenant_id,
+                        mission_id: binding.mission_id,
+                        attempt_id: binding.attempt_id,
+                        mission_kind: crate::egress::EgressMissionKindV1::WebResearch,
+                        target_host_redacted: "[revoked_kill_switch]".to_owned(),
+                        target_port: None,
+                        outcome: crate::egress::browser_profile::BrowserEgressOutcomeV1::Denied,
+                        reason_code: "kill_switch_revoked".to_owned(),
+                        permit_id: None,
+                        resolved_ip_count: req.resolved_ips.len(),
+                    },
+                },
+                None,
+            )
+        } else {
+            let permits = self.store.list_active_browser_egress_permits_for_attempt(
+                self.installation_id,
+                self.tenant_id,
+                binding.mission_id,
+                binding.attempt_id,
+                now_ms,
+            )?;
+            let profile = crate::egress::BrowserEgressProfileV1 {
+                schema_version: crate::egress::BROWSER_EGRESS_PROFILE_SCHEMA_V1.to_owned(),
+                tenant_id: self.tenant_id,
+                mission_id: binding.mission_id,
+                attempt_id: binding.attempt_id,
+                mission_kind: crate::egress::EgressMissionKindV1::WebResearch,
+                c12_control_endpoint: server_c12.clone(),
+                allow_http_port_80: policy.allow_http_port_80,
+                max_resolution_ips: 8,
+                denied_extra_cidrs: Vec::new(),
+            };
+            let eval = profile
+                .evaluate_web_request(&req.target_url, &req.resolved_ips, &permits, now_ms)
+                .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+            let exp_ms = eval.audit_record.permit_id.as_ref().and_then(|pid| {
+                permits
+                    .iter()
+                    .find(|p| p.permit_id.as_str() == pid.as_str())
+                    .map(|p| p.expires_at_ms)
+            });
+            (eval, exp_ms)
+        };
+
+        self.store.record_egress_evaluation(
+            self.installation_id,
+            self.tenant_id,
+            &identity.credential_id,
+            "egress.browser.evaluated",
+            &decision,
+            now_unix,
+        )?;
+
+        Ok(MediatedConnectDecisionV1 {
+            allowed: decision.allowed,
+            reason_code: decision.audit_record.reason_code,
+            pinned_resolved_ips: decision.pinned_resolved_ips,
+            permit_id: decision
+                .audit_record
+                .permit_id
+                .map(|id| id.as_str().to_owned()),
+            permit_expires_at_ms,
+        })
+    }
+}
+
+impl AifmService {
     /// Lot 3 Mode 2 runtime: evaluate a pinned mTLS `AIFM C12/C14` relay request
     /// (server-owned C12 endpoint truth, channel path prefix, CA pin, anti-SSRF, Worker
     /// Zero-Secret, and live kill-switch), persisting a durable audit event in

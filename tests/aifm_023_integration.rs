@@ -1611,9 +1611,11 @@ struct TestHarness {
     read_token: String,
     admin_token: String,
     operator_token: String,
+    mediator_token: String,
     read_token_file: PathBuf,
     admin_token_file: PathBuf,
     operator_token_file: PathBuf,
+    _mediator_token_file: PathBuf,
     pki: TestPki,
     k8s: MockK8sServer,
     clock: Arc<ManualClock>,
@@ -1659,15 +1661,21 @@ impl TestHarness {
         let read_token = "aifm023-read-token-000000000000000000001".to_owned();
         let admin_token = "aifm023-admin-token-00000000000000000001".to_owned();
         let operator_token = "aifm023-operator-token-00000000000000001".to_owned();
+        let mediator_token = "aifm023-mediator-token-00000000000000001".to_owned();
 
         let read_token_file = root.path().join("cred-read.token");
         let admin_token_file = root.path().join("cred-admin.token");
         let operator_token_file = root.path().join("cred-operator.token");
+        let mediator_token_file = root.path().join("cred-mediator.token");
         private_write(&read_token_file, format!("{read_token}\n").as_bytes());
         private_write(&admin_token_file, format!("{admin_token}\n").as_bytes());
         private_write(
             &operator_token_file,
             format!("{operator_token}\n").as_bytes(),
+        );
+        private_write(
+            &mediator_token_file,
+            format!("{mediator_token}\n").as_bytes(),
         );
 
         let pki = TestPki::create().await;
@@ -1703,6 +1711,15 @@ impl TestHarness {
                 installation_id,
                 role: AifmMachineRole::MissionOperator,
                 token_file: operator_token_file.clone(),
+                mtls_allowed_identities: Vec::new(),
+            },
+            AifmMachineCredentialConfig {
+                credential_id: "cred-egress-mediator".into(),
+                principal_id: Uuid::parse_str("00000013-abcd-4abc-8123-000000000001").unwrap(),
+                tenant_id,
+                installation_id,
+                role: AifmMachineRole::EgressMediator,
+                token_file: mediator_token_file.clone(),
                 mtls_allowed_identities: Vec::new(),
             },
         ];
@@ -1766,9 +1783,11 @@ impl TestHarness {
             read_token,
             admin_token,
             operator_token,
+            mediator_token,
             read_token_file,
             admin_token_file,
             operator_token_file,
+            _mediator_token_file: mediator_token_file,
             pki,
             k8s,
             clock,
@@ -7426,7 +7445,15 @@ async fn worker_v2_real_tls_suspend_resume_pod2_and_forbidden_audience_preflight
 ///   replay (`200 OK`), divergent replay conflict (`409`), and `policy_admin` `403`.
 #[tokio::test]
 async fn cdx_guard_010_023_024_suspend_unknown_uid_policy_seal_and_permit_api() {
-    let h = TestHarness::new(4, true).await;
+    let h = TestHarness::new_configured(
+        4,
+        Some(("gvisor", "runsc")),
+        Some(("gvisor", "runsc")),
+        Some("unleash-worker-mtls"),
+    )
+    .await;
+    h.k8s
+        .set_network_policies(vec![default_deny_all_egress_network_policy()]);
     let policy = h.observe_policy().await;
 
     // 1. CDX-GUARD-010: Simulate lost CREATE (job_uid remains None) -> suspend MUST NOT release quota!
@@ -7542,7 +7569,8 @@ async fn cdx_guard_010_023_024_suspend_unknown_uid_policy_seal_and_permit_api() 
         "CDX-GUARD-023: stale policy generation MUST be rejected inside reservation tx"
     );
 
-    // 3. CDX-GUARD-024: Browser permit GET /{permit_id}, cursor pagination, idempotency, RBAC.
+    // 3. CDX-GUARD-024 + OPUS-031 (G4): Browser permit GET /{permit_id}, cursor pagination, idempotency, RBAC.
+    // OPUS-031 (G4): permits require an active `worker-v2-web` operation (non-web profiles return 403).
     let egress_policy: agentsandbox::aifm::AifmServerEgressPolicyV1 =
         serde_json::from_value(json!({
             "c12_control_endpoint": {
@@ -7556,7 +7584,11 @@ async fn cdx_guard_010_023_024_suspend_unknown_uid_policy_seal_and_permit_api() 
             },
             "allow_http_port_80": false,
             "max_redirect_hops": 3,
-            "max_browser_permit_ttl_seconds": 3600
+            "max_browser_permit_ttl_seconds": 3600,
+            "web_egress_mediator": {
+                "proxy_url": "http://ai-guard-web-egress.ai-guard.svc.cluster.local:3128",
+                "token_audience": "ai-guard-web-egress"
+            }
         }))
         .unwrap();
     h.aifm_service.attach_egress_policy(egress_policy).unwrap();
@@ -7566,7 +7598,7 @@ async fn cdx_guard_010_023_024_suspend_unknown_uid_policy_seal_and_permit_api() 
         Uuid::new_v4(),
         &policy.content_sha256,
         policy.policy_generation,
-        "readiness-probe",
+        "worker-v2-web",
         BASE_NOW + 600,
     );
     let (st_ok, active_obs) = h
@@ -8204,4 +8236,264 @@ async fn opus_031_g3_worker_v2_web_accepted_when_mediator_configured() {
         "worker-v2-web with mediator: {val}"
     );
     assert_eq!(h.k8s.job_create_calls(), 1);
+}
+
+/// OPUS-031 (G4, G5a, G5b):
+/// - G4: browser permit issuance on a non-`worker-v2-web` active operation returns 403.
+/// - G5a: `egress_mediator` gets 403 on mission mutations and requires matching `pod_uid`.
+/// - G5b: `POST /egress/mediated-connect` derives mission/attempt/profile/permits server-side
+///   from `pod_uid`, enforces anti-SSRF, permit revocation, and `WorkerEgress` kill-switch.
+#[tokio::test]
+async fn opus_031_g4_g5a_g5b_mediated_connect_and_role_isolation() {
+    let h = TestHarness::new_configured(
+        8,
+        Some(("kata-containers", "kata-qemu")),
+        Some(("kata-containers", "kata-qemu")),
+        Some("unleash-worker-mtls"),
+    )
+    .await;
+    let mut policy = test_c12_egress_policy();
+    policy.web_egress_mediator = Some(agentsandbox::aifm::WebEgressMediatorConfigV1 {
+        proxy_url: "http://ai-guard-web-egress.ai-guard.svc.cluster.local:3128".into(),
+        token_audience: "ai-guard-web-egress".into(),
+    });
+    h.aifm_service.attach_egress_policy(policy).unwrap();
+    h.k8s
+        .set_network_policies(vec![default_deny_all_egress_network_policy()]);
+    let policy_obs = h.observe_policy().await;
+    let submit_uri = format!(
+        "/api/v1/installations/{}/mission-operations",
+        h.installation_id
+    );
+    let permits_uri = format!(
+        "/api/v1/installations/{}/egress/browser-permits",
+        h.installation_id
+    );
+    let mediated_uri = format!(
+        "/api/v1/installations/{}/egress/mediated-connect",
+        h.installation_id
+    );
+
+    // G5a: `egress_mediator` MUST be refused (403) on POST /mission-operations.
+    let probe_req = h.mission_request(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        &policy_obs.content_sha256,
+        policy_obs.policy_generation,
+        "readiness-probe",
+        BASE_NOW + 600,
+    );
+    let (st_med_mut, _) = h
+        .call(
+            Method::POST,
+            &submit_uri,
+            Some(&h.mediator_token),
+            Some(serde_json::to_value(&probe_req).unwrap()),
+        )
+        .await;
+    assert_eq!(st_med_mut, StatusCode::FORBIDDEN);
+
+    // G4: Active `readiness-probe` operation MUST NOT be allowed to receive a browser permit (403).
+    let (st_probe, probe_obs) = h
+        .call(
+            Method::POST,
+            &submit_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&probe_req).unwrap()),
+        )
+        .await;
+    assert_eq!(st_probe, StatusCode::ACCEPTED);
+    let probe_pod_uid = Uuid::new_v4().to_string();
+    h.k8s.add_pod(MockK8sPod {
+        name: format!("{}-pod", probe_obs["job_name"].as_str().unwrap()),
+        namespace: K8S_NAMESPACE.into(),
+        uid: probe_pod_uid.clone(),
+        owner_job_name: probe_obs["job_name"].as_str().unwrap().into(),
+        owner_job_uid: probe_obs["job_uid"].as_str().unwrap().into(),
+        owner_controller: true,
+        service_account: WORKER_SA.into(),
+        image: IMAGE_REF.into(),
+        phase: "Running".into(),
+        reason: None,
+        oom_killed: false,
+        exit_code: None,
+        started_at: Some("2026-12-16T12:00:00Z".into()),
+    });
+    let _ = h
+        .call(
+            Method::GET,
+            &format!("{submit_uri}/{}", probe_req.operation_id),
+            Some(&h.read_token),
+            None,
+        )
+        .await;
+    let (st_g4_forbid, _) = h
+        .call(
+            Method::POST,
+            &permits_uri,
+            Some(&h.operator_token),
+            Some(json!({
+                "permit_id": Uuid::new_v4().to_string(),
+                "mission_id": probe_req.mission.mission_id,
+                "attempt_id": probe_req.mission.attempt_id,
+                "mission_kind": "web_research",
+                "host": "docs.example.org",
+                "port": 443,
+                "not_before_ms": BASE_NOW * 1000,
+                "expires_at_ms": (BASE_NOW + 300) * 1000
+            })),
+        )
+        .await;
+    assert_eq!(
+        st_g4_forbid,
+        StatusCode::FORBIDDEN,
+        "G4: non-worker-v2-web operation must get 403 on browser permit issuance"
+    );
+
+    // Launch real `worker-v2-web` operation and observe its running Pod UID.
+    let web_req = h.mission_request(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        &policy_obs.content_sha256,
+        policy_obs.policy_generation,
+        "worker-v2-web",
+        BASE_NOW + 600,
+    );
+    let (st_web, web_obs) = h
+        .call(
+            Method::POST,
+            &submit_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&web_req).unwrap()),
+        )
+        .await;
+    assert_eq!(st_web, StatusCode::ACCEPTED);
+    let web_pod_uid = Uuid::new_v4().to_string();
+    h.k8s.add_pod(MockK8sPod {
+        name: format!("{}-pod", web_obs["job_name"].as_str().unwrap()),
+        namespace: K8S_NAMESPACE.into(),
+        uid: web_pod_uid.clone(),
+        owner_job_name: web_obs["job_name"].as_str().unwrap().into(),
+        owner_job_uid: web_obs["job_uid"].as_str().unwrap().into(),
+        owner_controller: true,
+        service_account: WORKER_SA.into(),
+        image: IMAGE_REF.into(),
+        phase: "Running".into(),
+        reason: None,
+        oom_killed: false,
+        exit_code: None,
+        started_at: Some("2026-12-16T12:00:00Z".into()),
+    });
+    let (st_obs, obs_body) = h
+        .call(
+            Method::GET,
+            &format!("{submit_uri}/{}", web_req.operation_id),
+            Some(&h.read_token),
+            None,
+        )
+        .await;
+    assert_eq!(st_obs, StatusCode::OK);
+    assert_eq!(obs_body["pod_uid"], web_pod_uid);
+
+    // Issue permit for docs.example.org:443 on `worker-v2-web`
+    let permit_id = Uuid::new_v4().to_string();
+    let (st_p, _) = h
+        .call(
+            Method::POST,
+            &permits_uri,
+            Some(&h.operator_token),
+            Some(json!({
+                "permit_id": permit_id,
+                "mission_id": web_req.mission.mission_id,
+                "attempt_id": web_req.mission.attempt_id,
+                "mission_kind": "web_research",
+                "host": "docs.example.org",
+                "port": 443,
+                "not_before_ms": BASE_NOW * 1000,
+                "expires_at_ms": (BASE_NOW + 300) * 1000
+            })),
+        )
+        .await;
+    assert_eq!(st_p, StatusCode::CREATED);
+
+    // G5b: Unknown pod_uid -> 403; non-web pod_uid -> 403
+    for bad_uid in [
+        "00000000-0000-4000-8000-ffffffffffff",
+        probe_pod_uid.as_str(),
+    ] {
+        let (st_bad, _) = h
+            .call(
+                Method::POST,
+                &mediated_uri,
+                Some(&h.mediator_token),
+                Some(json!({
+                    "pod_uid": bad_uid,
+                    "target_url": "https://docs.example.org:443/",
+                    "resolved_ips": ["93.184.216.34"]
+                })),
+            )
+            .await;
+        assert_eq!(st_bad, StatusCode::FORBIDDEN);
+    }
+
+    // G5b: Valid `worker-v2-web` pod_uid + public IP -> allowed=true + pinned_resolved_ips
+    let (st_allow, allow_body) = h
+        .call(
+            Method::POST,
+            &mediated_uri,
+            Some(&h.mediator_token),
+            Some(json!({
+                "pod_uid": web_pod_uid,
+                "target_url": "https://docs.example.org:443/",
+                "resolved_ips": ["93.184.216.34"]
+            })),
+        )
+        .await;
+    assert_eq!(st_allow, StatusCode::OK, "{allow_body}");
+    assert_eq!(allow_body["allowed"], true);
+    assert_eq!(allow_body["pinned_resolved_ips"], json!(["93.184.216.34"]));
+    assert_eq!(allow_body["permit_expires_at_ms"], (BASE_NOW + 300) * 1000);
+
+    // G5b: Private resolved IP -> denied (SSRF)
+    let (st_ssrf, ssrf_body) = h
+        .call(
+            Method::POST,
+            &mediated_uri,
+            Some(&h.mediator_token),
+            Some(json!({
+                "pod_uid": web_pod_uid,
+                "target_url": "https://docs.example.org:443/",
+                "resolved_ips": ["10.0.0.1"]
+            })),
+        )
+        .await;
+    assert_eq!(st_ssrf, StatusCode::OK);
+    assert_eq!(ssrf_body["allowed"], false);
+
+    // G5b: Revoke permit -> mediated-connect denies immediately
+    let (st_rev, _) = h
+        .call(
+            Method::DELETE,
+            &format!("{permits_uri}/{permit_id}"),
+            Some(&h.operator_token),
+            None,
+        )
+        .await;
+    assert_eq!(st_rev, StatusCode::OK);
+    let (st_after_rev, after_rev_body) = h
+        .call(
+            Method::POST,
+            &mediated_uri,
+            Some(&h.mediator_token),
+            Some(json!({
+                "pod_uid": web_pod_uid,
+                "target_url": "https://docs.example.org:443/",
+                "resolved_ips": ["93.184.216.34"]
+            })),
+        )
+        .await;
+    assert_eq!(st_after_rev, StatusCode::OK);
+    assert_eq!(after_rev_body["allowed"], false);
 }

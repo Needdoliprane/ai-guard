@@ -443,7 +443,7 @@ impl RestartableLot2Harness {
                 projected_token_expiration_seconds: 600,
                 gvisor_runtime_class_name: Some("gvisor".into()),
                 gvisor_runtime_class_handler: Some("runsc".into()),
-                worker_mtls_secret_name: None,
+                worker_mtls_secret_name: Some("unleash-worker-mtls".into()),
                 allowed_images: vec![AifmAllowedImageV1 {
                     image_digest: IMAGE_DIGEST.into(),
                     image_ref: IMAGE_REF.into(),
@@ -613,8 +613,19 @@ impl RestartableLot2Harness {
     }
 
     async fn submit_mission(&self, mission_id: Uuid) -> (Uuid, MissionObservationV1) {
+        self.submit_mission_with_profile(mission_id, "bootstrap-abc-v1")
+            .await
+    }
+
+    async fn submit_mission_with_profile(
+        &self,
+        mission_id: Uuid,
+        profile: &str,
+    ) -> (Uuid, MissionObservationV1) {
         let op_id = Uuid::new_v4();
         let attempt_id = Uuid::new_v4();
+        let mut req = self.mission_request(op_id, mission_id, attempt_id);
+        req.profile = profile.into();
         let (st, val) = self
             .send(
                 Method::POST,
@@ -624,13 +635,10 @@ impl RestartableLot2Harness {
                 ),
                 AIFM_OP_TOKEN,
                 &[],
-                Some(
-                    serde_json::to_value(self.mission_request(op_id, mission_id, attempt_id))
-                        .unwrap(),
-                ),
+                Some(serde_json::to_value(req).unwrap()),
             )
             .await;
-        assert_eq!(st, StatusCode::ACCEPTED, "submit_mission: {val}");
+        assert_eq!(st, StatusCode::ACCEPTED, "submit_mission({profile}): {val}");
         let obs: MissionObservationV1 = serde_json::from_value(val).unwrap();
         (op_id, obs)
     }
@@ -3008,22 +3016,29 @@ async fn lot3_http_warm_pool_lifecycle_kill_switch_callback_and_broadcast_push()
 async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant_and_kill_switch() {
     let h = RestartableLot2Harness::create(2, default_guard_rules());
     let mission_id = Uuid::new_v4();
-    // AUD-GUARD-005: register an active mission operation before egress evaluation.
-    let (op_id, obs) = h.submit_mission(mission_id).await;
+    let sample_ep =
+        sample_browser_profile(h.tenant_a_uuid, mission_id, Uuid::new_v4()).c12_control_endpoint;
+    // AUD-GUARD-005 (A18) + OPUS-031 (G3/G4): server-owned authoritative egress policy & mediator.
+    h.aifm
+        .attach_egress_policy(agentsandbox::aifm::AifmServerEgressPolicyV1 {
+            c12_control_endpoint: Some(sample_ep),
+            allow_http_port_80: true,
+            max_redirect_hops: Some(5),
+            max_browser_permit_ttl_seconds: 3600,
+            web_egress_mediator: Some(agentsandbox::aifm::WebEgressMediatorConfigV1 {
+                proxy_url: "http://ai-guard-web-egress.ai-guard.svc.cluster.local:3128".into(),
+                token_audience: "ai-guard-web-egress".into(),
+            }),
+        })
+        .unwrap();
+    // AUD-GUARD-005 + OPUS-031 (G4): register an active worker-v2-web mission operation before egress evaluation.
+    let (op_id, obs) = h
+        .submit_mission_with_profile(mission_id, "worker-v2-web")
+        .await;
     let attempt_id = obs.mission.attempt_id;
     let now_ms = BASE_NOW * 1_000;
 
     let profile = sample_browser_profile(h.tenant_a_uuid, mission_id, attempt_id);
-    // AUD-GUARD-005 (A18): server-owned authoritative egress policy is mandatory.
-    h.aifm
-        .attach_egress_policy(agentsandbox::aifm::AifmServerEgressPolicyV1 {
-            c12_control_endpoint: Some(profile.c12_control_endpoint.clone()),
-            allow_http_port_80: true,
-            max_redirect_hops: Some(5),
-            max_browser_permit_ttl_seconds: 3600,
-            web_egress_mediator: None,
-        })
-        .unwrap();
     let forged_permit = active_permit(
         h.tenant_a_uuid,
         mission_id,
@@ -3421,8 +3436,6 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
 async fn wave2_http_egress_sha256_prefix_and_10_c12_channels_strict_contract() {
     let h = RestartableLot2Harness::create(4, default_guard_rules());
     let mission_id = Uuid::new_v4();
-    let (_op_id, obs) = h.submit_mission(mission_id).await;
-    let attempt_id = obs.mission.attempt_id;
     let now_ms = BASE_NOW * 1_000;
     let public_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
     let c12_ip = IpAddr::V4(Ipv4Addr::new(10, 96, 12, 10));
@@ -3442,54 +3455,61 @@ async fn wave2_http_egress_sha256_prefix_and_10_c12_channels_strict_contract() {
         h.installation_id
     );
 
-    let profile_json = json!({
-        "schema_version": BROWSER_EGRESS_PROFILE_SCHEMA_V1,
-        "tenant_id": h.tenant_a_uuid,
-        "mission_id": mission_id,
-        "attempt_id": attempt_id,
-        "mission_kind": "web_research",
-        "c12_control_endpoint": {
-            "host": "aifm-c12.aifm-system.svc.cluster.local",
-            "port": 8443,
-            "require_mtls": true,
-            "pinned_ca_sha256": format!("sha256:{}", raw_ca.as_str()),
-            "allowed_channels": [
-                "bootstrap",
-                "llm_relay_c14",
-                "artifacts_c07",
-                "events",
-                "checkpoint",
-                "resume_context",
-                "tool_proxy_execute",
-                "shard_context",
-                "item_commit",
-                "batch_report",
-                "acknowledge",
-                "acknowledgement",
-                "claim_start",
-                "review_context",
-                "review_report",
-                "review_report_read"
-            ],
-            "zero_llm_keys_in_worker": true,
-            "pinned_ips": ["10.96.12.10"]
-        },
-        "allow_http_port_80": false,
-        "max_resolution_ips": 8,
-        "denied_extra_cidrs": []
+    let c12_ep_json = json!({
+        "host": "aifm-c12.aifm-system.svc.cluster.local",
+        "port": 8443,
+        "require_mtls": true,
+        "pinned_ca_sha256": format!("sha256:{}", raw_ca.as_str()),
+        "allowed_channels": [
+            "bootstrap",
+            "llm_relay_c14",
+            "artifacts_c07",
+            "events",
+            "checkpoint",
+            "resume_context",
+            "tool_proxy_execute",
+            "shard_context",
+            "item_commit",
+            "batch_report",
+            "acknowledge",
+            "acknowledgement",
+            "claim_start",
+            "review_context",
+            "review_report",
+            "review_report_read"
+        ],
+        "zero_llm_keys_in_worker": true,
+        "pinned_ips": ["10.96.12.10"]
     });
-    // AUD-GUARD-005 (A18): attach server-owned authoritative C12 endpoint policy matching profile.
-    let parsed_c12: PinnedC12EndpointV1 =
-        serde_json::from_value(profile_json["c12_control_endpoint"].clone()).unwrap();
+    let parsed_c12: PinnedC12EndpointV1 = serde_json::from_value(c12_ep_json.clone()).unwrap();
     h.aifm
         .attach_egress_policy(agentsandbox::aifm::AifmServerEgressPolicyV1 {
             c12_control_endpoint: Some(parsed_c12),
             allow_http_port_80: false,
             max_redirect_hops: Some(5),
             max_browser_permit_ttl_seconds: 3600,
-            web_egress_mediator: None,
+            web_egress_mediator: Some(agentsandbox::aifm::WebEgressMediatorConfigV1 {
+                proxy_url: "http://ai-guard-web-egress.ai-guard.svc.cluster.local:3128".into(),
+                token_audience: "ai-guard-web-egress".into(),
+            }),
         })
         .unwrap();
+    let (_op_id, obs) = h
+        .submit_mission_with_profile(mission_id, "worker-v2-web")
+        .await;
+    let attempt_id = obs.mission.attempt_id;
+
+    let profile_json = json!({
+        "schema_version": BROWSER_EGRESS_PROFILE_SCHEMA_V1,
+        "tenant_id": h.tenant_a_uuid,
+        "mission_id": mission_id,
+        "attempt_id": attempt_id,
+        "mission_kind": "web_research",
+        "c12_control_endpoint": c12_ep_json,
+        "allow_http_port_80": false,
+        "max_resolution_ips": 8,
+        "denied_extra_cidrs": []
+    });
 
     // 1. POST /egress/browser-permits issues the durable permit over HTTP with `sha256:` digest,
     //    and POST /egress/browser-evaluate accepts it verbatim.
@@ -3702,7 +3722,10 @@ async fn aud_guard_003_and_005_http_browser_permits_suspended_mission_c12_truth_
             allow_http_port_80: false,
             max_redirect_hops: Some(3),
             max_browser_permit_ttl_seconds: 3600,
-            web_egress_mediator: None,
+            web_egress_mediator: Some(agentsandbox::aifm::WebEgressMediatorConfigV1 {
+                proxy_url: "http://ai-guard-web-egress.ai-guard.svc.cluster.local:3128".into(),
+                token_audience: "ai-guard-web-egress".into(),
+            }),
         })
         .unwrap();
     let (st_ghost_issue, _) = h
@@ -3754,9 +3777,11 @@ async fn aud_guard_003_and_005_http_browser_permits_suspended_mission_c12_truth_
     let dec_ghost: BrowserEgressDecisionV1 = serde_json::from_value(val_ghost_c12).unwrap();
     assert!(!dec_ghost.allowed, "unregistered mission must fail closed");
 
-    // 2. Submit real active mission (server egress policy already attached above).
+    // 2. Submit real active worker-v2-web mission (server egress policy already attached above).
     let mission_id = Uuid::new_v4();
-    let (op_id, obs) = h.submit_mission(mission_id).await;
+    let (op_id, obs) = h
+        .submit_mission_with_profile(mission_id, "worker-v2-web")
+        .await;
     let attempt_id = obs.mission.attempt_id;
     let mut profile = sample_browser_profile(h.tenant_a_uuid, mission_id, attempt_id);
     profile.allow_http_port_80 = false;
@@ -4101,7 +4126,7 @@ async fn aud_guard_003_and_005_closure_mandatory_egress_policy_mission_kind_and_
  {
     let h = RestartableLot2Harness::create(4, default_guard_rules());
     let mission_id = Uuid::new_v4();
-    let (op_id, obs) = h.submit_mission(mission_id).await;
+    let (_op_id, obs) = h.submit_mission(mission_id).await;
     let attempt_id = obs.mission.attempt_id;
     let mut profile = sample_browser_profile(h.tenant_a_uuid, mission_id, attempt_id);
     profile.allow_http_port_80 = false;
@@ -4197,9 +4222,19 @@ async fn aud_guard_003_and_005_closure_mandatory_egress_policy_mission_kind_and_
             allow_http_port_80: false,
             max_redirect_hops: Some(5),
             max_browser_permit_ttl_seconds: 3600,
-            web_egress_mediator: None,
+            web_egress_mediator: Some(agentsandbox::aifm::WebEgressMediatorConfigV1 {
+                proxy_url: "http://ai-guard-web-egress.ai-guard.svc.cluster.local:3128".into(),
+                token_audience: "ai-guard-web-egress".into(),
+            }),
         })
         .unwrap();
+    let mission_id = Uuid::new_v4();
+    let (op_id, obs) = h
+        .submit_mission_with_profile(mission_id, "worker-v2-web")
+        .await;
+    let attempt_id = obs.mission.attempt_id;
+    let mut profile = sample_browser_profile(h.tenant_a_uuid, mission_id, attempt_id);
+    profile.allow_http_port_80 = false;
 
     // 2. AUD-GUARD-003: Non-web_research mission_kind MUST be rejected 403 at permit issuance.
     let (st_bad_kind, _) = h

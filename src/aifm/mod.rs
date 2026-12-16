@@ -51,8 +51,9 @@ pub use service::{
     AifmServerEgressPolicyV1, AifmService, AifmServiceError, AifmServiceRuntimeOptions,
     BrowserEgressEvaluateRequestV1, BrowserEgressPermitListResponseV1,
     BrowserEgressPermitRevokeResponseV1, C12EgressEvaluateRequestV1, DataWorkspacePolicyConfigV1,
-    IssueBrowserEgressPermitRequestV1, KillSwitchMissionReport, PersistentWorkspaceBackendConfigV1,
-    SystemClock, WarmPoolTerminateRequestV1, WebEgressMediatorConfigV1,
+    IssueBrowserEgressPermitRequestV1, KillSwitchMissionReport, MediatedConnectDecisionV1,
+    MediatedConnectRequestV1, PersistentWorkspaceBackendConfigV1, SystemClock,
+    WarmPoolTerminateRequestV1, WebEgressMediatorConfigV1,
 };
 pub use store::{AifmStore, AifmStoreError, MissionCreatePhaseV1};
 pub use warm_pool::{

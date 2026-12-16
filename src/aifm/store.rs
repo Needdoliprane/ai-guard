@@ -4255,10 +4255,310 @@ impl AifmStore {
             })?;
         Ok(!has_active_attempt)
     }
+}
 
-    /// AUD-GUARD-005 (A18): Derive the server-authoritative `(operation_id, pod_uid)` for an
-    /// active, non-terminal, non-revoked, non-expired mission attempt so callers cannot omit
-    /// `operation_id`/`pod_uid` to bypass a `WorkerEgress` kill-switch.
+/// OPUS-031 (G4/G5b): Server-authoritative active mission binding derived from
+/// `mission_operations`, including its immutable resource profile (`worker-v2-web`, etc.).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveMissionBindingV1 {
+    pub operation_id: Uuid,
+    pub mission_id: Uuid,
+    pub attempt_id: Uuid,
+    pub pod_uid: Option<String>,
+    pub resource_profile: String,
+}
+
+impl AifmStore {
+    /// OPUS-031 (G4): Derive server-authoritative `(operation_id, pod_uid, resource_profile)`
+    /// for an active, non-terminal, non-revoked, non-expired mission attempt.
+    pub fn active_mission_operation_binding_with_profile(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        mission_id: Uuid,
+        attempt_id: Uuid,
+        now_unix: i64,
+    ) -> Result<Option<ActiveMissionBindingV1>, AifmStoreError> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let mission_revoked: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM mission_operations
+                    WHERE installation_id = ?1
+                      AND tenant_id = ?2
+                      AND mission_id = ?3
+                      AND (cancel_requested != 0 OR remove_requested != 0 OR revoked_at IS NOT NULL)
+                )",
+                params![
+                    installation_id.to_string(),
+                    tenant_id.to_string(),
+                    mission_id.to_string(),
+                ],
+                |row| row.get(0),
+            )
+            .map_err(|_| {
+                AifmStoreError::Unavailable(
+                    "query mission_operations revocation status failed".into(),
+                )
+            })?;
+        if mission_revoked {
+            return Ok(None);
+        }
+        let row: Option<(String, Option<String>, String)> = conn
+            .query_row(
+                "SELECT operation_id, pod_uid, request_json FROM mission_operations
+                 WHERE installation_id = ?1
+                   AND tenant_id = ?2
+                   AND mission_id = ?3
+                   AND attempt_id = ?4
+                   AND accepted = 1
+                   AND job_uid IS NOT NULL
+                   AND terminal = 0
+                   AND cancel_requested = 0
+                   AND remove_requested = 0
+                   AND revoked_at IS NULL
+                   AND state NOT IN ('cancelled', 'removed', 'refused', 'failed', 'succeeded', 'completed', 'suspended_for_approval')
+                   AND expires_at > ?5
+                 LIMIT 1",
+                params![
+                    installation_id.to_string(),
+                    tenant_id.to_string(),
+                    mission_id.to_string(),
+                    attempt_id.to_string(),
+                    now_unix,
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| {
+                AifmStoreError::Unavailable("query active mission_operations binding failed".into())
+            })?;
+        match row {
+            None => Ok(None),
+            Some((op_raw, pod_uid, request_json)) => {
+                let op_id = Uuid::parse_str(&op_raw).map_err(|_| {
+                    AifmStoreError::Unavailable("corrupt operation_id in mission_operations".into())
+                })?;
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&request_json).map_err(|_| {
+                        AifmStoreError::Unavailable(
+                            "corrupt request_json in mission_operations".into(),
+                        )
+                    })?;
+                let resource_profile = parsed
+                    .get("profile")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                Ok(Some(ActiveMissionBindingV1 {
+                    operation_id: op_id,
+                    mission_id,
+                    attempt_id,
+                    pod_uid,
+                    resource_profile,
+                }))
+            }
+        }
+    }
+
+    /// OPUS-031 (G5b): Derive server-authoritative active `worker-v2-web` binding
+    /// exclusively from the Kubernetes `pod_uid` verified by `TokenReview`.
+    pub fn active_worker_v2_web_by_pod_uid(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        pod_uid: &str,
+        now_unix: i64,
+    ) -> Result<Option<ActiveMissionBindingV1>, AifmStoreError> {
+        if pod_uid.trim().is_empty() || pod_uid.len() > 128 {
+            return Ok(None);
+        }
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let row: Option<(String, String, String, String)> = conn
+            .query_row(
+                "SELECT operation_id, mission_id, attempt_id, request_json FROM mission_operations
+                 WHERE installation_id = ?1
+                   AND tenant_id = ?2
+                   AND pod_uid = ?3
+                   AND accepted = 1
+                   AND job_uid IS NOT NULL
+                   AND terminal = 0
+                   AND cancel_requested = 0
+                   AND remove_requested = 0
+                   AND revoked_at IS NULL
+                   AND state NOT IN ('cancelled', 'removed', 'refused', 'failed', 'succeeded', 'completed', 'suspended_for_approval')
+                   AND expires_at > ?4
+                 LIMIT 1",
+                params![
+                    installation_id.to_string(),
+                    tenant_id.to_string(),
+                    pod_uid,
+                    now_unix,
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(|_| {
+                AifmStoreError::Unavailable("query active worker-v2-web by pod_uid failed".into())
+            })?;
+        let Some((op_raw, mission_raw, attempt_raw, request_json)) = row else {
+            return Ok(None);
+        };
+        let mission_revoked: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM mission_operations
+                    WHERE installation_id = ?1
+                      AND tenant_id = ?2
+                      AND mission_id = ?3
+                      AND (cancel_requested != 0 OR remove_requested != 0 OR revoked_at IS NOT NULL)
+                )",
+                params![
+                    installation_id.to_string(),
+                    tenant_id.to_string(),
+                    &mission_raw
+                ],
+                |r| r.get(0),
+            )
+            .map_err(|_| {
+                AifmStoreError::Unavailable(
+                    "query mission_operations revocation status failed".into(),
+                )
+            })?;
+        if mission_revoked {
+            return Ok(None);
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&request_json).map_err(|_| {
+            AifmStoreError::Unavailable("corrupt request_json in mission_operations".into())
+        })?;
+        let resource_profile = parsed
+            .get("profile")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if resource_profile != "worker-v2-web" {
+            return Ok(None);
+        }
+        let operation_id = Uuid::parse_str(&op_raw).map_err(|_| {
+            AifmStoreError::Unavailable("corrupt operation_id in mission_operations".into())
+        })?;
+        let mission_id = Uuid::parse_str(&mission_raw).map_err(|_| {
+            AifmStoreError::Unavailable("corrupt mission_id in mission_operations".into())
+        })?;
+        let attempt_id = Uuid::parse_str(&attempt_raw).map_err(|_| {
+            AifmStoreError::Unavailable("corrupt attempt_id in mission_operations".into())
+        })?;
+        Ok(Some(ActiveMissionBindingV1 {
+            operation_id,
+            mission_id,
+            attempt_id,
+            pod_uid: Some(pod_uid.to_owned()),
+            resource_profile,
+        }))
+    }
+
+    /// OPUS-031 (G5b): Load server-authoritative unrevoked `web_research` browser permits
+    /// bound to `(installation_id, tenant_id, mission_id, attempt_id)`.
+    pub fn list_active_browser_egress_permits_for_attempt(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        mission_id: Uuid,
+        attempt_id: Uuid,
+        now_ms: i64,
+    ) -> Result<Vec<crate::egress::DurableConnectPermitV1>, AifmStoreError> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT permit_id, host, port, not_before_ms, expires_at_ms,
+                        audit_seq, audit_hash, resolution_digest
+                 FROM browser_egress_permits
+                 WHERE installation_id = ?1
+                   AND tenant_id = ?2
+                   AND mission_id = ?3
+                   AND attempt_id = ?4
+                   AND mission_kind = 'web_research'
+                   AND revoked = 0
+                   AND not_before_ms <= ?5
+                   AND expires_at_ms > ?5
+                 ORDER BY audit_seq DESC
+                 LIMIT 256",
+            )
+            .map_err(|_| {
+                AifmStoreError::Unavailable("prepare list_active_browser_egress_permits".into())
+            })?;
+        let rows = stmt
+            .query_map(
+                params![
+                    installation_id.to_string(),
+                    tenant_id.to_string(),
+                    mission_id.to_string(),
+                    attempt_id.to_string(),
+                    now_ms,
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                    ))
+                },
+            )
+            .map_err(|_| {
+                AifmStoreError::Unavailable("query list_active_browser_egress_permits".into())
+            })?;
+        let mut out = Vec::new();
+        for item in rows {
+            let (pid_raw, host, port_i64, nb, exp, audit_seq, audit_hash, resolution_digest) = item
+                .map_err(|_| {
+                    AifmStoreError::Unavailable("read browser_egress_permits row".into())
+                })?;
+            let Ok(permit_id) = crate::egress::ids::IdV1::parse(&pid_raw) else {
+                continue;
+            };
+            let Ok(port) = u16::try_from(port_i64) else {
+                continue;
+            };
+            let resolution_digest = match resolution_digest {
+                Some(raw) => crate::egress::browser_profile::parse_aifm_sha256_digest(&raw).ok(),
+                None => None,
+            };
+            out.push(crate::egress::DurableConnectPermitV1 {
+                permit_id,
+                tenant_id,
+                mission_id,
+                attempt_id,
+                mission_kind: crate::egress::EgressMissionKindV1::WebResearch,
+                host,
+                port,
+                not_before_ms: nb,
+                expires_at_ms: exp,
+                revoked: false,
+                revoked_at_ms: None,
+                audit_seq,
+                audit_hash,
+                resolution_digest,
+            });
+        }
+        Ok(out)
+    }
+}
+
+impl AifmStore {
     pub fn active_mission_operation_binding(
         &self,
         installation_id: Uuid,
