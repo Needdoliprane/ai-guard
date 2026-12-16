@@ -2887,8 +2887,9 @@ fn validate_stream_configuration_for(
     }
     if spec.conversation {
         ensure!(
-            kind == RuntimeKind::Docker && !spec.security_preset.is_interactive(),
-            "conversation requires the approved Docker pipe profile"
+            matches!(kind, RuntimeKind::Docker | RuntimeKind::Podman)
+                && !spec.security_preset.is_interactive(),
+            "conversation requires the approved Docker or Podman pipe profile"
         );
         return validate_bootstrap_stdin_flags(bytes, kind);
     }

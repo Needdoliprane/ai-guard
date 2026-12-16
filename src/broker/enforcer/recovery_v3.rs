@@ -1521,10 +1521,8 @@ pub(super) async fn serve_admitted(
     check_state(&state, deadline).await?;
     if negotiate.requested_role == RequestedRole::Full {
         let full = state.full_owner()?.ok_or(EnforcerError::Unavailable)?;
-        let current = LedgerCoverage3::Complete {
-            head: full.complete().await?,
-        };
-        if current != offered.ledger_state {
+        let current = full.complete().await?;
+        if !ledger_head_compatible_with_offer(&offered.ledger_state, &current)? {
             return Err(EnforcerError::Conflict);
         }
     }
@@ -1566,6 +1564,28 @@ pub(super) async fn serve_admitted(
     } else {
         serve_command(stream, state, session).await
     }
+}
+
+fn ledger_head_compatible_with_offer(
+    offered: &LedgerCoverage3,
+    current: &crate::broker::retirement::LedgerHeadV1,
+) -> EnforcerResult<bool> {
+    let LedgerCoverage3::Complete { head: offered_head } = offered else {
+        return Ok(false);
+    };
+    let same_ledger = current
+        .ledger()
+        .matches(offered_head.ledger())
+        .map_err(|_| EnforcerError::InvalidInput)?;
+    if !same_ledger {
+        return Ok(false);
+    }
+    // Concurrent Full3 workers legitimately advance the same verified ledger
+    // (d-0001 -> d-0002 -> d-0003) between Challenge3 and Grant3. Allow
+    // monotonic forward revision progress while still rejecting rollbacks,
+    // same-revision hash equivocation, or any different ledger identity.
+    Ok(current.revision() > offered_head.revision()
+        || (current.revision() == offered_head.revision() && current.hash() == offered_head.hash()))
 }
 
 pub(super) async fn client_handshake(
@@ -2620,5 +2640,59 @@ mod full_core_invariance_tests {
         );
         assert_eq!(reply_before, reply_after);
         reply.validate(&session, &request, 0).unwrap();
+    }
+
+    #[test]
+    fn m80_full3_handshake_allows_monotonic_ledger_progress_and_rejects_rollback_or_equivocation() {
+        use crate::broker::retirement::{
+            GenesisCoreV1, LedgerHeadV1, LedgerIdentityV1, RetirementDigestV1,
+        };
+
+        let digest_a = RetirementDigestV1::parse(&"a".repeat(64)).unwrap();
+        let digest_b = RetirementDigestV1::parse(&"b".repeat(64)).unwrap();
+        let digest_c = RetirementDigestV1::parse(&"c".repeat(64)).unwrap();
+        let g1 = GenesisCoreV1::new(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            [1, 2, 3, 1, 4, 3],
+        )
+        .unwrap();
+        let g2 = GenesisCoreV1::new(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            [1, 2, 3, 1, 4, 3],
+        )
+        .unwrap();
+        let ledger1 = LedgerIdentityV1::from_genesis(&g1).unwrap();
+        let ledger2 = LedgerIdentityV1::from_genesis(&g2).unwrap();
+
+        let offered_head = LedgerHeadV1::new(ledger1.clone(), 5, digest_a).unwrap();
+        let offered = LedgerCoverage3::Complete {
+            head: offered_head.clone(),
+        };
+
+        // Exact same revision + hash -> allowed.
+        assert!(ledger_head_compatible_with_offer(&offered, &offered_head).unwrap());
+
+        // Concurrent worker advanced same ledger to revision 6 -> allowed.
+        let advanced = LedgerHeadV1::new(ledger1.clone(), 6, digest_b.clone()).unwrap();
+        assert!(ledger_head_compatible_with_offer(&offered, &advanced).unwrap());
+
+        // Same revision with different hash (equivocation) -> rejected.
+        let equivocated = LedgerHeadV1::new(ledger1.clone(), 5, digest_c).unwrap();
+        assert!(!ledger_head_compatible_with_offer(&offered, &equivocated).unwrap());
+
+        // Rollback to lower revision -> rejected.
+        let rolled_back = LedgerHeadV1::new(ledger1, 4, digest_b.clone()).unwrap();
+        assert!(!ledger_head_compatible_with_offer(&offered, &rolled_back).unwrap());
+
+        // Different ledger identity -> rejected.
+        let foreign = LedgerHeadV1::new(ledger2, 6, digest_b).unwrap();
+        assert!(!ledger_head_compatible_with_offer(&offered, &foreign).unwrap());
+
+        // Unverified offer -> rejected.
+        assert!(!ledger_head_compatible_with_offer(&ledger3(), &offered_head).unwrap());
     }
 }
