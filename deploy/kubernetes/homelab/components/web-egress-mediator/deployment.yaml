@@ -2,6 +2,8 @@
 # Runs outside the gateway (which keeps closed egress and SQLite/secrets) and
 # outside worker-v2-web pods. Authenticates workers via TokenReview (audience
 # `ai-guard-web-egress`) and calls gateway:8443 over pinned mTLS.
+# Uses a memory-backed `stage-private` initContainer to project UID 1000 mode 0600
+# regular files matching `PrivateFile` (kubelet secret mounts are root-owned).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -30,6 +32,44 @@ spec:
         fsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
+      initContainers:
+        - name: stage-private
+          image: ghcr.io/needdoliprane/ai-guard-control:sha-placeholder
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -c
+            - >-
+              set -eu; umask 077;
+              for f in web-egress-mediator.json egress-mediator.token; do
+                cp "/run/mediator-raw/$f" "/run/mediator/$f"; chmod 0600 "/run/mediator/$f";
+              done;
+              for f in tls.crt tls.key ca.crt; do
+                cp "/run/mtls-raw/$f" "/run/mtls/$f"; chmod 0600 "/run/mtls/$f";
+              done
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "25m"
+              memory: "32Mi"
+            limits:
+              cpu: "100m"
+              memory: "64Mi"
+          volumeMounts:
+            - name: mediator-config-raw
+              mountPath: /run/mediator-raw
+              readOnly: true
+            - name: mediator-mtls-raw
+              mountPath: /run/mtls-raw
+              readOnly: true
+            - name: mediator-private
+              mountPath: /run/mediator
+            - name: mtls-private
+              mountPath: /run/mtls
       containers:
         - name: web-egress-mediator
           image: ghcr.io/needdoliprane/ai-guard-control:sha-placeholder
@@ -67,37 +107,31 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 3
           volumeMounts:
-            - name: mediator-config
-              mountPath: /run/mediator/web-egress-mediator.json
-              subPath: web-egress-mediator.json
+            - name: mediator-private
+              mountPath: /run/mediator
               readOnly: true
-            - name: mediator-config
-              mountPath: /run/mediator/egress-mediator.token
-              subPath: egress-mediator.token
-              readOnly: true
-            - name: mediator-mtls
-              mountPath: /run/mtls/tls.crt
-              subPath: tls.crt
-              readOnly: true
-            - name: mediator-mtls
-              mountPath: /run/mtls/tls.key
-              subPath: tls.key
-              readOnly: true
-            - name: mediator-mtls
-              mountPath: /run/mtls/ca.crt
-              subPath: ca.crt
+            - name: mtls-private
+              mountPath: /run/mtls
               readOnly: true
             - name: tmp
               mountPath: /tmp
       volumes:
-        - name: mediator-config
+        - name: mediator-config-raw
           secret:
             secretName: ai-guard-web-egress-config
-            defaultMode: 256
-        - name: mediator-mtls
+            defaultMode: 288
+        - name: mediator-mtls-raw
           secret:
             secretName: ai-guard-web-egress-mtls
-            defaultMode: 256
+            defaultMode: 288
+        - name: mediator-private
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: mtls-private
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
         - name: tmp
           emptyDir:
             sizeLimit: 16Mi

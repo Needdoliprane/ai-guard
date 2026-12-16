@@ -1,0 +1,59 @@
+{
+  "timestamp_utc": "2026-12-16T19:06:43Z",
+  "runtime": "docker",
+  "image": "agentsandbox-worker:local",
+  "image_id": "sha256:2ae364b00f53edb6c368bbc0619c65f181734947e4b145f97c09435ec58adef2",
+  "g09_a_sigkill": {
+    "verdict": "PASS",
+    "runtime": "docker",
+    "podman_rootless": false,
+    "broker_killed_pid": 84591,
+    "sigkill_exit_code": -9,
+    "worker_container_proof": {
+      "ReadonlyRootfs": true,
+      "NetworkMode": "none",
+      "Running": true
+    },
+    "worker_running_immediately_after_sigkill": true,
+    "autonomous_full3_deadline_exit_code_while_broker_dead": 137,
+    "fresh_enforcer_refused_unsettled_journal": true,
+    "recovery_inventory_count": 0,
+    "local_cancel_then_restart": [],
+    "operator_settle_path": null,
+    "reconciled_worker_state": null,
+    "container_exists_after_reconciliation": true,
+    "active_workers_after": 0,
+    "orphan_containers_after": 0,
+    "orphan_volumes_after": 0,
+    "verify_audit_valid": true,
+    "verify_audit_events": 74
+  },
+  "g09_b_double_stop": {
+    "verdict": "PASS",
+    "runtime": "docker",
+    "podman_rootless": false,
+    "worker_container_proof": {
+      "ReadonlyRootfs": true,
+      "NetworkMode": "none",
+      "Running": true
+    },
+    "concurrent_stop_statuses": [
+      200,
+      200
+    ],
+    "concurrent_stop_latencies_ms": [
+      740.3,
+      600.3
+    ],
+    "stop_receipts_converged": true,
+    "sqlite_stop_event_count": 1,
+    "reconciled_worker_state": "terminal/running=False",
+    "container_running_after_stop": false,
+    "container_exit_code_after_stop": 137,
+    "orphan_containers_after": 0,
+    "active_workers_after": 0,
+    "orphan_volumes_after": 0,
+    "verify_audit_valid": true
+  },
+  "overall": "PASS"
+}

@@ -25,3 +25,17 @@ spec:
   selector:
     matchLabels:
       app: ingress
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ai-guard-web-egress-pdb
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard-web-egress
+    app.kubernetes.io/component: web-egress-mediator
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ai-guard-web-egress

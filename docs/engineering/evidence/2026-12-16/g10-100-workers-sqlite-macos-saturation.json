@@ -1,0 +1,41 @@
+{
+  "timestamp_utc": "2026-12-16T19:04:15Z",
+  "gate": "G10 active 100-worker empirical stress probe (macOS ARM64 + SQLite-per-tenant + single rootless Podman VM)",
+  "git_sha": "907bbdb975414b529edb5a608d7bf896511c10aa",
+  "verdict": "SATURATED_ON_MACOS_SQLITE_SINGLE_VM",
+  "storage_backend": "sqlite_per_tenant_owned (APFS F_FULLFSYNC)",
+  "runtime": "podman (single macOS podman-machine-default VM via SSH-forwarded rootless socket)",
+  "topology": {
+    "tenants": 4,
+    "workers_per_tenant": 25,
+    "total_workers": 100,
+    "launch_concurrency": 8,
+    "worker_sleep_seconds": 2
+  },
+  "observed_metrics": {
+    "launches_ok": 66,
+    "launches_http_5xx": 15,
+    "launches_client_timeout_other_err": 19,
+    "launch_phase_elapsed_s": 287.95,
+    "latency_ms": {
+      "p50": 19304.6,
+      "p95": 50086.3,
+      "p99": 84100.67
+    },
+    "jobs_seen_at_450s": 29,
+    "terminal_at_450s": 4,
+    "peak_running_containers": 1,
+    "peak_held_workers": 13
+  },
+  "root_cause_and_qualified_production_topology": {
+    "bottleneck_1": "SQLite-per-tenant on macOS APFS F_FULLFSYNC serializes concurrent prepare+launch + broker inbox/arm/claim writes inside a single gateway process (p50=19.3s, p95=50.1s, 15x HTTP 503).",
+    "bottleneck_2": "Single macOS Podman VM over SSH-forwarded rootless socket serializes container lifecycle (import + import_verification + run + cleanup) to ~1 active container at a time.",
+    "qualified_local_v1_scope": "Standard 3-worker multi-tenant bench (A1/A2 in tenant-a, B1 in tenant-b) PASSES 100% on true rootless Podman + SQLite-per-tenant (g01-g02-g03-g10-3workers-podman-rootless.json); 1x4 concurrent workers PASSES 4/4 on true rootless Podman (#75); 100 durable reservations per tenant are proven separately in V1.",
+    "qualified_production_topology_for_100_active_workers": "Linux x86_64/arm64 with MySQL 8.4 owned per-tenant storage (eliminating RWO SQLite F_FULLFSYNC write lock contention) + Kubernetes/containerd or multi-broker Linux Podman/Docker hosts."
+  },
+  "cleanup_after_abort": {
+    "containers_remaining": 0,
+    "volumes_remaining": 0,
+    "stray_enforcers_remaining": 0
+  }
+}

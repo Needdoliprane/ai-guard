@@ -12,6 +12,7 @@ patches:
   - path: dashboard-patch.yaml
   - path: ingress-patch.yaml
   - path: ingress-ha-patch.yaml
+  - path: web-egress-ha-patch.yaml
   - path: gateway-pvc-patch.yaml
   - path: ingress-trusted-forwarder-patch.yaml
     target:
@@ -20,5 +21,5 @@ patches:
 images:
   - name: ghcr.io/needdoliprane/ai-guard-control
     newName: docker.io/dolicorp/ai-guard-control
-    newTag: sha-3d32195b62b6
-    digest: sha256:529282b8eb36b3da6288b195259085a1ae92b4d561fbc37910ff810dfb29d6e2
+    newTag: sha-777ba799def4
+    digest: sha256:d96dca4ec20f58e6264f7b11bd881cac65c5111bc902a09c195c384478f0c252
