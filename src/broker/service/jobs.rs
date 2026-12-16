@@ -109,7 +109,10 @@ pub(super) struct RecoveredFull3Terminal {
     pub(super) operation_id: Uuid,
     pub(super) source_revision: u64,
     pub(super) worker: crate::control::WorkerV1,
-    pub(super) observed: crate::runtime::ContainerObservation,
+    pub(super) authority: crate::runtime::RuntimeAuthority,
+    pub(super) owned: crate::runtime::OwnedContainerSnapshot,
+    pub(super) observed: Option<crate::runtime::ContainerObservation>,
+    pub(super) next_revision: u64,
 }
 
 pub(super) struct ProfileJobs {

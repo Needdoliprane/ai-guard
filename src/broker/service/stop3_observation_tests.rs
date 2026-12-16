@@ -666,3 +666,39 @@ fn validate_worker_terminal_observation_rejects_mismatched_and_non_terminal_obse
         Err(BrokerErrorCodeV1::Conflict)
     );
 }
+
+/// M80 G09-A regression: `StopRecoveryReportV1::unobserved_full3_workers()` MUST surface
+/// an unretired post-StartClaim worker even when ZERO local `Cancel` commands were recorded
+/// (deadline kill while broker was SIGKILLed), so `--enforcer-full3-existing` automatically
+/// observes the container exit and publishes `WorkerTransitionV1::Observe` to release quota.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m80_g09a_unobserved_full3_workers_includes_deadline_worker_without_cancel() -> Result<()> {
+    let (seed, _original) = ColdRecoverySeed::running_with_original_full3_for_stop3().await;
+    let journal_dir = Directory::open_existing(&seed.journal_root)?;
+    let report = crate::broker::journal::recovery::StopRecoveryReaderV1::open_existing(
+        &journal_dir,
+        seed.scope().clone(),
+        &FsExclusions::new(),
+        crate::broker::journal::JournalLimitsV1::default(),
+        crate::broker::journal::ControlSecrets::new(Vec::new())?,
+    )?
+    .expect("running Full3 seed must expose existing recovery journal")
+    .scan();
+    assert!(
+        report
+            .jobs()
+            .iter()
+            .all(|job| job.cancel_command_ids().is_empty()),
+        "seed represents SIGKILL before any cancel command"
+    );
+    let unobserved = report.unobserved_full3_workers();
+    assert_eq!(unobserved.len(), 1);
+    assert_eq!(unobserved[0].operation_id, seed.operation_id);
+    assert_eq!(unobserved[0].worker.worker_id, seed.worker_id);
+    assert!(unobserved[0].worker.quota_held);
+    assert_eq!(
+        unobserved[0].worker.attempt.container_id.as_deref(),
+        Some(unobserved[0].owned.handle.id())
+    );
+    Ok(())
+}
