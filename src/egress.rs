@@ -9,6 +9,7 @@ pub(crate) mod bootstrap_release;
 pub mod browser_profile;
 pub mod channel_helper;
 pub mod channel_protocol;
+pub mod direct_sensor;
 pub mod frontend;
 pub mod ids;
 pub(crate) mod policy;

@@ -2851,6 +2851,10 @@ fn dashboard_router_with_bounds(
                 post(dashboard_proxy),
             )
             .route(
+                human_sources::HUMAN_EGRESS_SIMULATE_PATH,
+                post(dashboard_proxy),
+            )
+            .route(
                 human_sources::HUMAN_POLICY_EXPLAIN_PATH,
                 post(dashboard_proxy),
             )
@@ -3469,7 +3473,9 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
                 return Err(human::invalid_request());
             }
             DashboardHumanChange::PersistentWorkspaceControl
-        } else if path == human_sources::HUMAN_POLICY_SIMULATE_PATH {
+        } else if path == human_sources::HUMAN_POLICY_SIMULATE_PATH
+            || path == human_sources::HUMAN_EGRESS_SIMULATE_PATH
+        {
             if request.uri().query().is_some() {
                 return Err(human::policy_tools::invalid_policy_tool_request());
             }
@@ -3513,6 +3519,10 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
             human_sources::HUMAN_APPROVALS_PATH,
             human_sources::HUMAN_CAPABILITIES_PATH,
             human_sources::HUMAN_EGRESS_POLICIES_PATH,
+            human_sources::HUMAN_EGRESS_ATTEMPTS_PATH,
+            human_sources::HUMAN_EGRESS_GRANTS_PATH,
+            human_sources::HUMAN_EGRESS_COVERAGE_PATH,
+            human_sources::HUMAN_EGRESS_SUMMARY_PATH,
             "/api/v1/human/owned/brokers",
             human_sources::HUMAN_SESSION_TARGETS_PATH,
             "/api/v1/human/workers",
@@ -4050,6 +4060,10 @@ fn human_dashboard_path(path: &str) -> bool {
         "/api/human/approvals",
         "/api/human/capabilities",
         "/api/human/egress/policies",
+        "/api/human/egress/attempts",
+        "/api/human/egress/grants",
+        "/api/human/egress/coverage",
+        "/api/human/egress/summary",
         "/api/human/persistent-sessions",
         "/api/human/ephemeral-sandboxes",
         "/api/human/persistent-workspaces",
