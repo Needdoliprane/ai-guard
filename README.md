@@ -24,6 +24,20 @@ Want an illustrated step-by-step walkthrough with expected outputs? Read **[docs
 
 The decision total uses telemetry for the selected period or a complete activity log for that period. Without either source the breakdown shows “Unavailable”. The activity chart and latency card show their own time window, up to seven days.
 
+<details>
+<summary>Reading the charts and counts</summary>
+
+- In the Activity Log, changing the period clears the chart until the selected period loads.
+- If the activity chart is unavailable, choose **Retry** to reload that period without reloading the event list. The button keeps focus while loading. When the chart returns, it receives focus if you stayed on the button.
+- The Activity Log bars include events with no recorded outcome under “Unspecified”.
+- If the list in **Quotas & Usage** fails to load, choose **Retry**. An empty list means the read succeeded. Choose 1, 10, 25, or 50 allocations per page; your page position is preserved across views in the same session, and a failed refresh keeps the last confirmed page with its timestamp and a warning.
+- Durations retain fractional seconds. Small reservations use MiB or bytes. Positive allocations under 0.1 GiB·s display as “< 0.1 GiB·s”.
+- Quota gauges show tenths of a percent. A dash means the maximum is zero. A positive ratio below 0.1% appears as “< 0.1%”.
+- Day labels such as “yesterday” match the local date in the tooltip.
+- Resource counts follow the selected language, including “1 session” and “1 agent”.
+- Each latency point represents a measurement, including zero. A gap means there was no measurement in that interval.
+</details>
+
 | Local Overview | Egress Wizard & Anti-SSRF Simulation | Action Simulator |
 |---|---|---|
 | ![Local Overview](docs/evidence/v2-ux-2026-12-09/01-local-compose-overview-desktop.png) | ![Egress Wizard & Simulation](docs/evidence/v2-ux-2026-12-09/02-egress-wizard-simulate-ai-desktop.png) | ![Action Simulator](docs/evidence/v2-ux-2026-12-09/03-action-simulator-modal-desktop.png) |

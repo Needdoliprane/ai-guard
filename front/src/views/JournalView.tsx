@@ -78,23 +78,36 @@ export function JournalView({
   const [trendWindow, setTrendWindow] = useState<TrendWindow>("1h");
   const [trends, setTrends] = useState<JournalTrends | null>(null);
   const [trendsLoading, setTrendsLoading] = useState(false);
+  const [showTrendRetry, setShowTrendRetry] = useState(false);
+  const trendRetryRef = useRef<HTMLButtonElement>(null);
+  const trendRegionRef = useRef<HTMLDivElement>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
+  const trendAbortRef = useRef<AbortController | null>(null);
 
   const loadTrends = useCallback(
     async (win: TrendWindow) => {
       if (!canTrends) return;
+      trendAbortRef.current?.abort();
+      const controller = new AbortController();
+      trendAbortRef.current = controller;
+      setTrends(null);
       setTrendsLoading(true);
       try {
-        const res = await api.journalTrends(win);
+        const res = await api.journalTrends(win, controller.signal);
+        if (controller.signal.aborted) return;
+        const retry = trendRetryRef.current;
+        if (retry && retry.ownerDocument.activeElement === retry) trendRegionRef.current?.focus();
         setTrends(res);
+        setShowTrendRetry(false);
       } catch (err) {
-        if (!(err instanceof HumanSuperseded)) {
-          setTrends(null);
-        }
+        if (!controller.signal.aborted) setShowTrendRetry(!(err instanceof HumanSuperseded));
       } finally {
-        setTrendsLoading(false);
+        if (!controller.signal.aborted) {
+          trendAbortRef.current = null;
+          setTrendsLoading(false);
+        }
       }
     },
     [api, canTrends],
@@ -158,6 +171,7 @@ export function JournalView({
     return () => {
       abortRef.current?.abort();
       streamAbortRef.current?.abort();
+      trendAbortRef.current?.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [context.id, refreshSignal]);
@@ -380,8 +394,27 @@ export function JournalView({
               </div>
             }
           />
-          <div className="px-5 pb-5">
-            {trendsLoading && !trends ? (
+          <div ref={trendRegionRef} tabIndex={-1} role="group" aria-label={t("activityOnlyTitle")} className="px-5 pb-5">
+            {showTrendRetry ? (
+              <div
+                role={trendsLoading ? "status" : "alert"}
+                aria-label={t("activityOnlyTitle")}
+                className="flex flex-wrap items-center justify-center gap-3 py-8"
+              >
+                <span className="text-sm text-[var(--ink-secondary)]">{t(trendsLoading ? "loading" : "unavailable")}</span>
+                <Button
+                  ref={trendRetryRef}
+                  variant="secondary"
+                  size="sm"
+                  loading={trendsLoading}
+                  onClick={() => {
+                    if (!trendAbortRef.current) void loadTrends(trendWindow);
+                  }}
+                >
+                  {t("retry")}
+                </Button>
+              </div>
+            ) : trendsLoading ? (
               <p className="text-xs text-[var(--ink-muted)] py-8 text-center">{t("loading")}</p>
             ) : trendPoints.length > 0 ? (
               <ActivityLatencyChart points={trendPoints} showLatency={false} />

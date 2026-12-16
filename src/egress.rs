@@ -9,12 +9,15 @@ pub(crate) mod bootstrap_release;
 pub mod browser_profile;
 pub mod channel_helper;
 pub mod channel_protocol;
+pub mod direct_sensor;
 pub mod frontend;
 pub mod ids;
 pub(crate) mod policy;
 pub mod protocol;
 pub mod proxy_env;
 mod types;
+pub mod web_mediator;
+pub mod web_mediator_cli;
 
 pub use browser_profile::{
     BROWSER_EGRESS_PROFILE_SCHEMA_V1, BrowserEgressAuditRecordV1, BrowserEgressDecisionV1,

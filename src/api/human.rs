@@ -796,11 +796,16 @@ const GUARD_TELEMETRY_ROUTE: &str = "/human/guard/telemetry";
 const APPROVALS_ROUTE: &str = "/human/approvals";
 const APPROVAL_DECIDE_ROUTE: &str = "/human/approvals/{approval_id}/decide";
 const EGRESS_POLICIES_ROUTE: &str = "/human/egress/policies";
+const EGRESS_ATTEMPTS_ROUTE: &str = "/human/egress/attempts";
+const EGRESS_GRANTS_ROUTE: &str = "/human/egress/grants";
+const EGRESS_COVERAGE_ROUTE: &str = "/human/egress/coverage";
+const EGRESS_SUMMARY_ROUTE: &str = "/human/egress/summary";
+const EGRESS_SIMULATE_ROUTE: &str = "/human/egress/simulate";
 const EGRESS_POLICY_INSPECT_ROUTE: &str = "/egress/policies/inspect";
 const EGRESS_POLICY_REPLACE_ROUTE: &str = "/egress/policies/replace";
 const EGRESS_POLICY_REVOKE_ROUTE: &str = "/egress/policies/revoke";
 
-pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 50] = [
+pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 55] = [
     (axum::http::Method::GET, IDENTITY_ROUTE),
     (axum::http::Method::GET, RESOURCES_ROUTE),
     (axum::http::Method::GET, EVENTS_ROUTE),
@@ -830,6 +835,11 @@ pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 50] = [
     (axum::http::Method::GET, APPROVALS_ROUTE),
     (axum::http::Method::POST, APPROVAL_DECIDE_ROUTE),
     (axum::http::Method::GET, EGRESS_POLICIES_ROUTE),
+    (axum::http::Method::GET, EGRESS_ATTEMPTS_ROUTE),
+    (axum::http::Method::GET, EGRESS_GRANTS_ROUTE),
+    (axum::http::Method::GET, EGRESS_COVERAGE_ROUTE),
+    (axum::http::Method::GET, EGRESS_SUMMARY_ROUTE),
+    (axum::http::Method::POST, EGRESS_SIMULATE_ROUTE),
     (axum::http::Method::POST, EGRESS_POLICY_INSPECT_ROUTE),
     (axum::http::Method::POST, EGRESS_POLICY_REPLACE_ROUTE),
     (axum::http::Method::POST, EGRESS_POLICY_REVOKE_ROUTE),
@@ -2177,6 +2187,30 @@ pub(super) fn routes() -> Router<GatewayState> {
             get(guard_telemetry::egress_policies_list),
         )
         .route(
+            EGRESS_ATTEMPTS_ROUTE,
+            get(guard_telemetry::egress_attempts_list),
+        )
+        .route(
+            EGRESS_GRANTS_ROUTE,
+            get(guard_telemetry::egress_grants_list),
+        )
+        .route(
+            EGRESS_COVERAGE_ROUTE,
+            get(guard_telemetry::egress_coverage_get),
+        )
+        .route(
+            EGRESS_SUMMARY_ROUTE,
+            get(guard_telemetry::egress_summary_get),
+        )
+        .route(
+            EGRESS_SIMULATE_ROUTE,
+            post(guard_telemetry::egress_simulate_post).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    guard_telemetry::EGRESS_SIMULATE_BODY_MAX_BYTES,
+                ),
+            ),
+        )
+        .route(
             policy_tools::CAPABILITIES_ROUTE,
             get(policy_tools::capabilities),
         )
@@ -2439,6 +2473,10 @@ fn identity_sync(
                                 | HumanOperationV1::SessionLaunch
                                 | HumanOperationV1::SessionMessageSend
                                 | HumanOperationV1::EgressPoliciesRead
+                                | HumanOperationV1::EgressAttemptsRead
+                                | HumanOperationV1::EgressGrantsRead
+                                | HumanOperationV1::EgressCoverageRead
+                                | HumanOperationV1::EgressSummaryRead
                                 | HumanOperationV1::EgressGrantApprove
                                 | HumanOperationV1::EgressGrantRevoke
                         ) && entry.availability == OperationAvailabilityV1::Available

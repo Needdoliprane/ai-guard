@@ -22,6 +22,7 @@ pub enum AifmMachineRole {
     Read,
     PolicyAdmin,
     MissionOperator,
+    EgressMediator,
 }
 
 impl AifmMachineRole {
@@ -45,11 +46,18 @@ impl AifmMachineRole {
         matches!(self, Self::MissionOperator)
     }
 
+    /// OPUS-031 (G5a): evaluate-only capability for off-pod web-egress mediators
+    /// (and mission operators on qualification endpoints); never grants mission mutations.
+    pub fn can_evaluate_egress(self) -> bool {
+        matches!(self, Self::MissionOperator | Self::EgressMediator)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Read => "read",
             Self::PolicyAdmin => "policy_admin",
             Self::MissionOperator => "mission_operator",
+            Self::EgressMediator => "egress_mediator",
         }
     }
 }

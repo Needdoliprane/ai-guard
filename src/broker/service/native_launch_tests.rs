@@ -2186,19 +2186,32 @@ fn check_material_with_egress_accepts_managed_batch_egress_and_refuses_drift() {
         ),
         Err(BrokerErrorCodeV1::Conflict)
     );
-    // Conversation + mediated egress is refused in this lot (Q3).
+    // M80: Conversation + mediated egress (`broker_proxy_v1` + `network: none`) is now admitted
+    // on owned_execution profiles, while `bridge` or missing profile egress remain refused.
     let mut conv = good.clone();
+    conv.execution.template.capture_output = false;
     conv.execution.template.conversation = Some(
         crate::control::owned_conversation::ConversationSelectionV2 {
             profile: crate::control::owned_conversation::PROFILE.into(),
             protocol:
                 crate::control::owned_conversation::ConversationProtocolV2::DeterministicPeerV1,
-            client_revision: "peer-1".into(),
+            client_revision: "1".into(),
         },
     );
-    assert!(
-        check_material_with_egress(&conv, launch_id, id(BROKER), &profile, Some(&egress), now())
-            .is_err()
+    assert_eq!(
+        check_material_with_egress(&conv, launch_id, id(BROKER), &profile, Some(&egress), now()),
+        Ok(())
+    );
+    assert_eq!(
+        check_material_with_egress(
+            &conv,
+            launch_id,
+            id(BROKER),
+            &bridge_profile,
+            Some(&egress),
+            now()
+        ),
+        Err(BrokerErrorCodeV1::Conflict)
     );
     // Missing profile egress is refused.
     assert_eq!(

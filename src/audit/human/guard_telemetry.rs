@@ -1,7 +1,12 @@
-//! Audited tenant-scoped read models for UI 2026 Gaps 1–3:
+//! Audited tenant-scoped read models for UI 2026 Gaps 1–3 & Egress 7-view suite:
 //! - GuardPort telemetry (`GET /api/v1/human/guard/telemetry`)
 //! - Pending/decided human approvals (`GET /api/v1/human/approvals`)
 //! - Egress policy inventory (`GET /api/v1/human/egress/policies`)
+//! - Egress attempts (`GET /api/v1/human/egress/attempts`)
+//! - Egress grants (`GET /api/v1/human/egress/grants`)
+//! - Egress coverage (`GET /api/v1/human/egress/coverage`)
+//! - Egress summary (`GET /api/v1/human/egress/summary`)
+//! - Egress read-only simulator (`POST /api/v1/human/egress/simulate`)
 //!
 //! Every read revalidates the caller's live scope inside a checked transaction
 //! and records a durable `control.identity.access` read receipt before returning.
@@ -159,6 +164,180 @@ pub(crate) struct HumanEgressPoliciesResponseV1 {
     pub version: u8,
     pub evaluated_at: String,
     pub items: Vec<HumanEgressPolicyItemV1>,
+    pub read_receipt: HumanReadReceiptV1,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HumanEgressAttemptsQueryV1 {
+    pub limit: usize,
+    pub cursor_seq: Option<i64>,
+    pub outcome: Option<String>,
+    pub session_id: Option<String>,
+    pub host: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct HumanEgressAttemptItemV1 {
+    pub attempt_id: String,
+    pub kind: String,
+    pub decision_id: Option<String>,
+    pub grant_id: Option<String>,
+    pub session_id: Option<String>,
+    pub session_label: String,
+    pub worker_id: Option<String>,
+    pub destination: String,
+    pub host: String,
+    pub port: Option<u16>,
+    pub protocol: String,
+    pub outcome: String,
+    pub reason: String,
+    pub policy_source: Option<String>,
+    pub connection_status: String,
+    pub connection_failure: Option<String>,
+    pub bytes_up: Option<u64>,
+    pub bytes_down: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub ipv4_no_route: Option<u64>,
+    pub ipv6_no_route: Option<u64>,
+    pub observed_at: String,
+    pub audit_seq: String,
+    pub can_approve: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct HumanEgressAttemptsResponseV1 {
+    pub version: u8,
+    pub evaluated_at: String,
+    pub items: Vec<HumanEgressAttemptItemV1>,
+    pub has_more: bool,
+    pub next_cursor: Option<String>,
+    pub read_receipt: HumanReadReceiptV1,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HumanEgressGrantsQueryV1 {
+    pub limit: usize,
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct HumanEgressGrantItemV1 {
+    pub grant_id: String,
+    pub source_kind: String,
+    pub selector_kind: String,
+    pub session_id: Option<String>,
+    pub session_label: String,
+    pub revision: Option<String>,
+    pub epoch: Option<String>,
+    pub status: String,
+    pub destinations: Vec<HumanEgressDestinationV1>,
+    pub approver_display_name: String,
+    pub reason: Option<String>,
+    pub issued_at: String,
+    pub expires_at: Option<String>,
+    pub revoked_at: Option<String>,
+    pub can_revoke: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct HumanEgressGrantsResponseV1 {
+    pub version: u8,
+    pub evaluated_at: String,
+    pub items: Vec<HumanEgressGrantItemV1>,
+    pub read_receipt: HumanReadReceiptV1,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct HumanEgressBrokerProxyCoverageV1 {
+    pub status: String,
+    pub open_channels: u64,
+    pub last_channel_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct HumanEgressMediatorCoverageV1 {
+    pub status: String,
+    pub revocation_latency_max_seconds: u64,
+    pub enforces_pinned_ip_dial: bool,
+    pub enforces_ssrf_block: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct HumanEgressDirectSensorCoverageV1 {
+    pub status: String,
+    pub backend: String,
+    pub host_platform: String,
+    pub observed_drops_total: u64,
+    pub last_observation_at: Option<String>,
+    pub honesty_note: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct HumanEgressTlsCoverageV1 {
+    pub mode: String,
+    pub inspects_payload: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct HumanEgressRemoteToolsCoverageV1 {
+    pub web_tools_mediated: bool,
+    pub mcp_remote_mediated: bool,
+    pub uncovered_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct HumanEgressCoverageResponseV1 {
+    pub version: u8,
+    pub evaluated_at: String,
+    pub default_policy: String,
+    pub enforcement_mode: String,
+    pub broker_proxy: HumanEgressBrokerProxyCoverageV1,
+    pub web_egress_mediator: HumanEgressMediatorCoverageV1,
+    pub direct_attempt_sensor: HumanEgressDirectSensorCoverageV1,
+    pub tls_inspection: HumanEgressTlsCoverageV1,
+    pub remote_tools: HumanEgressRemoteToolsCoverageV1,
+    pub read_receipt: HumanReadReceiptV1,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct HumanEgressSummaryResponseV1 {
+    pub version: u8,
+    pub evaluated_at: String,
+    pub active_policies: u64,
+    pub active_grants: u64,
+    pub pending_reviews: u64,
+    pub allowed_attempts: u64,
+    pub denied_attempts: u64,
+    pub direct_drops: u64,
+    pub revoking_policies: u64,
+    pub active_kill_switches: u64,
+    pub default_deny_active: bool,
+    pub read_receipt: HumanReadReceiptV1,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct HumanEgressSimulateInputV1 {
+    pub host: String,
+    pub port: u16,
+    pub protocol: String,
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct HumanEgressSimulateResponseV1 {
+    pub version: u8,
+    pub evaluated_at: String,
+    pub host: String,
+    pub port: u16,
+    pub protocol: String,
+    pub session_id: Option<String>,
+    pub verdict: String,
+    pub reason_code: String,
+    pub matched_policy_id: Option<String>,
+    pub matched_grant_id: Option<String>,
+    pub ssrf_blocked: bool,
+    pub mutated: bool,
     pub read_receipt: HumanReadReceiptV1,
 }
 
@@ -1118,4 +1297,1303 @@ impl Store {
             })
         })
     }
+
+    pub(crate) fn modern_human_egress_attempts(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        scope: &AuthorizedScopeV1,
+        query: &HumanEgressAttemptsQueryV1,
+        redactor: &Redactor,
+    ) -> anyhow::Result<HumanEgressAttemptsResponseV1> {
+        self.with_modern_read(access, |tx| {
+            identity::require_human_read(tx)?;
+            let current = identity::revalidate_scope_checked(tx, scope, &self.tenant_id)?;
+            require_metadata(&current)?;
+
+            let evaluated_at = Utc::now();
+            let is_admin = current.mode() == ContextModeV1::Administration;
+            let can_approve = is_admin && current.has_capability(HumanCapabilityV1::ApproveEgress);
+            let admin_org_view = is_admin
+                && (current.has_capability(HumanCapabilityV1::ReadTenantMetadata)
+                    || current.has_capability(HumanCapabilityV1::ApproveEgress));
+
+            if let Some(req_sid) = query.session_id.as_deref()
+                && !session_permitted_for_scope(tx, &current, admin_org_view, Some(req_sid))?
+            {
+                return Err(IdentityFailureV1::PermissionDenied.into());
+            }
+
+            let limit = query.limit.clamp(1, HUMAN_MAX_PAGE_ITEMS);
+            let host_filter = query
+                .host
+                .as_deref()
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty());
+
+            // Preload recent connection & close observations indexed by decision_id so each
+            // decision correlates honestly with observed connection & transfer metrics.
+            struct ConnObs {
+                connected: bool,
+                failure: Option<String>,
+            }
+            struct CloseObs {
+                bytes_up: u64,
+                bytes_down: u64,
+                duration_ms: u64,
+            }
+            let mut conn_by_decision: HashMap<String, ConnObs> = HashMap::new();
+            let mut close_by_decision: HashMap<String, CloseObs> = HashMap::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT kind, payload
+                       FROM events
+                      WHERE kind IN ('egress.connection', 'egress.closed')
+                      ORDER BY seq DESC
+                      LIMIT 4096",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let kind: String = row.get(0)?;
+                    let payload: String = row.get(1)?;
+                    let Ok(event) = serde_json::from_str::<Event>(&payload) else {
+                        continue;
+                    };
+                    let Some(dec_id) = event.data.get("decision_id").and_then(|v| v.as_str())
+                    else {
+                        continue;
+                    };
+                    if kind == "egress.connection" {
+                        conn_by_decision
+                            .entry(dec_id.to_owned())
+                            .or_insert_with(|| ConnObs {
+                                connected: event
+                                    .data
+                                    .get("connected")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false),
+                                failure: event
+                                    .data
+                                    .get("failure")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| truncate_chars(s, 128)),
+                            });
+                    } else if kind == "egress.closed" {
+                        close_by_decision
+                            .entry(dec_id.to_owned())
+                            .or_insert_with(|| CloseObs {
+                                bytes_up: event
+                                    .data
+                                    .get("bytes_up")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0),
+                                bytes_down: event
+                                    .data
+                                    .get("bytes_down")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0),
+                                duration_ms: event
+                                    .data
+                                    .get("duration_ms")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0),
+                            });
+                    }
+                }
+            }
+
+            let mut items: Vec<HumanEgressAttemptItemV1> = Vec::new();
+            let mut has_more = false;
+            let mut last_seq: Option<i64> = None;
+
+            let sql = if query.cursor_seq.is_some() {
+                "SELECT seq, received_at, kind, payload
+                   FROM events
+                  WHERE kind IN (?1, 'egress.direct_attempts')
+                    AND seq < ?2
+                  ORDER BY seq DESC
+                  LIMIT 2048"
+            } else {
+                "SELECT seq, received_at, kind, payload
+                   FROM events
+                  WHERE kind IN (?1, 'egress.direct_attempts')
+                  ORDER BY seq DESC
+                  LIMIT 2048"
+            };
+            let mut stmt = tx.prepare(sql)?;
+            let mut rows = if let Some(cseq) = query.cursor_seq {
+                stmt.query(params![crate::audit::egress_decisions::DECISION_KIND, cseq])?
+            } else {
+                stmt.query(params![crate::audit::egress_decisions::DECISION_KIND])?
+            };
+
+            while let Some(row) = rows.next()? {
+                let seq: i64 = row.get(0)?;
+                let received_at: String = row.get(1)?;
+                let kind: String = row.get(2)?;
+                let payload: String = row.get(3)?;
+                let Ok(event) = serde_json::from_str::<Event>(&payload) else {
+                    continue;
+                };
+
+                let session_id = event.session_id.clone().or_else(|| {
+                    event
+                        .data
+                        .pointer("/request/binding/session_id")
+                        .or_else(|| event.data.pointer("/binding/session_id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned)
+                });
+                if !session_permitted_for_scope(
+                    tx,
+                    &current,
+                    admin_org_view,
+                    session_id.as_deref(),
+                )? {
+                    continue;
+                }
+                if let Some(req_sid) = query.session_id.as_deref()
+                    && session_id.as_deref() != Some(req_sid)
+                {
+                    continue;
+                }
+
+                let session_label = match &session_id {
+                    Some(sid) => truncate_chars(
+                        &format_resource_display_name(&ResourceRefV1 {
+                            kind: ResourceKindV1::Session,
+                            resource_id: sid.clone(),
+                        }),
+                        160,
+                    ),
+                    None => "Unbound session".into(),
+                };
+                let worker_id = event
+                    .sandbox_id
+                    .clone()
+                    .or_else(|| {
+                        event
+                            .data
+                            .pointer("/request/binding/worker_id")
+                            .or_else(|| event.data.pointer("/binding/worker_id"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned)
+                    })
+                    .map(|w| truncate_chars(&w, 128));
+
+                let item = if kind == "egress.direct_attempts" {
+                    let v4 = event
+                        .data
+                        .get("ipv4_no_route")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let v6 = event
+                        .data
+                        .get("ipv6_no_route")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    HumanEgressAttemptItemV1 {
+                        attempt_id: truncate_chars(&event.id, 128),
+                        kind: "direct_drop".to_owned(),
+                        decision_id: None,
+                        grant_id: None,
+                        session_id: session_id.map(|s| truncate_chars(&s, 128)),
+                        session_label,
+                        worker_id,
+                        destination: "direct-unmediated".to_owned(),
+                        host: "direct-unmediated".to_owned(),
+                        port: None,
+                        protocol: "tcp".to_owned(),
+                        outcome: "direct_drop".to_owned(),
+                        reason: "direct_egress_blocked".to_owned(),
+                        policy_source: Some("default_deny".to_owned()),
+                        connection_status: "failed".to_owned(),
+                        connection_failure: Some("direct_egress_blocked".to_owned()),
+                        bytes_up: None,
+                        bytes_down: None,
+                        duration_ms: None,
+                        ipv4_no_route: Some(v4),
+                        ipv6_no_route: Some(v6),
+                        observed_at: received_at,
+                        audit_seq: seq.to_string(),
+                        can_approve: false,
+                    }
+                } else {
+                    let authority = event
+                        .data
+                        .pointer("/request/authority")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown");
+                    let (host, port) = split_authority_host_port(authority);
+                    let outcome = event
+                        .data
+                        .pointer("/decision/outcome")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("deny")
+                        .to_owned();
+                    let reason = truncate_chars(
+                        event
+                            .data
+                            .pointer("/decision/reason")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("not_in_policy"),
+                        128,
+                    );
+                    let decision_id = event
+                        .data
+                        .pointer("/decision/decision_id")
+                        .or_else(|| event.data.pointer("/request/decision_id"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| truncate_chars(s, 128))
+                        .unwrap_or_else(|| truncate_chars(&event.id, 128));
+                    let grant_id = event
+                        .data
+                        .pointer("/decision/grant_id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| truncate_chars(s, 128));
+                    let policy_source = event
+                        .data
+                        .pointer("/decision/policy/source")
+                        .and_then(|v| v.as_str())
+                        .map(|s| truncate_chars(s, 64));
+                    let conn = conn_by_decision.get(&decision_id);
+                    let closed = close_by_decision.get(&decision_id);
+                    let connection_status = match (closed, conn) {
+                        (Some(_), _) => "closed",
+                        (None, Some(c)) if c.connected => "connected",
+                        (None, Some(_)) => "failed",
+                        (None, None) => "not_observed",
+                    }
+                    .to_owned();
+                    let connection_failure = conn.and_then(|c| c.failure.clone());
+                    let approve_eligible = can_approve
+                        && matches!(outcome.as_str(), "review" | "deny")
+                        && !matches!(
+                            reason.as_str(),
+                            "ssrf_blocked" | "kill_switch_revoked" | "binding_mismatch"
+                        );
+                    HumanEgressAttemptItemV1 {
+                        attempt_id: truncate_chars(&event.id, 128),
+                        kind: "decision".to_owned(),
+                        decision_id: Some(decision_id),
+                        grant_id,
+                        session_id: session_id.map(|s| truncate_chars(&s, 128)),
+                        session_label,
+                        worker_id,
+                        destination: truncate_chars(authority, 256),
+                        host: truncate_chars(&host, 253),
+                        port,
+                        protocol: protocol_for_port(port.unwrap_or(443)).to_owned(),
+                        outcome,
+                        reason,
+                        policy_source,
+                        connection_status,
+                        connection_failure,
+                        bytes_up: closed.map(|c| c.bytes_up),
+                        bytes_down: closed.map(|c| c.bytes_down),
+                        duration_ms: closed.map(|c| c.duration_ms),
+                        ipv4_no_route: None,
+                        ipv6_no_route: None,
+                        observed_at: received_at,
+                        audit_seq: seq.to_string(),
+                        can_approve: approve_eligible,
+                    }
+                };
+
+                if let Some(ref want_outcome) = query.outcome
+                    && item.outcome != *want_outcome
+                {
+                    continue;
+                }
+                if let Some(ref needle) = host_filter
+                    && !item.host.to_ascii_lowercase().contains(needle)
+                    && !item.destination.to_ascii_lowercase().contains(needle)
+                {
+                    continue;
+                }
+
+                if items.len() == limit {
+                    has_more = true;
+                    break;
+                }
+                last_seq = Some(seq);
+                items.push(item);
+            }
+
+            let next_cursor = if has_more {
+                last_seq.map(|s| s.to_string())
+            } else {
+                None
+            };
+            let read_receipt = self.record_human_read_checked(
+                tx,
+                current.principal(),
+                Some(&current),
+                "events",
+                items.len().min(HUMAN_MAX_PAGE_ITEMS),
+                redactor,
+            )?;
+
+            Ok(HumanEgressAttemptsResponseV1 {
+                version: 1,
+                evaluated_at: evaluated_at.to_rfc3339(),
+                items,
+                has_more,
+                next_cursor,
+                read_receipt,
+            })
+        })
+    }
+
+    pub(crate) fn modern_human_egress_grants(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        scope: &AuthorizedScopeV1,
+        query: &HumanEgressGrantsQueryV1,
+        redactor: &Redactor,
+    ) -> anyhow::Result<HumanEgressGrantsResponseV1> {
+        self.with_modern_read(access, |tx| {
+            identity::require_human_read(tx)?;
+            let current = identity::revalidate_scope_checked(tx, scope, &self.tenant_id)?;
+            require_metadata(&current)?;
+
+            let evaluated_at = Utc::now();
+            let now_ms_i64 = evaluated_at.timestamp_millis();
+            let now_ms = u64::try_from(now_ms_i64.max(0)).unwrap_or(0);
+            let is_admin = current.mode() == ContextModeV1::Administration;
+            let can_revoke = is_admin && current.has_capability(HumanCapabilityV1::ApproveEgress);
+            let admin_org_view = is_admin
+                && (current.has_capability(HumanCapabilityV1::ReadTenantMetadata)
+                    || current.has_capability(HumanCapabilityV1::ApproveEgress));
+            let limit = query.limit.clamp(1, HUMAN_MAX_PAGE_ITEMS);
+
+            let mut items: Vec<HumanEgressGrantItemV1> = Vec::new();
+
+            // 1. Durable policy scopes (`egress_policy_heads` + `egress_policy_revisions`)
+            if table_exists(tx, "egress_policy_heads")?
+                && table_exists(tx, "egress_policy_revisions")?
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT h.scope_kind, h.scope_id, h.revision, h.epoch, h.state,
+                            r.policy_json, e.received_at
+                       FROM egress_policy_heads h
+                       JOIN egress_policy_revisions r
+                         ON r.scope_kind = h.scope_kind
+                        AND r.scope_id = h.scope_id
+                        AND r.revision = h.revision
+                       JOIN events e ON e.seq = h.event_seq
+                      ORDER BY h.event_seq DESC
+                      LIMIT ?1",
+                )?;
+                let mut rows = stmt.query([i64::try_from(MAX_EGRESS_POLICY_ITEMS)?])?;
+                while let Some(row) = rows.next()? {
+                    let scope_kind: String = row.get(0)?;
+                    let scope_id: String = row.get(1)?;
+                    let revision: i64 = row.get(2)?;
+                    let epoch: i64 = row.get(3)?;
+                    let state: String = row.get(4)?;
+                    let policy_json: String = row.get(5)?;
+                    let issued_at: String = row.get(6)?;
+
+                    let (grant_id, session_id, session_label) = if scope_kind == "tenant" {
+                        if !admin_org_view {
+                            continue;
+                        }
+                        (
+                            format!("tenant:{}:r{}", self.tenant_id, revision),
+                            None,
+                            format!("Tenant {}", format_tenant_display_name(&self.tenant_id)),
+                        )
+                    } else {
+                        if !session_permitted_for_scope(
+                            tx,
+                            &current,
+                            admin_org_view,
+                            Some(&scope_id),
+                        )? {
+                            continue;
+                        }
+                        (
+                            format!("session:{scope_id}:r{revision}"),
+                            Some(scope_id.clone()),
+                            format_resource_display_name(&ResourceRefV1 {
+                                kind: ResourceKindV1::Session,
+                                resource_id: scope_id,
+                            }),
+                        )
+                    };
+
+                    let parsed: StoredWirePolicyView = serde_json::from_str(&policy_json)?;
+                    let status = if state == "revoke_requested" {
+                        "revoke_requested"
+                    } else if parsed.expires_at_ms <= now_ms {
+                        "expired"
+                    } else {
+                        "active"
+                    }
+                    .to_owned();
+                    let destinations = parsed
+                        .destinations
+                        .into_iter()
+                        .map(|d| HumanEgressDestinationV1 {
+                            protocol: protocol_for_port(d.port).to_owned(),
+                            host: d.name,
+                            port: d.port,
+                        })
+                        .collect();
+                    let expires_at = i64::try_from(parsed.expires_at_ms)
+                        .ok()
+                        .filter(|v| *v > 0)
+                        .map(format_rfc3339_ms);
+
+                    items.push(HumanEgressGrantItemV1 {
+                        grant_id,
+                        source_kind: "policy_scope".to_owned(),
+                        selector_kind: scope_kind,
+                        session_id,
+                        session_label,
+                        revision: Some(revision.to_string()),
+                        epoch: Some(epoch.to_string()),
+                        can_revoke: can_revoke && status == "active",
+                        status,
+                        destinations,
+                        approver_display_name: "Tenant operator".to_owned(),
+                        reason: None,
+                        issued_at,
+                        expires_at,
+                        revoked_at: None,
+                    });
+                }
+            }
+
+            // 2. Temporary egress grants (`egress.grant.issued` + `egress.grant.revoked`)
+            let mut revoked_at_by_id: HashMap<String, String> = HashMap::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT received_at, payload
+                       FROM events
+                      WHERE kind = ?1
+                      ORDER BY seq DESC
+                      LIMIT 2048",
+                )?;
+                let mut rows = stmt.query([crate::audit::egress_decisions::GRANT_REVOKED_KIND])?;
+                while let Some(row) = rows.next()? {
+                    let received_at: String = row.get(0)?;
+                    let payload: String = row.get(1)?;
+                    if let Ok(event) = serde_json::from_str::<Event>(&payload)
+                        && let Some(gid) = event
+                            .data
+                            .get("grant_id")
+                            .or_else(|| event.data.pointer("/grant/grant_id"))
+                            .and_then(|v| v.as_str())
+                    {
+                        revoked_at_by_id
+                            .entry(gid.to_owned())
+                            .or_insert(received_at);
+                    }
+                }
+            }
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT received_at, payload
+                       FROM events
+                      WHERE kind = ?1
+                      ORDER BY seq DESC
+                      LIMIT 2048",
+                )?;
+                let mut rows = stmt.query([crate::audit::egress_decisions::GRANT_ISSUED_KIND])?;
+                while let Some(row) = rows.next()? {
+                    let received_at: String = row.get(0)?;
+                    let payload: String = row.get(1)?;
+                    let Ok(event) = serde_json::from_str::<Event>(&payload) else {
+                        continue;
+                    };
+                    let grant_obj = event.data.get("grant").unwrap_or(&event.data);
+                    let Some(gid) = grant_obj.get("grant_id").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let grant_session_id = grant_obj
+                        .pointer("/binding/session_id")
+                        .and_then(|v| v.as_str())
+                        .or(event.session_id.as_deref())
+                        .map(str::to_owned);
+                    if !session_permitted_for_scope(
+                        tx,
+                        &current,
+                        admin_org_view,
+                        grant_session_id.as_deref(),
+                    )? {
+                        continue;
+                    }
+                    let not_before = grant_obj
+                        .get("not_before_ms")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let expires_at_ms = grant_obj.get("expires_at_ms").and_then(|v| v.as_i64());
+                    let revoked_at = revoked_at_by_id.get(gid).cloned();
+                    let status = if revoked_at.is_some() {
+                        "revoked"
+                    } else if expires_at_ms.is_some_and(|exp| exp <= now_ms_i64) {
+                        "expired"
+                    } else if not_before > now_ms_i64 {
+                        "pending"
+                    } else {
+                        "active"
+                    }
+                    .to_owned();
+                    let authority = grant_obj
+                        .get("authority")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown");
+                    let (host, port) = split_authority_host_port(authority);
+                    let dest_port = port.unwrap_or(443);
+                    let destinations = vec![HumanEgressDestinationV1 {
+                        host: truncate_chars(&host, 253),
+                        port: dest_port,
+                        protocol: protocol_for_port(dest_port).to_owned(),
+                    }];
+                    let session_label = match &grant_session_id {
+                        Some(sid) => format_resource_display_name(&ResourceRefV1 {
+                            kind: ResourceKindV1::Session,
+                            resource_id: sid.clone(),
+                        }),
+                        None => format!("Tenant {}", format_tenant_display_name(&self.tenant_id)),
+                    };
+                    let approver = grant_obj
+                        .get("approved_by")
+                        .or_else(|| event.data.get("actor_id"))
+                        .and_then(|v| v.as_str())
+                        .map(friendly_actor_label)
+                        .unwrap_or_else(|| "Tenant operator".to_owned());
+                    let reason = grant_obj
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .map(|s| truncate_chars(s, 256));
+
+                    items.push(HumanEgressGrantItemV1 {
+                        grant_id: truncate_chars(gid, 128),
+                        source_kind: "temporary_grant".to_owned(),
+                        selector_kind: if grant_session_id.is_some() {
+                            "session".to_owned()
+                        } else {
+                            "tenant".to_owned()
+                        },
+                        session_id: grant_session_id.map(|s| truncate_chars(&s, 128)),
+                        session_label,
+                        revision: None,
+                        epoch: None,
+                        can_revoke: can_revoke && status == "active",
+                        status,
+                        destinations,
+                        approver_display_name: approver,
+                        reason,
+                        issued_at: received_at,
+                        expires_at: expires_at_ms.filter(|v| *v > 0).map(format_rfc3339_ms),
+                        revoked_at,
+                    });
+                }
+            }
+
+            if let Some(ref want_status) = query.status {
+                items.retain(|g| g.status == *want_status);
+            }
+            items.truncate(limit);
+
+            let read_receipt = self.record_human_read_checked(
+                tx,
+                current.principal(),
+                Some(&current),
+                "resources",
+                items.len().min(HUMAN_MAX_PAGE_ITEMS),
+                redactor,
+            )?;
+
+            Ok(HumanEgressGrantsResponseV1 {
+                version: 1,
+                evaluated_at: evaluated_at.to_rfc3339(),
+                items,
+                read_receipt,
+            })
+        })
+    }
+
+    pub(crate) fn modern_human_egress_coverage(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        scope: &AuthorizedScopeV1,
+        mediator_configured: bool,
+        redactor: &Redactor,
+    ) -> anyhow::Result<HumanEgressCoverageResponseV1> {
+        self.with_modern_read(access, |tx| {
+            identity::require_human_read(tx)?;
+            let current = identity::revalidate_scope_checked(tx, scope, &self.tenant_id)?;
+            require_metadata(&current)?;
+
+            let evaluated_at = Utc::now();
+            let mut open_channels: u64 = 0;
+            let last_channel_at: Option<String>;
+            if table_exists(tx, "egress_channel_heads")? {
+                let count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM egress_channel_heads WHERE state IN ('claimed', 'attached')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                open_channels = u64::try_from(count.max(0)).unwrap_or(0);
+                last_channel_at = tx
+                    .query_row(
+                        "SELECT e.received_at
+                           FROM egress_channel_heads h
+                           JOIN events e ON e.seq = h.event_seq
+                          ORDER BY h.event_seq DESC
+                          LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+            } else {
+                last_channel_at = tx
+                    .query_row(
+                        "SELECT received_at FROM events WHERE kind = 'egress.channel.opened' ORDER BY seq DESC LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+            }
+
+            let mut observed_drops_total: u64 = 0;
+            let mut last_direct_at: Option<String> = None;
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT received_at, payload
+                       FROM events
+                      WHERE kind = 'egress.direct_attempts'
+                      ORDER BY seq DESC
+                      LIMIT 1024",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let received_at: String = row.get(0)?;
+                    let payload: String = row.get(1)?;
+                    if last_direct_at.is_none() {
+                        last_direct_at = Some(received_at);
+                    }
+                    if let Ok(event) = serde_json::from_str::<Event>(&payload) {
+                        let v4 = event
+                            .data
+                            .get("ipv4_no_route")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let v6 = event
+                            .data
+                            .get("ipv6_no_route")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        observed_drops_total = observed_drops_total
+                            .saturating_add(v4)
+                            .saturating_add(v6);
+                    }
+                }
+            }
+
+            let broker_status = if open_channels > 0 {
+                "active"
+            } else if last_channel_at.is_some() {
+                "configured"
+            } else {
+                "inactive"
+            }
+            .to_owned();
+
+            // Strict platform honesty: NEVER report `observed` on macOS!
+            let (sensor_status, sensor_backend, host_platform, honesty_note) =
+                if cfg!(target_os = "linux") {
+                    let k8s_sensor = std::env::var_os("KUBERNETES_SERVICE_HOST").is_some();
+                    let backend = if k8s_sensor {
+                        "k8s_cilium_hubble"
+                    } else {
+                        "linux_netfilter"
+                    };
+                    let active = last_direct_at.is_some()
+                        || crate::egress::direct_sensor::linux_direct_sensor_available();
+                    if active {
+                        (
+                            "observed".to_owned(),
+                            backend.to_owned(),
+                            "linux".to_owned(),
+                            "Direct blocked egress attempts are observed from host/CNI drop counters."
+                                .to_owned(),
+                        )
+                    } else {
+                        (
+                            "direct_attempts_unobserved".to_owned(),
+                            backend.to_owned(),
+                            "linux".to_owned(),
+                            "Linux direct-attempt drop sensor is not attached on this instance; mediated proxy egress remains enforced."
+                                .to_owned(),
+                        )
+                    }
+                } else {
+                    (
+                        "direct_attempts_unobserved".to_owned(),
+                        "unsupported_macos".to_owned(),
+                        "macos".to_owned(),
+                        "Direct kernel/CNI drop counters are not observable on macOS; containers still enforce network=none and broker proxy mediation."
+                            .to_owned(),
+                    )
+                };
+
+            let enforcement_mode = if mediator_configured {
+                "web_egress_mediator"
+            } else if open_channels > 0 || last_channel_at.is_some() {
+                "broker_proxy_v1"
+            } else {
+                "deny_all_only"
+            }
+            .to_owned();
+
+            let mut uncovered_paths = Vec::new();
+            if !mediator_configured {
+                uncovered_paths.push("worker_v2_web_off_pod_mediator_unconfigured".to_owned());
+            }
+            if sensor_status != "observed" {
+                uncovered_paths.push("direct_attempt_kernel_counter_unobserved".to_owned());
+            }
+
+            let read_receipt = self.record_human_read_checked(
+                tx,
+                current.principal(),
+                Some(&current),
+                "resources",
+                1,
+                redactor,
+            )?;
+
+            Ok(HumanEgressCoverageResponseV1 {
+                version: 1,
+                evaluated_at: evaluated_at.to_rfc3339(),
+                default_policy: "deny_all".to_owned(),
+                enforcement_mode,
+                broker_proxy: HumanEgressBrokerProxyCoverageV1 {
+                    status: broker_status,
+                    open_channels,
+                    last_channel_at,
+                },
+                web_egress_mediator: HumanEgressMediatorCoverageV1 {
+                    status: if mediator_configured {
+                        "configured".to_owned()
+                    } else {
+                        "not_configured".to_owned()
+                    },
+                    revocation_latency_max_seconds: 30,
+                    enforces_pinned_ip_dial: true,
+                    enforces_ssrf_block: true,
+                },
+                direct_attempt_sensor: HumanEgressDirectSensorCoverageV1 {
+                    status: sensor_status,
+                    backend: sensor_backend,
+                    host_platform,
+                    observed_drops_total,
+                    last_observation_at: last_direct_at,
+                    honesty_note,
+                },
+                tls_inspection: HumanEgressTlsCoverageV1 {
+                    mode: "opaque_connect_tunnel".to_owned(),
+                    inspects_payload: false,
+                    note: "Opaque TCP CONNECT tunnel; TLS payload, headers, and URL paths are not decrypted."
+                        .to_owned(),
+                },
+                remote_tools: HumanEgressRemoteToolsCoverageV1 {
+                    web_tools_mediated: true,
+                    mcp_remote_mediated: true,
+                    uncovered_paths,
+                },
+                read_receipt,
+            })
+        })
+    }
+
+    pub(crate) fn modern_human_egress_summary(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        scope: &AuthorizedScopeV1,
+        live_kill_switches: &[KillSwitchRecord],
+        redactor: &Redactor,
+    ) -> anyhow::Result<HumanEgressSummaryResponseV1> {
+        self.with_modern_read(access, |tx| {
+            identity::require_human_read(tx)?;
+            let current = identity::revalidate_scope_checked(tx, scope, &self.tenant_id)?;
+            require_metadata(&current)?;
+
+            let evaluated_at = Utc::now();
+            let now_ms_i64 = evaluated_at.timestamp_millis();
+            let now_ms = u64::try_from(now_ms_i64.max(0)).unwrap_or(0);
+            let is_admin = current.mode() == ContextModeV1::Administration;
+            let admin_org_view = is_admin
+                && (current.has_capability(HumanCapabilityV1::ReadTenantMetadata)
+                    || current.has_capability(HumanCapabilityV1::ApproveEgress));
+
+            let mut active_policies: u64 = 0;
+            let mut revoking_policies: u64 = 0;
+            if table_exists(tx, "egress_policy_heads")?
+                && table_exists(tx, "egress_policy_revisions")?
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT h.scope_kind, h.scope_id, h.state, r.policy_json
+                       FROM egress_policy_heads h
+                       JOIN egress_policy_revisions r
+                         ON r.scope_kind = h.scope_kind
+                        AND r.scope_id = h.scope_id
+                        AND r.revision = h.revision
+                      LIMIT 512",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let scope_kind: String = row.get(0)?;
+                    let scope_id: String = row.get(1)?;
+                    let state: String = row.get(2)?;
+                    let policy_json: String = row.get(3)?;
+                    let permitted = if scope_kind == "tenant" {
+                        admin_org_view
+                    } else {
+                        session_permitted_for_scope(tx, &current, admin_org_view, Some(&scope_id))?
+                    };
+                    if !permitted {
+                        continue;
+                    }
+                    if state == "revoke_requested" {
+                        revoking_policies += 1;
+                    } else if let Ok(parsed) =
+                        serde_json::from_str::<StoredWirePolicyView>(&policy_json)
+                        && parsed.expires_at_ms > now_ms
+                    {
+                        active_policies += 1;
+                    }
+                }
+            }
+
+            let mut allowed_attempts: u64 = 0;
+            let mut denied_attempts: u64 = 0;
+            let mut pending_reviews: u64 = 0;
+            let mut direct_drops: u64 = 0;
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT kind, payload
+                       FROM events
+                      WHERE kind IN (?1, 'egress.direct_attempts')
+                      ORDER BY seq DESC
+                      LIMIT 4096",
+                )?;
+                let mut rows = stmt.query([crate::audit::egress_decisions::DECISION_KIND])?;
+                while let Some(row) = rows.next()? {
+                    let kind: String = row.get(0)?;
+                    let payload: String = row.get(1)?;
+                    let Ok(event) = serde_json::from_str::<Event>(&payload) else {
+                        continue;
+                    };
+                    let session_id = event.session_id.clone().or_else(|| {
+                        event
+                            .data
+                            .pointer("/request/binding/session_id")
+                            .or_else(|| event.data.pointer("/binding/session_id"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned)
+                    });
+                    if !session_permitted_for_scope(
+                        tx,
+                        &current,
+                        admin_org_view,
+                        session_id.as_deref(),
+                    )? {
+                        continue;
+                    }
+                    if kind == "egress.direct_attempts" {
+                        let v4 = event
+                            .data
+                            .get("ipv4_no_route")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let v6 = event
+                            .data
+                            .get("ipv6_no_route")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        direct_drops = direct_drops.saturating_add(v4.saturating_add(v6).max(1));
+                    } else {
+                        match event
+                            .data
+                            .pointer("/decision/outcome")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("deny")
+                        {
+                            "allow" => allowed_attempts += 1,
+                            "review" => pending_reviews += 1,
+                            _ => denied_attempts += 1,
+                        }
+                    }
+                }
+            }
+
+            let mut active_grant_ids: HashSet<String> = HashSet::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT kind, payload
+                       FROM events
+                      WHERE kind IN (?1, ?2)
+                      ORDER BY seq ASC
+                      LIMIT 4096",
+                )?;
+                let mut rows = stmt.query(params![
+                    crate::audit::egress_decisions::GRANT_ISSUED_KIND,
+                    crate::audit::egress_decisions::GRANT_REVOKED_KIND
+                ])?;
+                while let Some(row) = rows.next()? {
+                    let kind: String = row.get(0)?;
+                    let payload: String = row.get(1)?;
+                    let Ok(event) = serde_json::from_str::<Event>(&payload) else {
+                        continue;
+                    };
+                    if kind == crate::audit::egress_decisions::GRANT_ISSUED_KIND {
+                        let grant_obj = event.data.get("grant").unwrap_or(&event.data);
+                        let Some(gid) = grant_obj.get("grant_id").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let grant_session_id = grant_obj
+                            .pointer("/binding/session_id")
+                            .and_then(|v| v.as_str())
+                            .or(event.session_id.as_deref());
+                        if !session_permitted_for_scope(
+                            tx,
+                            &current,
+                            admin_org_view,
+                            grant_session_id,
+                        )? {
+                            continue;
+                        }
+                        let not_before = grant_obj
+                            .get("not_before_ms")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let expires_at = grant_obj.get("expires_at_ms").and_then(|v| v.as_i64());
+                        if not_before <= now_ms_i64 && expires_at.is_none_or(|exp| exp > now_ms_i64)
+                        {
+                            active_grant_ids.insert(gid.to_owned());
+                        }
+                    } else if let Some(gid) = event
+                        .data
+                        .get("grant_id")
+                        .or_else(|| event.data.pointer("/grant/grant_id"))
+                        .and_then(|v| v.as_str())
+                    {
+                        active_grant_ids.remove(gid);
+                    }
+                }
+            }
+
+            let active_kill_switches = if admin_org_view {
+                live_kill_switches
+                    .iter()
+                    .filter(|ks| {
+                        ks.scope.tenant_id() == self.tenant_id
+                            && matches!(
+                                ks.scope,
+                                KillSwitchScope::Tenant { .. }
+                                    | KillSwitchScope::WorkerEgress { .. }
+                            )
+                    })
+                    .count() as u64
+            } else {
+                0
+            };
+
+            let read_receipt = self.record_human_read_checked(
+                tx,
+                current.principal(),
+                Some(&current),
+                "resources",
+                1,
+                redactor,
+            )?;
+
+            Ok(HumanEgressSummaryResponseV1 {
+                version: 1,
+                evaluated_at: evaluated_at.to_rfc3339(),
+                active_policies,
+                active_grants: active_grant_ids.len() as u64,
+                pending_reviews,
+                allowed_attempts,
+                denied_attempts,
+                direct_drops,
+                revoking_policies,
+                active_kill_switches,
+                default_deny_active: true,
+                read_receipt,
+            })
+        })
+    }
+
+    pub(crate) fn modern_human_egress_simulate(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        scope: &AuthorizedScopeV1,
+        input: &HumanEgressSimulateInputV1,
+        live_kill_switches: &[KillSwitchRecord],
+        redactor: &Redactor,
+    ) -> anyhow::Result<HumanEgressSimulateResponseV1> {
+        self.with_modern_read(access, |tx| {
+            identity::require_human_read(tx)?;
+            let current = identity::revalidate_scope_checked(tx, scope, &self.tenant_id)?;
+            require_metadata(&current)?;
+
+            let evaluated_at = Utc::now();
+            let now_ms_i64 = evaluated_at.timestamp_millis();
+            let now_ms = u64::try_from(now_ms_i64.max(0)).unwrap_or(0);
+            let is_admin = current.mode() == ContextModeV1::Administration;
+            let admin_org_view = is_admin
+                && (current.has_capability(HumanCapabilityV1::ReadTenantMetadata)
+                    || current.has_capability(HumanCapabilityV1::ApproveEgress));
+
+            if let Some(sid) = input.session_id.as_deref()
+                && !session_permitted_for_scope(tx, &current, admin_org_view, Some(sid))?
+            {
+                return Err(IdentityFailureV1::PermissionDenied.into());
+            }
+
+            let raw_host = input.host.trim().trim_end_matches('.').to_ascii_lowercase();
+            let authority_str = format!("{raw_host}:{}", input.port);
+            let parsed_ip = raw_host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .ok();
+
+            let (verdict, reason_code, matched_policy_id, matched_grant_id, ssrf_blocked) =
+                if raw_host.is_empty()
+                    || raw_host.len() > 253
+                    || input.port == 0
+                    || raw_host.chars().any(|c| c.is_control() || c.is_whitespace())
+                {
+                    ("deny", "invalid_host", None, None, false)
+                } else if parsed_ip
+                    .is_some_and(|ip| crate::egress::validate_resolved_ip_anti_ssrf(ip, &[]).is_err())
+                    || (parsed_ip.is_none()
+                        && crate::egress::validate_external_hostname_anti_ssrf(&raw_host).is_err())
+                {
+                    ("deny", "ssrf_blocked", None, None, true)
+                } else if crate::egress::Authority::parse_connect(&authority_str).is_err() {
+                    ("deny", "invalid_host", None, None, false)
+                } else if live_kill_switches.iter().any(|ks| {
+                    ks.scope.tenant_id() == self.tenant_id
+                        && match &ks.scope {
+                            KillSwitchScope::Tenant { .. } => true,
+                            KillSwitchScope::WorkerEgress { session_id, .. } => {
+                                input.session_id.as_deref() == Some(session_id.as_str())
+                            }
+                            _ => false,
+                        }
+                }) {
+                    ("deny", "kill_switch_revoked", None, None, false)
+                } else {
+                    // Pure read-only check against active tenant/session policy & temporary grants.
+                    let mut tenant_active: Option<(String, Vec<StoredWireDestination>)> = None;
+                    let mut session_active: Option<(String, Vec<StoredWireDestination>)> = None;
+                    let mut any_inactive_policy = false;
+
+                    if table_exists(tx, "egress_policy_heads")?
+                        && table_exists(tx, "egress_policy_revisions")?
+                    {
+                        let load_scope = |sk: &str, sid: &str| -> anyhow::Result<
+                            Option<(String, String, StoredWirePolicyView)>,
+                        > {
+                            let row: Option<(i64, String, String)> = tx
+                                .query_row(
+                                    "SELECT h.revision, h.state, r.policy_json
+                                       FROM egress_policy_heads h
+                                       JOIN egress_policy_revisions r
+                                         ON r.scope_kind = h.scope_kind
+                                        AND r.scope_id = h.scope_id
+                                        AND r.revision = h.revision
+                                      WHERE h.scope_kind = ?1 AND h.scope_id = ?2",
+                                    params![sk, sid],
+                                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                                )
+                                .optional()?;
+                            Ok(match row {
+                                Some((rev, state, json)) => {
+                                    let parsed: StoredWirePolicyView = serde_json::from_str(&json)?;
+                                    let id = if sk == "tenant" {
+                                        format!("tenant:{}:r{}", self.tenant_id, rev)
+                                    } else {
+                                        format!("session:{sid}:r{rev}")
+                                    };
+                                    Some((id, state, parsed))
+                                }
+                                None => None,
+                            })
+                        };
+
+                        if let Some((id, state, parsed)) = load_scope("tenant", "")? {
+                            if state == "active" && parsed.expires_at_ms > now_ms {
+                                tenant_active = Some((id, parsed.destinations));
+                            } else {
+                                any_inactive_policy = true;
+                            }
+                        }
+                        if let Some(sid) = input.session_id.as_deref()
+                            && let Some((id, state, parsed)) = load_scope("session", sid)?
+                        {
+                            if state == "active" && parsed.expires_at_ms > now_ms {
+                                session_active = Some((id, parsed.destinations));
+                            } else {
+                                any_inactive_policy = true;
+                            }
+                        }
+                    }
+
+                    let matches_dest = |dests: &[StoredWireDestination]| {
+                        dests.iter().any(|d| {
+                            d.name.eq_ignore_ascii_case(&raw_host) && d.port == input.port
+                        })
+                    };
+
+                    // Check active temporary grant matching host:port & scope
+                    let mut matched_grant: Option<String> = None;
+                    {
+                        let mut revoked: HashSet<String> = HashSet::new();
+                        let mut stmt = tx.prepare(
+                            "SELECT payload FROM events WHERE kind = ?1 ORDER BY seq DESC LIMIT 2048",
+                        )?;
+                        let mut rows =
+                            stmt.query([crate::audit::egress_decisions::GRANT_REVOKED_KIND])?;
+                        while let Some(row) = rows.next()? {
+                            let payload: String = row.get(0)?;
+                            if let Ok(ev) = serde_json::from_str::<Event>(&payload)
+                                && let Some(gid) = ev
+                                    .data
+                                    .get("grant_id")
+                                    .or_else(|| ev.data.pointer("/grant/grant_id"))
+                                    .and_then(|v| v.as_str())
+                            {
+                                revoked.insert(gid.to_owned());
+                            }
+                        }
+                        let mut stmt = tx.prepare(
+                            "SELECT payload FROM events WHERE kind = ?1 ORDER BY seq DESC LIMIT 2048",
+                        )?;
+                        let mut rows =
+                            stmt.query([crate::audit::egress_decisions::GRANT_ISSUED_KIND])?;
+                        while let Some(row) = rows.next()? {
+                            let payload: String = row.get(0)?;
+                            let Ok(ev) = serde_json::from_str::<Event>(&payload) else {
+                                continue;
+                            };
+                            let grant_obj = ev.data.get("grant").unwrap_or(&ev.data);
+                            let Some(gid) = grant_obj.get("grant_id").and_then(|v| v.as_str())
+                            else {
+                                continue;
+                            };
+                            if revoked.contains(gid) {
+                                continue;
+                            }
+                            let not_before = grant_obj
+                                .get("not_before_ms")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0);
+                            let expires_at =
+                                grant_obj.get("expires_at_ms").and_then(|v| v.as_i64());
+                            if not_before > now_ms_i64
+                                || expires_at.is_some_and(|exp| exp <= now_ms_i64)
+                            {
+                                continue;
+                            }
+                            let g_sid = grant_obj
+                                .pointer("/binding/session_id")
+                                .and_then(|v| v.as_str())
+                                .or(ev.session_id.as_deref());
+                            if g_sid.is_some() && g_sid != input.session_id.as_deref() {
+                                continue;
+                            }
+                            let auth = grant_obj
+                                .get("authority")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if auth.eq_ignore_ascii_case(&authority_str) {
+                                matched_grant = Some(truncate_chars(gid, 128));
+                                break;
+                            }
+                        }
+                    }
+
+                    if let Some(gid) = matched_grant {
+                        ("allow", "allowed_by_grant", None, Some(gid), false)
+                    } else if let Some((ref tid, ref tdests)) = tenant_active {
+                        if !matches_dest(tdests) {
+                            ("deny", "not_in_policy", Some(tid.clone()), None, false)
+                        } else if let Some((ref sid_pid, ref sdests)) = session_active {
+                            if matches_dest(sdests) {
+                                (
+                                    "allow",
+                                    "allowed_by_policy",
+                                    Some(sid_pid.clone()),
+                                    None,
+                                    false,
+                                )
+                            } else {
+                                ("deny", "not_in_policy", Some(sid_pid.clone()), None, false)
+                            }
+                        } else {
+                            ("allow", "allowed_by_policy", Some(tid.clone()), None, false)
+                        }
+                    } else if let Some((ref sid_pid, ref sdests)) = session_active {
+                        if matches_dest(sdests) {
+                            (
+                                "allow",
+                                "allowed_by_policy",
+                                Some(sid_pid.clone()),
+                                None,
+                                false,
+                            )
+                        } else {
+                            ("deny", "not_in_policy", Some(sid_pid.clone()), None, false)
+                        }
+                    } else if any_inactive_policy {
+                        ("deny", "policy_inactive", None, None, false)
+                    } else {
+                        ("deny", "default_deny", None, None, false)
+                    }
+                };
+
+            let read_receipt = self.record_human_read_checked(
+                tx,
+                current.principal(),
+                Some(&current),
+                "resources",
+                1,
+                redactor,
+            )?;
+
+            Ok(HumanEgressSimulateResponseV1 {
+                version: 1,
+                evaluated_at: evaluated_at.to_rfc3339(),
+                host: truncate_chars(&raw_host, 253),
+                port: input.port,
+                protocol: input.protocol.clone(),
+                session_id: input.session_id.clone(),
+                verdict: verdict.to_owned(),
+                reason_code: reason_code.to_owned(),
+                matched_policy_id,
+                matched_grant_id,
+                ssrf_blocked,
+                mutated: false,
+                read_receipt,
+            })
+        })
+    }
+}
+
+fn split_authority_host_port(authority: &str) -> (String, Option<u16>) {
+    if let Some((h, p)) = authority.rsplit_once(':')
+        && let Ok(port) = p.parse::<u16>()
+        && !h.is_empty()
+    {
+        return (h.trim_matches(['[', ']']).to_owned(), Some(port));
+    }
+    (authority.to_owned(), None)
 }

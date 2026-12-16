@@ -41,6 +41,23 @@ import {
   type PendingApprovalPage,
 } from "./guard-telemetry-model.ts";
 import {
+  egressSimulateBody,
+  humanEgressUrls,
+  parseEgressAttempts,
+  parseEgressCoverage,
+  parseEgressGrants,
+  parseEgressSimulateResult,
+  parseEgressSummary,
+  type EgressAttemptsPageV1,
+  type EgressAttemptsQueryV1,
+  type EgressCoverageV1,
+  type EgressGrantsPageV1,
+  type EgressGrantsQueryV1,
+  type EgressSimulateRequestV1,
+  type EgressSimulateResultV1,
+  type EgressSummaryV1,
+} from "./egress-model.ts";
+import {
   capabilitiesUrls,
   parseHumanCapabilities,
   parsePolicyExplanationResult,
@@ -312,6 +329,9 @@ export class HumanApiClient {
         try { return isValidApprovalId(decodeURIComponent(m[1])); } catch { return false; }
       })()) &&
       !(body === undefined && /^\/api\/v1\/human\/egress\/policies$/.test(path)) &&
+      !(body === undefined && /^\/api\/v1\/human\/egress\/(?:attempts|grants)(?:\?[^#]*)?$/.test(path)) &&
+      !(body === undefined && /^\/api\/v1\/human\/egress\/(?:coverage|summary)$/.test(path)) &&
+      !(body !== undefined && /^\/api\/v1\/human\/egress\/simulate$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/egress\/policies\/(?:inspect|replace|revoke)$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/capabilities$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/policy\/(?:simulate|explain)$/.test(path)) &&
@@ -410,6 +430,9 @@ export class HumanApiClient {
       /^\/api\/v1\/human\/guard\/telemetry(?:\?|$)/.test(path) ||
       path === "/api/v1/human/approvals" ||
       path === "/api/v1/human/egress/policies" ||
+      /^\/api\/v1\/human\/egress\/(?:attempts|grants)(?:\?|$)/.test(path) ||
+      path === "/api/v1/human/egress/coverage" ||
+      path === "/api/v1/human/egress/summary" ||
       path === "/api/v1/human/capabilities" ||
       path === "/api/v1/human/persistent-sessions" ||
       path === persistentWorkspaceUrls.list()
@@ -758,9 +781,51 @@ export class HumanApiClient {
   /** Tenant-scoped egress policies authorized for this context. */
   async egressPolicies(signal?: AbortSignal): Promise<EgressPolicyPage> {
     const snapshot = this.#snapshot(true);
+    this.#served(snapshot, "egress_policies_read");
     const response = await this.#request(egressUrls.list(), snapshot, signal);
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
     return this.#finishRead(parseEgressPolicies(body.value), snapshot, signal);
+  }
+  /** Paginated correlated egress decisions, connections, and direct-attempt drops. */
+  async egressAttempts(query: EgressAttemptsQueryV1 = {}, signal?: AbortSignal): Promise<EgressAttemptsPageV1> {
+    const snapshot = this.#snapshot(true);
+    this.#served(snapshot, "egress_attempts_read");
+    const response = await this.#request(humanEgressUrls.attempts(query), snapshot, signal);
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parseEgressAttempts(body.value), snapshot, signal);
+  }
+  /** Active, pending, expired, revoking, and revoked bounded egress grants and policy scopes. */
+  async egressGrants(query: EgressGrantsQueryV1 = {}, signal?: AbortSignal): Promise<EgressGrantsPageV1> {
+    const snapshot = this.#snapshot(true);
+    this.#served(snapshot, "egress_grants_read");
+    const response = await this.#request(humanEgressUrls.grants(query), snapshot, signal);
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parseEgressGrants(body.value), snapshot, signal);
+  }
+  /** Honest egress mediation, direct-attempt sensor, TLS, and remote-tool coverage. */
+  async egressCoverage(signal?: AbortSignal): Promise<EgressCoverageV1> {
+    const snapshot = this.#snapshot(true);
+    this.#served(snapshot, "egress_coverage_read");
+    const response = await this.#request(humanEgressUrls.coverage(), snapshot, signal);
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parseEgressCoverage(body.value), snapshot, signal);
+  }
+  /** Bounded egress KPI summary computed by the control plane. */
+  async egressSummary(signal?: AbortSignal): Promise<EgressSummaryV1> {
+    const snapshot = this.#snapshot(true);
+    this.#served(snapshot, "egress_summary_read");
+    const response = await this.#request(humanEgressUrls.summary(), snapshot, signal);
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parseEgressSummary(body.value), snapshot, signal);
+  }
+  /** Pure read-only live evaluation of a destination against active egress policies (zero mutation). */
+  async egressSimulate(request: EgressSimulateRequestV1, signal?: AbortSignal): Promise<EgressSimulateResultV1> {
+    const snapshot = this.#snapshot(true);
+    this.#served(snapshot, "egress_policies_read");
+    const text = egressSimulateBody(request);
+    const response = await this.#request(humanEgressUrls.simulate(), snapshot, signal, false, text);
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parseEgressSimulateResult(body.value), snapshot, signal);
   }
   /** Inspect current CAS scope/head/ceiling metadata for an E1 egress selector. */
   async inspectEgressPolicy(selector: EgressPolicySelectorV1, signal?: AbortSignal): Promise<EgressPolicyInspectionV1> {

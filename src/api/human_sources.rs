@@ -1189,6 +1189,72 @@ impl OwnedHumanGateway {
         })
     }
 
+    pub(super) fn human_egress_attempts(
+        &self,
+        index: usize,
+        store: &Store,
+        scope: &AuthorizedScopeV1,
+        query: &crate::audit::human::guard_telemetry::HumanEgressAttemptsQueryV1,
+        redactor: &Redactor,
+    ) -> ApiResult<crate::audit::human::guard_telemetry::HumanEgressAttemptsResponseV1> {
+        self.read(index, store, |access| {
+            store.modern_human_egress_attempts(access, scope, query, redactor)
+        })
+    }
+
+    pub(super) fn human_egress_grants(
+        &self,
+        index: usize,
+        store: &Store,
+        scope: &AuthorizedScopeV1,
+        query: &crate::audit::human::guard_telemetry::HumanEgressGrantsQueryV1,
+        redactor: &Redactor,
+    ) -> ApiResult<crate::audit::human::guard_telemetry::HumanEgressGrantsResponseV1> {
+        self.read(index, store, |access| {
+            store.modern_human_egress_grants(access, scope, query, redactor)
+        })
+    }
+
+    pub(super) fn human_egress_coverage(
+        &self,
+        index: usize,
+        store: &Store,
+        scope: &AuthorizedScopeV1,
+        mediator_configured: bool,
+        redactor: &Redactor,
+    ) -> ApiResult<crate::audit::human::guard_telemetry::HumanEgressCoverageResponseV1> {
+        self.read(index, store, |access| {
+            store.modern_human_egress_coverage(access, scope, mediator_configured, redactor)
+        })
+    }
+
+    pub(super) fn human_egress_summary(
+        &self,
+        index: usize,
+        store: &Store,
+        scope: &AuthorizedScopeV1,
+        live_kill_switches: &[crate::guard_v1::kill_switch::KillSwitchRecord],
+        redactor: &Redactor,
+    ) -> ApiResult<crate::audit::human::guard_telemetry::HumanEgressSummaryResponseV1> {
+        self.read(index, store, |access| {
+            store.modern_human_egress_summary(access, scope, live_kill_switches, redactor)
+        })
+    }
+
+    pub(super) fn human_egress_simulate(
+        &self,
+        index: usize,
+        store: &Store,
+        scope: &AuthorizedScopeV1,
+        input: &crate::audit::human::guard_telemetry::HumanEgressSimulateInputV1,
+        live_kill_switches: &[crate::guard_v1::kill_switch::KillSwitchRecord],
+        redactor: &Redactor,
+    ) -> ApiResult<crate::audit::human::guard_telemetry::HumanEgressSimulateResponseV1> {
+        self.read(index, store, |access| {
+            store.modern_human_egress_simulate(access, scope, input, live_kill_switches, redactor)
+        })
+    }
+
     pub(super) fn human_capabilities_snapshot(
         &self,
         index: usize,
@@ -2472,6 +2538,11 @@ pub(super) const HUMAN_GUARD_TELEMETRY_PATH: &str = "/api/v1/human/guard/telemet
 pub(super) const HUMAN_APPROVALS_PATH: &str = "/api/v1/human/approvals";
 pub(super) const HUMAN_APPROVAL_DECIDE_PATH: &str = "/api/v1/human/approvals/{approval_id}/decide";
 pub(super) const HUMAN_EGRESS_POLICIES_PATH: &str = "/api/v1/human/egress/policies";
+pub(super) const HUMAN_EGRESS_ATTEMPTS_PATH: &str = "/api/v1/human/egress/attempts";
+pub(super) const HUMAN_EGRESS_GRANTS_PATH: &str = "/api/v1/human/egress/grants";
+pub(super) const HUMAN_EGRESS_COVERAGE_PATH: &str = "/api/v1/human/egress/coverage";
+pub(super) const HUMAN_EGRESS_SUMMARY_PATH: &str = "/api/v1/human/egress/summary";
+pub(super) const HUMAN_EGRESS_SIMULATE_PATH: &str = "/api/v1/human/egress/simulate";
 pub(super) const HUMAN_CAPABILITIES_PATH: &str = "/api/v1/human/capabilities";
 pub(super) const HUMAN_POLICY_SIMULATE_PATH: &str = "/api/v1/human/policy/simulate";
 pub(super) const HUMAN_POLICY_EXPLAIN_PATH: &str = "/api/v1/human/policy/explain";
@@ -2499,6 +2570,10 @@ const OWNED_HUMAN_GET_PATHS: &[&str] = &[
     HUMAN_APPROVALS_PATH,
     HUMAN_CAPABILITIES_PATH,
     HUMAN_EGRESS_POLICIES_PATH,
+    HUMAN_EGRESS_ATTEMPTS_PATH,
+    HUMAN_EGRESS_GRANTS_PATH,
+    HUMAN_EGRESS_COVERAGE_PATH,
+    HUMAN_EGRESS_SUMMARY_PATH,
     "/api/v1/human/events",
     "/api/v1/human/events/recent",
     "/api/v1/human/export",
@@ -2628,6 +2703,11 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     ("/api/v1/human/brokers", &["GET", "HEAD"]),
     (HUMAN_CAPABILITIES_PATH, &["GET", "HEAD"]),
     (HUMAN_EGRESS_POLICIES_PATH, &["GET", "HEAD"]),
+    (HUMAN_EGRESS_ATTEMPTS_PATH, &["GET", "HEAD"]),
+    (HUMAN_EGRESS_GRANTS_PATH, &["GET", "HEAD"]),
+    (HUMAN_EGRESS_COVERAGE_PATH, &["GET", "HEAD"]),
+    (HUMAN_EGRESS_SUMMARY_PATH, &["GET", "HEAD"]),
+    (HUMAN_EGRESS_SIMULATE_PATH, &["POST"]),
     (HUMAN_POLICY_SIMULATE_PATH, &["POST"]),
     (HUMAN_POLICY_EXPLAIN_PATH, &["POST"]),
     ("/api/v1/human/events", &["GET", "HEAD"]),
@@ -2992,7 +3072,11 @@ pub(super) async fn route_gate(
         || request.method() == "POST"
             && matches!(
                 template,
-                Some(HUMAN_POLICY_SIMULATE_PATH | HUMAN_POLICY_EXPLAIN_PATH)
+                Some(
+                    HUMAN_POLICY_SIMULATE_PATH
+                        | HUMAN_POLICY_EXPLAIN_PATH
+                        | HUMAN_EGRESS_SIMULATE_PATH
+                )
             )
         || request.method() == "GET"
             && request.uri().query().is_none()

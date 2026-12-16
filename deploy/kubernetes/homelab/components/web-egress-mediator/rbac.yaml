@@ -1,0 +1,29 @@
+# OPUS-031 (G9a): Minimal ClusterRole granting ONLY `create tokenreviews`
+# on authentication.k8s.io to `ai-guard-web-egress`. Zero Secret/Pod access.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ai-guard-web-egress-tokenreview
+  labels:
+    app.kubernetes.io/name: ai-guard-web-egress
+    app.kubernetes.io/component: web-egress-mediator
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ai-guard-web-egress-tokenreview
+  labels:
+    app.kubernetes.io/name: ai-guard-web-egress
+    app.kubernetes.io/component: web-egress-mediator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ai-guard-web-egress-tokenreview
+subjects:
+  - kind: ServiceAccount
+    name: ai-guard-web-egress
+    namespace: ai-guard

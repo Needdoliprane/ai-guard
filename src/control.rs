@@ -515,18 +515,23 @@ impl LaunchSpecV1 {
         invalid(!self.security_preset.is_interactive() || !self.capture_output)?;
         if let Some(selection) = &self.conversation {
             selection.validate()?;
+            let generic_conv = self.provider_resolution.is_none()
+                && self.provider == "generic"
+                && self.credential_binding_id.is_none()
+                && self.credential_names.is_empty()
+                && self.command.argv == [owned_conversation::PEER_PROGRAM];
+            let managed_egress_conv = self.provider_resolution.is_some()
+                && self.egress.is_some()
+                && self.profile == "observe";
             invalid(
-                self.runtime_kind == RuntimeKindV1::Docker
-                    && self.network == NetworkV1::None
-                    && self.egress.is_none()
-                    && self.provider_resolution.is_none()
-                    && self.provider == "generic"
+                matches!(
+                    self.runtime_kind,
+                    RuntimeKindV1::Docker | RuntimeKindV1::Podman
+                ) && self.network == NetworkV1::None
                     && self.security_preset.requires_no_engine_logs()
                     && !self.security_preset.is_interactive()
                     && !self.capture_output
-                    && self.credential_binding_id.is_none()
-                    && self.credential_names.is_empty()
-                    && self.command.argv == [owned_conversation::PEER_PROGRAM],
+                    && (generic_conv || managed_egress_conv),
             )?;
         }
         uuid(&self.session_id)?;

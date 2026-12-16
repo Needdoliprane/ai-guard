@@ -74,7 +74,79 @@ pub use runtime_class::RuntimeClassObservation;
 pub use session_attach::{DEFAULT_MAX_CONCURRENT_ATTACH, MAX_CONFIGURABLE_ATTACH_SLOTS};
 pub use session_claim::KubernetesSessionStorageRequestV2;
 pub use session_instance::KubernetesSessionWorkspaceClaimV2;
-use transport::Transport;
+use transport::{StandaloneTokenReviewTransport, Transport};
+
+enum TokenReviewBackend {
+    Authority(Transport),
+    Standalone(StandaloneTokenReviewTransport),
+}
+
+/// OPUS-031 (G7): Production `TokenReviewer` submitting Kubernetes `TokenReview`
+/// requests over pinned TLS for the configured audience (`ai-guard-web-egress`).
+pub struct KubernetesTokenReviewClient {
+    backend: TokenReviewBackend,
+    audience: String,
+}
+
+impl KubernetesTokenReviewClient {
+    pub fn from_authority(
+        binding: &KubernetesAuthorityV1,
+        credentials: KubernetesCredentials,
+        audience: String,
+    ) -> KubernetesResult<Self> {
+        if audience.is_empty() || audience.len() > 256 {
+            return Err(KubernetesError::InvalidAuthority);
+        }
+        let transport = Transport::new(binding, credentials)?;
+        Ok(Self {
+            backend: TokenReviewBackend::Authority(transport),
+            audience,
+        })
+    }
+
+    pub fn connect(
+        endpoint: &str,
+        ca_pem: &[u8],
+        bearer_token: &str,
+        audience: String,
+    ) -> KubernetesResult<Self> {
+        if audience.is_empty() || audience.len() > 256 {
+            return Err(KubernetesError::InvalidAuthority);
+        }
+        let transport = StandaloneTokenReviewTransport::new(endpoint, ca_pem, bearer_token)?;
+        Ok(Self {
+            backend: TokenReviewBackend::Standalone(transport),
+            audience,
+        })
+    }
+
+    pub async fn review_token(&self, token: &str) -> KubernetesResult<Option<String>> {
+        match &self.backend {
+            TokenReviewBackend::Authority(t) => {
+                t.review_web_egress_token(token, &self.audience).await
+            }
+            TokenReviewBackend::Standalone(t) => {
+                t.review_web_egress_token(token, &self.audience).await
+            }
+        }
+    }
+}
+
+impl crate::egress::web_mediator::TokenReviewer for KubernetesTokenReviewClient {
+    fn review_token<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> crate::egress::web_mediator::BoxFuture<
+        'a,
+        Result<Option<String>, crate::egress::web_mediator::MediatorError>,
+    > {
+        Box::pin(async move {
+            self.review_token(token).await.map_err(|err| {
+                crate::egress::web_mediator::MediatorError::AuthBackend(format!("{err:?}"))
+            })
+        })
+    }
+}
 
 pub type KubernetesResult<T> = Result<T, KubernetesError>;
 

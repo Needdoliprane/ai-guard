@@ -33,6 +33,7 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
   const { t, locale } = useI18n();
   const numTag = locale === "fr" ? "fr-FR" : "en-US";
   const hasIndeterminate = points.some((p) => p.indeterminate);
+  const hasUnspecified = points.some((p) => (p.unspecified ?? 0) > 0);
 
   return (
     <div className="space-y-3">
@@ -116,6 +117,9 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
             />
             <Bar yAxisId="count" dataKey="allow" stackId="v" fill="var(--emerald-solid)" radius={[0, 0, 0, 0]} maxBarSize={24} isAnimationActive={false} />
             <Bar yAxisId="count" dataKey="review" stackId="v" fill="var(--amber-solid)" radius={[0, 0, 0, 0]} maxBarSize={24} isAnimationActive={false} />
+            {hasUnspecified ? (
+              <Bar yAxisId="count" dataKey="unspecified" stackId="v" fill="var(--ink-muted)" maxBarSize={24} isAnimationActive={false} />
+            ) : null}
             <Bar yAxisId="count" dataKey="deny" stackId="v" fill="var(--rose-solid)" radius={[4, 4, 0, 0]} maxBarSize={24} isAnimationActive={false} />
             {showLatency ? (
               <>
@@ -125,8 +129,8 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
                   dataKey="p50Ms"
                   stroke="var(--indigo-solid)"
                   strokeWidth={2}
-                  dot={false}
-                  connectNulls
+                  dot={{ r: 2 }}
+                  connectNulls={false}
                   isAnimationActive={false}
                 />
                 <Line
@@ -136,8 +140,8 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
                   stroke="var(--ink)"
                   strokeWidth={2}
                   strokeDasharray="4 3"
-                  dot={false}
-                  connectNulls
+                  dot={{ r: 2 }}
+                  connectNulls={false}
                   isAnimationActive={false}
                 />
               </>
@@ -170,6 +174,12 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
               p95 (ms)
             </span>
           </>
+        ) : null}
+        {hasUnspecified ? (
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm bg-[var(--ink-muted)]" aria-hidden="true" />
+            {t("unspecified")}
+          </span>
         ) : null}
         {hasIndeterminate ? (
           <span className="text-[var(--amber-ink)]">· {t("partialBucketsNote")}</span>

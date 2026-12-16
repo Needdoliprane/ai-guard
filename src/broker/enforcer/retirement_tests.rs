@@ -1444,3 +1444,28 @@ fn original_gate_and_latch_keep_unused_and_observed_terminal_separate() {
         Err(EnforcerError::Conflict)
     );
 }
+
+/// M80 multi-worker liveness regression (#59/#60):
+/// `FullOwner::watch_status` must return `Status { healthy: true }` without queuing
+/// behind serialized `ledger_io` fsyncs, and MUST fail closed (`Err(Unhealthy)`)
+/// immediately once `closed` is set.
+#[tokio::test]
+async fn m80_watch_status_never_blocks_on_ledger_io_and_fails_closed_when_closed()
+-> EnforcerResult<()> {
+    let fixture = OriginalIpcFixture::start().await;
+    let reply = fixture.full.watch_status(42)?;
+    match reply {
+        FullReply::Status { value } => {
+            assert!(value.healthy);
+            assert_eq!(value.progress, 42);
+        }
+        _ => panic!("expected FullReply::Status from watch_status"),
+    }
+    fixture.full.closed.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        fixture.full.watch_status(43),
+        Err(EnforcerError::Unhealthy)
+    ));
+    fixture.finish().await;
+    Ok(())
+}

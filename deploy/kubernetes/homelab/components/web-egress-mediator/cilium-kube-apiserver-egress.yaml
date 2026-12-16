@@ -1,0 +1,49 @@
+# M80 / OPUS-031 (G9b): Cilium KPR DNATs `kubernetes.default.svc:443` to control-plane
+# endpoints mapped in Cilium ipcache to `reserved:kube-apiserver` (identity=7), which
+# standard Kubernetes NetworkPolicy ipBlock rules never match.
+# Grant explicit `toEntities: ["kube-apiserver"]` on TCP 443 and 6443 to BOTH:
+#   - `app: gateway` (AIFM Mode 2 RuntimeClass/NetworkPolicy preflight & Job lifecycle)
+#   - `app.kubernetes.io/name: ai-guard-web-egress` (TokenReview for projected worker JWTs)
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: ai-guard-gateway-kube-apiserver-egress
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard
+    app.kubernetes.io/component: gateway
+spec:
+  endpointSelector:
+    matchLabels:
+      app: gateway
+  egress:
+    - toEntities:
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "6443"
+              protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: ai-guard-web-egress-kube-apiserver-egress
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard-web-egress
+    app.kubernetes.io/component: web-egress-mediator
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: ai-guard-web-egress
+  egress:
+    - toEntities:
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "6443"
+              protocol: TCP

@@ -104,10 +104,22 @@ impl BackgroundYield {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct RecoveredFull3Terminal {
+    pub(super) operation_id: Uuid,
+    pub(super) source_revision: u64,
+    pub(super) worker: crate::control::WorkerV1,
+    pub(super) authority: crate::runtime::RuntimeAuthority,
+    pub(super) owned: crate::runtime::OwnedContainerSnapshot,
+    pub(super) observed: Option<crate::runtime::ContainerObservation>,
+    pub(super) next_revision: u64,
+}
+
 pub(super) struct ProfileJobs {
     pub(super) writer: OnceCell<ProfileWriterCapabilities>,
     identity: Arc<AsyncMutex<()>>,
     jobs: Mutex<BTreeMap<Uuid, Arc<Job>>>,
+    pub(super) recovered_full3_terminals: Mutex<Vec<RecoveredFull3Terminal>>,
     retirement_audit_cursor: Mutex<Option<Uuid>>,
     reconcile_yield: BackgroundYield,
     retirement_audit_yield: BackgroundYield,
@@ -131,6 +143,7 @@ impl ProfileJobs {
             writer: OnceCell::new(),
             identity: Arc::new(AsyncMutex::new(())),
             jobs: Mutex::new(BTreeMap::new()),
+            recovered_full3_terminals: Mutex::new(Vec::new()),
             retirement_audit_cursor: Mutex::new(None),
             reconcile_yield: BackgroundYield::new(),
             retirement_audit_yield: BackgroundYield::new(),

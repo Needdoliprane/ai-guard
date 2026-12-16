@@ -4213,6 +4213,47 @@ impl Service {
         if !completed_recorded && !partial && restored != 0 {
             self.observe_recovered_full3_terminals(&jobs, &report).await;
         }
+        // M80 G09-A: Queue every unretired, non-terminal post-StartClaim worker from the
+        // verified recovery report (both deadline-killed without Cancel and cancel-restarted)
+        // so `publish_recovered_full3_terminals` observes the exact container handle and
+        // releases `quota_held` back to the gateway while keeping new starts fenced.
+        if profile.owned_execution && self.stop_enforcer.is_some() {
+            let scan_report = Arc::clone(&report);
+            if let Ok(unobserved) = self
+                .filesystem(move || Ok(scan_report.unobserved_full3_workers()))
+                .await
+                && let Ok(mut pending) = jobs.recovered_full3_terminals.lock()
+            {
+                for item in unobserved {
+                    if !pending
+                        .iter()
+                        .any(|entry| entry.operation_id == item.operation_id)
+                    {
+                        write_bounded_broker_line(
+                            std::io::stderr(),
+                            &json!({
+                                "version": 1,
+                                "component": "broker",
+                                "event": "full3_unobserved_worker_queued",
+                                "operation_id": item.operation_id,
+                                "worker_id": item.worker.worker_id,
+                                "revision": item.worker.revision,
+                            }),
+                        );
+                        let next_revision = item.worker.revision;
+                        pending.push(jobs::RecoveredFull3Terminal {
+                            operation_id: item.operation_id,
+                            source_revision: item.source_revision,
+                            worker: item.worker,
+                            authority: item.authority,
+                            owned: item.owned,
+                            observed: None,
+                            next_revision,
+                        });
+                    }
+                }
+            }
+        }
         // One factory inherits the retained reader/core after both passes.
         let proof = Arc::clone(&report);
         // Resolving this owner's IO ambiguity never restores business
@@ -4351,7 +4392,14 @@ impl Service {
                         if !guardian_terminal_matches(&evidence, &observed) {
                             continue;
                         }
-                        let source = (evidence.operation_id(), evidence.head().revision());
+                        let source = (
+                            evidence.operation_id(),
+                            evidence.head().revision(),
+                            evidence.worker().clone(),
+                            evidence.authority().clone(),
+                            evidence.owned().clone(),
+                            observed,
+                        );
                         if !within_budget() || results.send(source).await.is_err() {
                             break;
                         }
@@ -4374,16 +4422,32 @@ impl Service {
         }
         // The fixed recovery report contributes at most one pair per eligible job.
         let mut observations = Vec::new();
-        while let Ok(Some((operation, revision))) =
+        while let Ok(Some((operation, revision, worker, authority, owned, observed))) =
             tokio::time::timeout_at(deadline, received.recv()).await
         {
             if Instant::now() >= deadline {
                 break;
             }
             if let Some(job) = jobs.known(operation) {
-                // The original START needs reconciliation before publication.
+                // Record verified Full3 guardian terminal so `reconcile_loop` can
+                // publish `WorkerTransitionV1::Observe` on the owned channel and
+                // release `quota_held` without admitting any new business start.
                 job.result(Some(BrokerErrorCodeV1::NeedsReconciliation));
                 observations.push((operation, revision));
+                if let Ok(mut pending) = jobs.recovered_full3_terminals.lock()
+                    && !pending.iter().any(|entry| entry.operation_id == operation)
+                {
+                    let next_revision = worker.revision;
+                    pending.push(jobs::RecoveredFull3Terminal {
+                        operation_id: operation,
+                        source_revision: revision,
+                        worker,
+                        authority,
+                        owned,
+                        observed: Some(observed),
+                        next_revision,
+                    });
+                }
             }
         }
         let _ = accepted.send(observations);
@@ -4530,6 +4594,7 @@ impl Service {
             // starts are fenced or the writer has only its STOP facade.
             if self.validate_registry().await.is_ok() {
                 self.reconcile_retirement_audit().await;
+                self.publish_recovered_full3_terminals().await;
             }
             // A recovery fence allows inspection/cancellation but never a new
             // business start, including an autonomous reconciliation.
@@ -4698,6 +4763,235 @@ impl Service {
                         break;
                     }
                 }
+            }
+        }
+    }
+
+    /// M80 G09-A: Observe & publish verified Full3 guardian terminal exits (`Exited 137`, etc.)
+    /// collected during `--enforcer-full3-existing` startup onto the owned execution channel
+    /// so `worker.state -> Terminal` and `quota_held -> false` (`held_workers -> 0`) even
+    /// while new starts remain fenced. Never admits a new business start.
+    async fn publish_recovered_full3_terminals(&self) {
+        use crate::{
+            broker_registry::owned_execution::{
+                OwnedBrokerExecutionOperationV1 as Member, OwnedExecutionErrorCodeV1,
+                OwnedExecutionRemoteFailureV1,
+            },
+            control::{MutationResultV1, WorkerMutationV1, WorkerTransitionV1},
+            runner::broker::OwnedExecutionRefusal,
+            runtime::ManagedRuntime,
+        };
+        let Some(channels) = self.registry.owned_executions.get() else {
+            return;
+        };
+        for profile in &self.registry.data.profiles {
+            if !profile.owned_execution {
+                continue;
+            }
+            let Some(owned) = channels.get(&profile.id) else {
+                continue;
+            };
+            let Ok(jobs) = self.profile_jobs(&profile.id) else {
+                continue;
+            };
+            let pending = {
+                let Ok(guard) = jobs.recovered_full3_terminals.lock() else {
+                    continue;
+                };
+                if guard.is_empty() {
+                    continue;
+                }
+                guard.clone()
+            };
+            let mut resolved_ops = Vec::new();
+            let mut updated_entries: Vec<(
+                Uuid,
+                Option<crate::runtime::ContainerObservation>,
+                u64,
+            )> = Vec::new();
+            for mut entry in pending {
+                // 1. Observe the exact journal-bound container handle if not yet cached.
+                let observed = if let Some(cached) = entry.observed.clone() {
+                    cached
+                } else {
+                    let managed = match ManagedRuntime::reopen(entry.authority.clone()).await {
+                        Ok(m) => m,
+                        Err(_) => {
+                            write_bounded_broker_line(
+                                std::io::stderr(),
+                                &json!({
+                                    "version": 1,
+                                    "component": "broker",
+                                    "event": "worker_terminal_publish_retry",
+                                    "operation_id": entry.operation_id,
+                                    "worker_id": entry.worker.worker_id,
+                                    "reason": "runtime_reopen_unavailable",
+                                }),
+                            );
+                            continue;
+                        }
+                    };
+                    let obs = match managed.observe(&entry.owned.handle).await {
+                        Ok(o) => o,
+                        Err(_) => {
+                            write_bounded_broker_line(
+                                std::io::stderr(),
+                                &json!({
+                                    "version": 1,
+                                    "component": "broker",
+                                    "event": "worker_terminal_publish_retry",
+                                    "operation_id": entry.operation_id,
+                                    "worker_id": entry.worker.worker_id,
+                                    "reason": "container_observe_unavailable",
+                                }),
+                            );
+                            continue;
+                        }
+                    };
+                    if validate_worker_terminal_observation(
+                        &entry.worker,
+                        &entry.operation_id.to_string(),
+                        entry.authority.kind,
+                        entry.owned.handle.id(),
+                        &entry.owned.observation,
+                        &obs,
+                    )
+                    .is_err()
+                    {
+                        // Container still running (guardian deadline not yet elapsed) or mismatch.
+                        continue;
+                    }
+                    entry.observed = Some(obs.clone());
+                    updated_entries.push((
+                        entry.operation_id,
+                        Some(obs.clone()),
+                        entry.next_revision,
+                    ));
+                    obs
+                };
+
+                let Ok(observation) =
+                    crate::runner::managed::observation_dto(&entry.worker, &observed)
+                else {
+                    resolved_ops.push(entry.operation_id);
+                    continue;
+                };
+                let digest = Sha256::new()
+                    .chain_update(b"ai-guard:full3-terminal-publish:v1\0")
+                    .chain_update(entry.worker.worker_id.as_bytes())
+                    .chain_update(b"\0")
+                    .chain_update(entry.worker.attempt.attempt_id.as_bytes())
+                    .chain_update(entry.source_revision.to_le_bytes())
+                    .chain_update(entry.next_revision.to_le_bytes())
+                    .finalize();
+                let mut id_bytes = [0u8; 16];
+                id_bytes.copy_from_slice(&digest[..16]);
+                let op_id = uuid::Builder::from_bytes(id_bytes).into_uuid();
+                let mutation = WorkerMutationV1 {
+                    version: 1,
+                    operation_id: op_id.to_string(),
+                    worker_id: entry.worker.worker_id.clone(),
+                    attempt_id: entry.worker.attempt.attempt_id.clone(),
+                    expected_revision: entry.next_revision,
+                    transition: WorkerTransitionV1::Observe { observation },
+                };
+                match owned
+                    .client
+                    .post_worker::<MutationResultV1>(
+                        Member::WorkerTransition,
+                        &entry.worker.worker_id,
+                        &mutation,
+                    )
+                    .await
+                {
+                    Ok(result) if !result.worker.quota_held => {
+                        write_bounded_broker_line(
+                            std::io::stderr(),
+                            &json!({
+                                "version": 1,
+                                "component": "broker",
+                                "event": "worker_terminal_published",
+                                "source": "full3_guardian",
+                                "operation_id": entry.operation_id,
+                                "worker_id": entry.worker.worker_id,
+                                "quota_held": result.worker.quota_held,
+                            }),
+                        );
+                        resolved_ops.push(entry.operation_id);
+                    }
+                    Ok(result) => {
+                        let next_rev = result.worker.revision;
+                        write_bounded_broker_line(
+                            std::io::stderr(),
+                            &json!({
+                                "version": 1,
+                                "component": "broker",
+                                "event": "worker_terminal_publish_retry",
+                                "operation_id": entry.operation_id,
+                                "worker_id": entry.worker.worker_id,
+                                "reason": "quota_still_held",
+                                "revision": next_rev,
+                            }),
+                        );
+                        updated_entries.push((
+                            entry.operation_id,
+                            entry.observed.clone(),
+                            next_rev,
+                        ));
+                    }
+                    Err(err) => {
+                        let is_conflict =
+                            err.downcast_ref::<OwnedExecutionRefusal>()
+                                .is_some_and(|r| {
+                                    matches!(
+                                        r.failure,
+                                        OwnedExecutionRemoteFailureV1::Execution(
+                                            OwnedExecutionErrorCodeV1::StateConflict
+                                        )
+                                    )
+                                });
+                        let next_rev = if is_conflict
+                            && entry.next_revision < entry.worker.revision.saturating_add(3)
+                        {
+                            entry.next_revision.saturating_add(1)
+                        } else {
+                            entry.next_revision
+                        };
+                        write_bounded_broker_line(
+                            std::io::stderr(),
+                            &json!({
+                                "version": 1,
+                                "component": "broker",
+                                "event": "worker_terminal_publish_retry",
+                                "operation_id": entry.operation_id,
+                                "worker_id": entry.worker.worker_id,
+                                "reason": if is_conflict { "revision_conflict" } else { "gateway_exchange_error" },
+                                "expected_revision": entry.next_revision,
+                                "next_revision": next_rev,
+                            }),
+                        );
+                        if next_rev != entry.next_revision {
+                            updated_entries.push((
+                                entry.operation_id,
+                                entry.observed.clone(),
+                                next_rev,
+                            ));
+                        }
+                    }
+                }
+            }
+            if (!resolved_ops.is_empty() || !updated_entries.is_empty())
+                && let Ok(mut guard) = jobs.recovered_full3_terminals.lock()
+            {
+                for (op_id, obs, rev) in updated_entries {
+                    if let Some(slot) = guard.iter_mut().find(|e| e.operation_id == op_id) {
+                        if obs.is_some() {
+                            slot.observed = obs;
+                        }
+                        slot.next_revision = rev;
+                    }
+                }
+                guard.retain(|entry| !resolved_ops.contains(&entry.operation_id));
             }
         }
     }

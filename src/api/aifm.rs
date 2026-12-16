@@ -64,6 +64,8 @@ const AIFM_WARM_POOL_TERMINATE_POD_PATH: &str =
     "/api/v1/installations/{installation_id}/warm-pool/pods/{pod_uid}/terminate";
 const AIFM_EGRESS_BROWSER_EVALUATE_PATH: &str =
     "/api/v1/installations/{installation_id}/egress/browser-evaluate";
+const AIFM_EGRESS_MEDIATED_CONNECT_PATH: &str =
+    "/api/v1/installations/{installation_id}/egress/mediated-connect";
 const AIFM_EGRESS_C12_EVALUATE_PATH: &str =
     "/api/v1/installations/{installation_id}/egress/c12-evaluate";
 const AIFM_EGRESS_BROWSER_PERMITS_PATH: &str =
@@ -160,6 +162,10 @@ pub(super) fn routes() -> Router<GatewayState> {
             post(evaluate_browser_egress),
         )
         .route(
+            "/installations/{installation_id}/egress/mediated-connect",
+            post(evaluate_mediated_connect),
+        )
+        .route(
             "/installations/{installation_id}/egress/c12-evaluate",
             post(evaluate_c12_egress),
         )
@@ -232,6 +238,7 @@ pub(super) fn is_aifm_template(template: &str) -> bool {
             | AIFM_WARM_POOL_CLAIM_PATH
             | AIFM_WARM_POOL_TERMINATE_POD_PATH
             | AIFM_EGRESS_BROWSER_EVALUATE_PATH
+            | AIFM_EGRESS_MEDIATED_CONNECT_PATH
             | AIFM_EGRESS_C12_EVALUATE_PATH
             | AIFM_EGRESS_BROWSER_PERMITS_PATH
             | AIFM_EGRESS_BROWSER_PERMIT_DETAIL_PATH
@@ -1281,7 +1288,7 @@ async fn evaluate_browser_egress(
     } = auth;
     let installation_id = parse_canonical_uuid(&installation_raw)?;
     verify_scope_async(&service, &identity, installation_id).await?;
-    if !identity.role.can_operate_mission() {
+    if !identity.role.can_evaluate_egress() {
         audit_forbidden_role(
             &service,
             &identity,
@@ -1297,6 +1304,43 @@ async fn evaluate_browser_egress(
     let ks = Arc::clone(state.kill_switch());
     let decision = tokio::task::spawn_blocking(move || {
         service.evaluate_browser_egress(&identity, installation_id, req, &ks)
+    })
+    .await
+    .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
+    .map_err(err_response)?;
+    Ok((StatusCode::OK, Json(decision)).into_response())
+}
+
+async fn evaluate_mediated_connect(
+    State(state): State<GatewayState>,
+    auth: AifmAuthenticated,
+    Path(installation_raw): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> AifmApiResult<Response> {
+    let AifmAuthenticated {
+        service,
+        identity,
+        _permit,
+    } = auth;
+    let installation_id = parse_canonical_uuid(&installation_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    if !identity.role.can_evaluate_egress() {
+        audit_forbidden_role(
+            &service,
+            &identity,
+            "POST",
+            AIFM_EGRESS_MEDIATED_CONNECT_PATH,
+            "role_forbidden",
+        )
+        .await;
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
+    let req: crate::aifm::MediatedConnectRequestV1 =
+        decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    let ks = Arc::clone(state.kill_switch());
+    let decision = tokio::task::spawn_blocking(move || {
+        service.evaluate_mediated_connect(&identity, installation_id, req, &ks)
     })
     .await
     .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?

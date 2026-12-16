@@ -82,58 +82,7 @@ impl Transport {
         if credentials.ca.digest() != binding.trust_sha256 {
             return Err(KubernetesError::InvalidCredentials);
         }
-        let certificates = crate::tls::certificates(credentials.ca.bytes())
-            .map_err(|_| KubernetesError::InvalidCredentials)?;
-        let mut builder = Client::builder()
-            .https_only(true)
-            .tls_built_in_root_certs(false)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(REQUEST_TIMEOUT)
-            .pool_max_idle_per_host(0);
-        for certificate in certificates {
-            builder = builder.add_root_certificate(
-                reqwest::Certificate::from_der(certificate.as_ref())
-                    .map_err(|_| KubernetesError::InvalidCredentials)?,
-            );
-        }
-        let mut headers = HeaderMap::new();
-        match &credentials.authentication {
-            Authentication::Bearer(token) => {
-                let bytes = token.bytes();
-                if !(32..=8192).contains(&bytes.len())
-                    || !bytes
-                        .iter()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(byte))
-                {
-                    return Err(KubernetesError::InvalidCredentials);
-                }
-                let token =
-                    std::str::from_utf8(bytes).map_err(|_| KubernetesError::InvalidCredentials)?;
-                let mut header = HeaderValue::from_str(&format!("Bearer {token}"))
-                    .map_err(|_| KubernetesError::InvalidCredentials)?;
-                header.set_sensitive(true);
-                headers.insert(AUTHORIZATION, header);
-            }
-            Authentication::MutualTls { certificate, key } => {
-                // Reuse strict PEM/key matching validation, not a permissive PEM scanner.
-                crate::tls::ServerIdentity::from_pem(certificate.bytes(), key.bytes())
-                    .map_err(|_| KubernetesError::InvalidCredentials)?;
-                let mut pem = certificate.bytes().to_vec();
-                pem.push(b'\n');
-                pem.extend_from_slice(key.bytes());
-                builder = builder.identity(
-                    reqwest::Identity::from_pem(&pem)
-                        .map_err(|_| KubernetesError::InvalidCredentials)?,
-                );
-            }
-        }
-        let client = builder
-            .default_headers(headers)
-            .build()
-            .map_err(|_| KubernetesError::InvalidCredentials)?;
+        let client = build_pinned_client(&credentials)?;
         let inspection_permits = max_attach_slots.clamp(16, 128);
         Ok(Self {
             client,
@@ -145,6 +94,58 @@ impl Transport {
             attach_permits: Arc::new(Semaphore::new(max_attach_slots)),
             max_attach_slots,
         })
+    }
+
+    /// OPUS-031 (G7): Submit a Kubernetes `authentication.k8s.io/v1` `TokenReview`
+    /// for `token` bound to `audience` over this pinned TLS transport and return
+    /// `status.user.extra["authentication.kubernetes.io/pod-uid"][0]` iff
+    /// `status.authenticated == true` and `status.audiences` includes `audience`.
+    pub(crate) async fn review_web_egress_token(
+        &self,
+        token: &str,
+        audience: &str,
+    ) -> KubernetesResult<Option<String>> {
+        if token.is_empty()
+            || token.len() > 8192
+            || audience.is_empty()
+            || audience.len() > 256
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b))
+        {
+            return Ok(None);
+        }
+        let payload = serde_json::json!({
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "TokenReview",
+            "spec": {
+                "token": token,
+                "audiences": [audience],
+            }
+        });
+        let bytes = serde_json::to_vec(&payload).map_err(|_| KubernetesError::InvalidResponse)?;
+        let _permit = Self::acquire_pool_permit(&self.read_permits).await?;
+        self.credentials.revalidate()?;
+        let response = self
+            .client
+            .post(format!(
+                "{}/apis/authentication.k8s.io/v1/tokenreviews",
+                self.endpoint
+            ))
+            .header("accept", "application/json")
+            .header("content-type", "application/json")
+            .body(bytes)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        if !matches!(
+            response.status(),
+            reqwest::StatusCode::OK | reqwest::StatusCode::CREATED
+        ) {
+            return Err(KubernetesError::ApiRejected(response.status().as_u16()));
+        }
+        let parsed: TokenReviewResponseV1 = read_response(response).await?;
+        Ok(extract_verified_pod_uid(parsed, audience))
     }
 
     async fn acquire_pool_permit(
@@ -483,5 +484,325 @@ fn transport_error(error: reqwest::Error) -> KubernetesError {
         KubernetesError::Timeout
     } else {
         KubernetesError::TransportUnavailable
+    }
+}
+
+fn build_pinned_client(credentials: &KubernetesCredentials) -> KubernetesResult<Client> {
+    let certificates = crate::tls::certificates(credentials.ca.bytes())
+        .map_err(|_| KubernetesError::InvalidCredentials)?;
+    let mut builder = Client::builder()
+        .https_only(true)
+        .tls_built_in_root_certs(false)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(REQUEST_TIMEOUT)
+        .pool_max_idle_per_host(0);
+    for certificate in certificates {
+        builder = builder.add_root_certificate(
+            reqwest::Certificate::from_der(certificate.as_ref())
+                .map_err(|_| KubernetesError::InvalidCredentials)?,
+        );
+    }
+    let mut headers = HeaderMap::new();
+    match &credentials.authentication {
+        Authentication::Bearer(token) => {
+            let bytes = token.bytes();
+            if !(32..=8192).contains(&bytes.len())
+                || !bytes
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(byte))
+            {
+                return Err(KubernetesError::InvalidCredentials);
+            }
+            let token =
+                std::str::from_utf8(bytes).map_err(|_| KubernetesError::InvalidCredentials)?;
+            let mut header = HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| KubernetesError::InvalidCredentials)?;
+            header.set_sensitive(true);
+            headers.insert(AUTHORIZATION, header);
+        }
+        Authentication::MutualTls { certificate, key } => {
+            // Reuse strict PEM/key matching validation, not a permissive PEM scanner.
+            crate::tls::ServerIdentity::from_pem(certificate.bytes(), key.bytes())
+                .map_err(|_| KubernetesError::InvalidCredentials)?;
+            let mut pem = certificate.bytes().to_vec();
+            pem.push(b'\n');
+            pem.extend_from_slice(key.bytes());
+            builder = builder.identity(
+                reqwest::Identity::from_pem(&pem)
+                    .map_err(|_| KubernetesError::InvalidCredentials)?,
+            );
+        }
+    }
+    builder
+        .default_headers(headers)
+        .build()
+        .map_err(|_| KubernetesError::InvalidCredentials)
+}
+
+/// OPUS-031 (G7): Dedicated pinned-TLS TokenReview client for the web-egress-mediator Pod
+/// using the exact same HTTPS/CA/Bearer hardening as `Transport`.
+pub(crate) struct StandaloneTokenReviewTransport {
+    client: Client,
+    endpoint: String,
+    permits: Semaphore,
+}
+
+impl StandaloneTokenReviewTransport {
+    pub(crate) fn new(endpoint: &str, ca_pem: &[u8], bearer_token: &str) -> KubernetesResult<Self> {
+        let url = reqwest::Url::parse(endpoint).map_err(|_| KubernetesError::InvalidAuthority)?;
+        if url.scheme() != "https"
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(KubernetesError::InvalidAuthority);
+        }
+        let token = bearer_token.trim();
+        if !(32..=8192).contains(&token.len())
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b))
+        {
+            return Err(KubernetesError::InvalidCredentials);
+        }
+        let certificates =
+            crate::tls::certificates(ca_pem).map_err(|_| KubernetesError::InvalidCredentials)?;
+        let mut builder = Client::builder()
+            .https_only(true)
+            .tls_built_in_root_certs(false)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(REQUEST_TIMEOUT)
+            .pool_max_idle_per_host(0);
+        for certificate in certificates {
+            builder = builder.add_root_certificate(
+                reqwest::Certificate::from_der(certificate.as_ref())
+                    .map_err(|_| KubernetesError::InvalidCredentials)?,
+            );
+        }
+        let mut headers = HeaderMap::new();
+        let mut header = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| KubernetesError::InvalidCredentials)?;
+        header.set_sensitive(true);
+        headers.insert(AUTHORIZATION, header);
+        let client = builder
+            .default_headers(headers)
+            .build()
+            .map_err(|_| KubernetesError::InvalidCredentials)?;
+        Ok(Self {
+            client,
+            endpoint: endpoint.trim_end_matches('/').into(),
+            permits: Semaphore::new(16),
+        })
+    }
+
+    pub(crate) async fn review_web_egress_token(
+        &self,
+        token: &str,
+        audience: &str,
+    ) -> KubernetesResult<Option<String>> {
+        if token.is_empty()
+            || token.len() > 8192
+            || audience.is_empty()
+            || audience.len() > 256
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b))
+        {
+            return Ok(None);
+        }
+        let payload = serde_json::json!({
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "TokenReview",
+            "spec": {
+                "token": token,
+                "audiences": [audience],
+            }
+        });
+        let bytes = serde_json::to_vec(&payload).map_err(|_| KubernetesError::InvalidResponse)?;
+        let _permit = tokio::time::timeout(PERMIT_ACQUIRE_TIMEOUT, self.permits.acquire())
+            .await
+            .map_err(|_| KubernetesError::Busy)?
+            .map_err(|_| KubernetesError::Busy)?;
+        let response = self
+            .client
+            .post(format!(
+                "{}/apis/authentication.k8s.io/v1/tokenreviews",
+                self.endpoint
+            ))
+            .header("accept", "application/json")
+            .header("content-type", "application/json")
+            .body(bytes)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        if !matches!(
+            response.status(),
+            reqwest::StatusCode::OK | reqwest::StatusCode::CREATED
+        ) {
+            return Err(KubernetesError::ApiRejected(response.status().as_u16()));
+        }
+        let parsed: TokenReviewResponseV1 = read_response(response).await?;
+        Ok(extract_verified_pod_uid(parsed, audience))
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct TokenReviewResponseV1 {
+    #[serde(default)]
+    status: Option<TokenReviewStatusV1>,
+}
+
+#[derive(serde::Deserialize)]
+struct TokenReviewStatusV1 {
+    #[serde(default)]
+    authenticated: Option<bool>,
+    #[serde(default)]
+    audiences: Vec<String>,
+    #[serde(default)]
+    user: Option<TokenReviewUserV1>,
+}
+
+#[derive(serde::Deserialize)]
+struct TokenReviewUserV1 {
+    #[serde(default)]
+    extra: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+fn extract_verified_pod_uid(
+    response: TokenReviewResponseV1,
+    expected_audience: &str,
+) -> Option<String> {
+    let status = response.status?;
+    if status.authenticated != Some(true) {
+        return None;
+    }
+    if !status.audiences.iter().any(|aud| aud == expected_audience) {
+        return None;
+    }
+    let user = status.user?;
+    let uid = user
+        .extra
+        .get("authentication.kubernetes.io/pod-uid")?
+        .first()?
+        .trim();
+    if uid.is_empty() || uid.len() > 128 {
+        return None;
+    }
+    Some(uid.to_string())
+}
+
+#[cfg(all(test, unix))]
+mod token_review_tests {
+    use super::*;
+    use crate::control_fs::PrivateFile;
+    use crate::runtime::kubernetes::session_test_peer::{PeerReply, SessionTestPeer};
+    use serde_json::json;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn opus_031_g7_token_review_extracts_pod_uid_and_rejects_unauthenticated_or_wrong_audience()
+     {
+        let peer = SessionTestPeer::start().await;
+        let root = peer.ca().parent().unwrap();
+        let token_path = root.join("k8s-sa-token");
+        fs::write(&token_path, "k8s-sa-token-012345678901234567890123456789").unwrap();
+        fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let ca = PrivateFile::open(peer.ca(), 64 * 1024).unwrap();
+        let binding = KubernetesAuthorityV1::new(
+            Uuid::new_v4(),
+            peer.endpoint(),
+            &Uuid::new_v4().to_string(),
+            "ai-guard",
+            &Uuid::new_v4().to_string(),
+            ca.digest(),
+        )
+        .unwrap();
+        let transport = Transport::new(
+            &binding,
+            KubernetesCredentials::bearer(ca, PrivateFile::open(&token_path, 8192).unwrap()),
+        )
+        .unwrap();
+
+        peer.respond(|request| {
+            if request.method() != "POST"
+                || request.target() != "/apis/authentication.k8s.io/v1/tokenreviews"
+            {
+                return PeerReply::json(404, &json!({"message": "not found"}));
+            }
+            let body: serde_json::Value = serde_json::from_slice(request.body()).unwrap();
+            let tok = body["spec"]["token"].as_str().unwrap_or("");
+            match tok {
+                "worker-jwt-valid" => PeerReply::json(
+                    201,
+                    &json!({
+                        "apiVersion": "authentication.k8s.io/v1",
+                        "kind": "TokenReview",
+                        "status": {
+                            "authenticated": true,
+                            "audiences": ["ai-guard-web-egress"],
+                            "user": {
+                                "username": "system:serviceaccount:ai-guard:default",
+                                "extra": {
+                                    "authentication.kubernetes.io/pod-uid": ["pod-uid-g7-1234"]
+                                }
+                            }
+                        }
+                    }),
+                ),
+                "worker-jwt-wrong-audience" => PeerReply::json(
+                    201,
+                    &json!({
+                        "apiVersion": "authentication.k8s.io/v1",
+                        "kind": "TokenReview",
+                        "status": {
+                            "authenticated": true,
+                            "audiences": ["aifm-c12"],
+                            "user": {
+                                "extra": {
+                                    "authentication.kubernetes.io/pod-uid": ["pod-uid-g7-1234"]
+                                }
+                            }
+                        }
+                    }),
+                ),
+                _ => PeerReply::json(
+                    201,
+                    &json!({
+                        "apiVersion": "authentication.k8s.io/v1",
+                        "kind": "TokenReview",
+                        "status": { "authenticated": false }
+                    }),
+                ),
+            }
+        });
+
+        let ok = transport
+            .review_web_egress_token("worker-jwt-valid", "ai-guard-web-egress")
+            .await
+            .unwrap();
+        assert_eq!(ok.as_deref(), Some("pod-uid-g7-1234"));
+
+        let wrong_aud = transport
+            .review_web_egress_token("worker-jwt-wrong-audience", "ai-guard-web-egress")
+            .await
+            .unwrap();
+        assert_eq!(wrong_aud, None, "wrong audience must return None");
+
+        let unauth = transport
+            .review_web_egress_token("worker-jwt-revoked", "ai-guard-web-egress")
+            .await
+            .unwrap();
+        assert_eq!(unauth, None, "authenticated=false must return None");
     }
 }
