@@ -1,0 +1,34 @@
+{
+  "timestamp_utc": "2026-12-16T23:12:16Z",
+  "gate": "G11 QA HA Scorecard & DEV==QA OCI Parity (Mandat Actif 80)",
+  "main_sha": "777ba799def49d4e2e1c8f5f532a4fd8531e3f24",
+  "dev_sha": "21e2deb59fa2f89429aa61d265d1152004b2a2d8",
+  "publish_oci_run_id": 49876474556,
+  "publish_oci_jobs": "10/10 success",
+  "docker_scout_pre_and_post_push": "0C 0H 0M 0L",
+  "attestations": {
+    "slsa": "v1",
+    "sbom": "SPDX-2.3",
+    "index_digest": "sha256:d96dca4ec20f58e6264f7b11bd881cac65c5111bc902a09c195c384478f0c252",
+    "amd64_manifest_digest": "sha256:5fd0d43b63b74c6dcf8455841d5a9511a1b132dbd566f7719ac20a3e053b55f9",
+    "attestation_digest": "sha256:86b5f3895d660ad134310a50056b46eb5ec7893b098d5f13e28b7eab5d1e6c28",
+    "immutable_tag": "sha-777ba799def4"
+  },
+  "dev_pods_ready": "4/4",
+  "qa_pods_ready": "7/7",
+  "image_id_parity_dev_eq_qa": true,
+  "qa_ha_scorecard": {
+    "command": "python3 -B /Volumes/personal_folder/ovtp-ops/scripts/verify-k8s-ha.py --audit-only --env qa",
+    "pass": 24,
+    "exempt_ha_warm_recovery": 5,
+    "gap": 0,
+    "total": 29,
+    "ai_guard_workloads": {
+      "Dep/ai-guard-web-egress": "HA-Stateless 2/2 nodes=2 PDB=Y SPR=Y PRB=Y DRN=Y PASS",
+      "Dep/dashboard": "HA-Stateless 2/2 nodes=2 PDB=Y SPR=Y PRB=Y DRN=Y PASS",
+      "Dep/ingress": "HA-Stateless 2/2 nodes=2 PDB=Y SPR=Y PRB=Y DRN=Y PASS",
+      "Dep/gateway": "HA-Warm-Recovery 1/1 EXEMPT (SQLite RWO lightweight profile)"
+    }
+  },
+  "overall": "PASS"
+}

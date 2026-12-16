@@ -1,0 +1,26 @@
+{
+  "timestamp_utc": "2026-12-16T18:36:43Z",
+  "gate": "G07 owned 2-turn conversation (deterministic_peer_v1 on true rootless Podman)",
+  "git_sha": "907bbdb975414b529edb5a608d7bf896511c10aa",
+  "overall": "PASS",
+  "podman_rootless": true,
+  "confinement": {
+    "ReadonlyRootfs": true,
+    "NetworkMode": "none"
+  },
+  "turn1_export": {
+    "rpc_id": "1",
+    "turn_id": "12ee5316-e512-4220-9437-40adc09893c0",
+    "instruction": "TURN1_M80_CONV"
+  },
+  "turn2_export": {
+    "rpc_id": "2",
+    "turn_id": "9eae65d5-8c71-401d-8b56-2342c4357e43",
+    "instruction": "TURN2_M80_CONV"
+  },
+  "held_workers_after": 0,
+  "verify_audit_valid": true,
+  "verify_audit_events": 135,
+  "orphan_containers_after": 0,
+  "note_workspace_volume": "1 retained -work volume intentionally kept by broker for audited broker export (cleaned on explicit cleanup/teardown)"
+}

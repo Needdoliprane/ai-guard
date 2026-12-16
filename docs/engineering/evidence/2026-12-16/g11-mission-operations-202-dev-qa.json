@@ -1,0 +1,52 @@
+{
+  "timestamp_utc": "2026-12-16T23:00:18Z",
+  "overall": "PASS",
+  "results": {
+    "dev": {
+      "env": "dev",
+      "installation_id": "00000000-0000-4000-8000-000000000001",
+      "policy_generation": 1,
+      "profiles": {
+        "worker-v2": {
+          "status": 202,
+          "ms": 85.1,
+          "operation_id": "a07bb397-a366-4bce-ab02-f56fc9a40f1c",
+          "job_name": "aig-m-1113b76deab204c532128960",
+          "error": null,
+          "message": null
+        },
+        "worker-v2-web": {
+          "status": 202,
+          "ms": 68.8,
+          "operation_id": "9c85d56e-6bd5-4dc0-8c63-659fa998b890",
+          "job_name": "aig-m-f11c5ed1bd9b9cef94882418",
+          "error": null,
+          "message": null
+        }
+      }
+    },
+    "qa": {
+      "env": "qa",
+      "installation_id": "00000000-0000-4000-8000-000000000001",
+      "policy_generation": 1,
+      "profiles": {
+        "worker-v2": {
+          "status": 202,
+          "ms": 114.8,
+          "operation_id": "32368c88-74d8-429b-a382-5165f7038ff5",
+          "job_name": "aig-m-43bfcfed2df3ea2720b0a46d",
+          "error": null,
+          "message": null
+        },
+        "worker-v2-web": {
+          "status": 202,
+          "ms": 106.3,
+          "operation_id": "574b76b4-d14b-4986-8d74-80bbe2f18c8e",
+          "job_name": "aig-m-55703c70001bb2c84d65feee",
+          "error": null,
+          "message": null
+        }
+      }
+    }
+  }
+}
