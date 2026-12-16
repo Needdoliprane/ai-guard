@@ -1,0 +1,103 @@
+# OPUS-031 (G9a): Dedicated Web Egress Mediator PEP Deployment (ADR 0001 D2).
+# Runs outside the gateway (which keeps closed egress and SQLite/secrets) and
+# outside worker-v2-web pods. Authenticates workers via TokenReview (audience
+# `ai-guard-web-egress`) and calls gateway:8443 over pinned mTLS.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-guard-web-egress
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard-web-egress
+    app.kubernetes.io/component: web-egress-mediator
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ai-guard-web-egress
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ai-guard-web-egress
+        app.kubernetes.io/component: web-egress-mediator
+    spec:
+      serviceAccountName: ai-guard-web-egress
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web-egress-mediator
+          image: ghcr.io/needdoliprane/ai-guard-control:sha-placeholder
+          imagePullPolicy: IfNotPresent
+          args:
+            - "web-egress-mediator"
+            - "--config"
+            - "/run/mediator/web-egress-mediator.json"
+          ports:
+            - name: proxy
+              containerPort: 3128
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          readinessProbe:
+            tcpSocket:
+              port: proxy
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            tcpSocket:
+              port: proxy
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+          volumeMounts:
+            - name: mediator-config
+              mountPath: /run/mediator/web-egress-mediator.json
+              subPath: web-egress-mediator.json
+              readOnly: true
+            - name: mediator-config
+              mountPath: /run/mediator/egress-mediator.token
+              subPath: egress-mediator.token
+              readOnly: true
+            - name: mediator-mtls
+              mountPath: /run/mtls/tls.crt
+              subPath: tls.crt
+              readOnly: true
+            - name: mediator-mtls
+              mountPath: /run/mtls/tls.key
+              subPath: tls.key
+              readOnly: true
+            - name: mediator-mtls
+              mountPath: /run/mtls/ca.crt
+              subPath: ca.crt
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: mediator-config
+          secret:
+            secretName: ai-guard-web-egress-config
+            defaultMode: 256
+        - name: mediator-mtls
+          secret:
+            secretName: ai-guard-web-egress-mtls
+            defaultMode: 256
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
