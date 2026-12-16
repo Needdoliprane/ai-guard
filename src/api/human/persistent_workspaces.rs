@@ -450,8 +450,15 @@ async fn kill_data_workspace(
 ) -> ApiResult<Json<DataWorkspaceKillSwitchResponseV1>> {
     let data_workspace_id = parse_workspace_id(&data_workspace_raw)?;
     let (context, caller) = resolve_caller(&state, &proof, &headers, true).await?;
-    if !caller.is_admin
-        && let Some(allowed) = proof.authorized_data_workspaces()
+    if !caller.is_admin {
+        return Err(failure(
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            "An Administration context with StopSession is required to trigger a workspace Kill-Switch.",
+            "review_permissions",
+        ));
+    }
+    if let Some(allowed) = proof.authorized_data_workspaces()
         && !allowed.allows_workspace_id(data_workspace_id)
     {
         return Err(failure(
@@ -509,4 +516,35 @@ async fn kill_data_workspace(
         .await
         .map_err(map_aifm_error)?;
     Ok(Json(report))
+}
+
+#[cfg(test)]
+mod opus_121_owner_contract_tests {
+    use super::*;
+
+    // Shared contract vector with ovpt-aifm (`aifm_v1_common::persistent_workspaces`, OPUS-121).
+    const ISS: &str = "https://sso.example.test/realms/ovpt";
+    const SUB: &str = "5f2c1a8e-3b7d-4c19-9e0a-6d4b2f8c7a15";
+    const OWNER: &str = "oidc:ae43034d85fec6cf9687c02932e08f41:b9f6ede26c4f17784aad08b7bde806f5";
+
+    fn canonical(issuer: &str, subject: &str) -> String {
+        let p = PrincipalRefV1::HumanOidc {
+            issuer: issuer.into(),
+            subject: subject.into(),
+        };
+        canonical_human_principal_id(&p).expect("OIDC human must map")
+    }
+
+    #[test]
+    fn opus_121_oidc_owner_matches_shared_aifm_contract_vector() {
+        assert_eq!(canonical(ISS, SUB), OWNER);
+        assert_eq!(
+            canonical(ISS, "auth0|abc"),
+            "oidc:ae43034d85fec6cf9687c02932e08f41:c5d09a77163332e87cd67f4fdec08160"
+        );
+        // The canonical value is accepted verbatim by the Mode 2 creation endpoint.
+        assert!(crate::aifm::persistent_workspaces::validate_principal_id(OWNER).is_ok());
+        // Byte-exact comparison: a trailing slash on the issuer produces a distinct owner id.
+        assert_ne!(canonical(&format!("{ISS}/"), SUB), OWNER);
+    }
 }

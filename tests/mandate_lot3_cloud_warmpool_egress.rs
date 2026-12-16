@@ -91,6 +91,7 @@ fn attempt_binding(tenant_id: Uuid, kind: CloudMissionKindV1) -> AttemptBindingV
         attempt_id: Uuid::new_v4(),
         generation: 1,
         mission_kind: kind,
+        data_workspace_id: None,
     }
 }
 

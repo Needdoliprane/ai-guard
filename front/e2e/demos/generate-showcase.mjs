@@ -1070,14 +1070,16 @@ function main() {
   const master = buildCinemaReel(demos, {
     key: "__master__",
     prefix: "00-ai-guard-master-showcase",
-    badge: "MASTER REEL 35ch",
-    title: "ai-guard — Master Product Showcase 2026 (35 Chapitres · Crossfade 1080p)",
+    badge: "MASTER REEL 37ch",
+    title: "ai-guard — Master Product Showcase 2026 (37 Chapitres · Crossfade 1080p)",
     description:
       "Bande-annonce complète des 35 capacités phares d’ai-guard : Boucle Complète M58 Vagues 1 à 5 (Panne d’audit live 503 fail-closed + exception révocation d’urgence Podman audit:unavailable + Top-Layer popover=manual UX-16/17, Relais http-relay isolé + matrice CONNECT/Authority/Witness + révocation Egress 2 sessions, Broker IPC + export workspace filtré + audit-retention/audit-backup + BUG-SIGKILL-03/04 & BUG-SEC-BACKUP-01, Checkpoints Ed25519 & macOS Seatbelt, Isolation bi-tenant Astérive vs Béryl + stress 9 vues 0×429, Matrice Chaos 32-threads M55 + BUG-SIGKILL-02, Qualification G06 MySQL 8.4 TLS/mTLS, Jev réel + SIGKILL + G10 100+1, Podman noyau + WCAG 9 vues, OIDC PKCE S256 + Deny-Wins, OpenAI Opt-In + Store15 tamper, Kill-Switch double proxy WS).",
     thumb: "53-m58-live-audit-outage-fail-closed-and-emergency-revocation-recovery/thumbnail.png",
     writeYoutubeDesc: true,
     segments: [
-      { slug: "53-m58-live-audit-outage-fail-closed-and-emergency-revocation-recovery", start: 1, dur: 9, label: "NOUVEAU M58 V5 — Panne d’Audit Live (503), Révocation d’Urgence (audit:unavailable) & Top-Layer UX-16/17", labelEn: "NEW M58 W5 — Live Audit Outage (503), Emergency Revocation (audit:unavailable) & Top-Layer UX-16/17" },
+      { slug: "57-m75-opus-astra-closure-v2-proxy-and-resilience", start: 1, dur: 9, label: "NOUVEAU M75 — Clôture Opus 5.5 + Astra 6.3 : Proxy HMAC v2, Stockage Exact, RBAC OPUS-030 & Kill-Switch", labelEn: "NEW M75 — Opus 5.5 + Astra 6.3 Closure: Canonical v2 HMAC Proxy, Exact Storage, OPUS-030 RBAC & Kill-Switch" },
+      { slug: "56-m74-owned-session-launch-send-instruction-simulator-handoff-and-journal-pagination", start: 1, dur: 8, label: "M74 — Passerelle Simulateur → Egress, Pagination Curseur Store15 (>105) & Charte Sombre OVPT §0", labelEn: "M74 — Simulator → Egress Handoff, Store15 Cursor Pagination (>105) & OVPT §0 Dark Palette" },
+      { slug: "53-m58-live-audit-outage-fail-closed-and-emergency-revocation-recovery", start: 1, dur: 9, label: "M58 V5 — Panne d’Audit Live (503), Révocation d’Urgence (audit:unavailable) & Top-Layer UX-16/17", labelEn: "M58 W5 — Live Audit Outage (503), Emergency Revocation (audit:unavailable) & Top-Layer UX-16/17" },
       { slug: "54-m58-live-real-egress-connect-proxy-tcp-ssrf-bypass-and-revocation", start: 1, dur: 8, label: "NOUVEAU M58 V5 — Relais HTTP Isolé (http-relay), Matrice CONNECT/Authority/Witness & Révocation 2 Sessions", labelEn: "NEW M58 W5 — Isolated http-relay, CONNECT/Authority/Witness Matrix & Dual-Session Egress Revocation" },
       { slug: "55-m58-live-owned-broker-full3-workspace-export-and-audit-retention-backup", start: 1, dur: 8, label: "NOUVEAU M58 V5 — Broker IPC, Export Filtré, audit-retention/backup & BUG-SIGKILL-03/04 + BACKUP-01", labelEn: "NEW M58 W5 — Broker IPC, Filtered Export, audit-retention/backup & BUG-SIGKILL-03/04 + BACKUP-01" },
       { slug: "50-m58-live-ed25519-signed-checkpoints-tamper-and-macos-seatbelt-local-pro", start: 1, dur: 8, label: "M58 V4 — Checkpoints Signés Ed25519 (Tamper Refusé) & Seatbelt macOS (local-pro)", labelEn: "M58 W4 — Live Ed25519 Signed Checkpoints (Tamper Refused) & macOS Seatbelt (local-pro)" },

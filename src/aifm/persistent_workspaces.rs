@@ -19,7 +19,9 @@
 //!   cryptographically to `(tenant_id, owner_principal_id, workspace_id, generation)`.
 
 use crate::egress::browser_profile::verify_worker_zero_llm_secrets;
-use crate::runtime::kubernetes::runtime_class::network_policy_has_wildcard_egress;
+use crate::runtime::kubernetes::runtime_class::{
+    network_policy_has_public_ip_block, network_policy_has_wildcard_egress,
+};
 use hmac::{Hmac, Mac};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -45,6 +47,7 @@ pub const DEFAULT_UI_TICKET_TTL_SECS: u64 = 60;
 pub const DEFAULT_UI_SESSION_TTL_SECS: u64 = 8 * 3600;
 pub const MAX_WORKSPACE_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 pub const PROXY_IDENTITY_HMAC_DOMAIN: &[u8] = b"aiguard.ui_proxy.identity.v1\0";
+const PROXY_IDENTITY_HMAC_DOMAIN_V2: &[u8] = b"aiguard.ui_proxy.identity.v2\0";
 pub const PROXY_TICKET_BINDING_HMAC_DOMAIN: &[u8] = b"aiguard.ui_proxy.ticket_binding.v1\0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -543,8 +546,8 @@ pub fn sign_proxy_identity_headers(
 }
 
 /// Scoped variant binding optional `data_workspace_id` (`X-AIGuard-Data-Workspace-Id`)
-/// cryptographically into `x-aiguard-auth-sig`. When `data_workspace_id` is `None`,
-/// produces byte-for-byte identical output to `sign_proxy_identity_headers`.
+/// into `x-aiguard-auth-sig` using the canonical v2 domain for linked workspaces.
+/// Without a data workspace, uses the v1 representation.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_proxy_identity_headers_scoped(
     hmac_key: &[u8],
@@ -558,7 +561,12 @@ pub fn sign_proxy_identity_headers_scoped(
 ) -> Result<String, &'static str> {
     type HmacSha256 = Hmac<Sha256>;
     let mut mac = HmacSha256::new_from_slice(hmac_key).map_err(|_| "invalid_hmac_key")?;
-    mac.update(PROXY_IDENTITY_HMAC_DOMAIN);
+    let domain = if data_workspace_id.is_some() {
+        PROXY_IDENTITY_HMAC_DOMAIN_V2
+    } else {
+        PROXY_IDENTITY_HMAC_DOMAIN
+    };
+    mac.update(domain);
     mac.update(tenant_id.to_string().as_bytes());
     mac.update(b"\n");
     mac.update(owner_principal_id.as_bytes());
@@ -1062,44 +1070,79 @@ pub fn build_kubernetes_workspace_network_policy(
 }
 
 /// Kubernetes NetworkPolicies are a union: refuse the start when another policy that may
-/// select the workspace Pod opens wildcard egress (fail-closed, like CDX-GUARD-007 for Jobs).
+/// select the workspace Pod opens wildcard egress or a public `ipBlock` (fail-closed,
+/// matching CDX-GUARD-007 / OPUS-032).
 fn verify_workspace_network_policies(pod: &Value, policies: &Value) -> Result<(), String> {
+    let pod_ns = pod["metadata"]["namespace"].as_str();
     let label = |key: &str| pod["metadata"]["labels"][key].as_str();
     let items = policies["items"]
         .as_array()
         .ok_or("NetworkPolicy list unavailable (fail-closed)")?;
     for policy in items {
+        if let (Some(expected_ns), Some(item_ns)) =
+            (pod_ns, policy["metadata"]["namespace"].as_str())
+            && item_ns != expected_ns
+        {
+            continue;
+        }
         let selector = &policy["spec"]["podSelector"];
-        // `matchLabels: {k: v}` is the requirement `{key: k, operator: In, values: [v]}`.
-        let from_labels = selector["matchLabels"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(key, value)| json!({ "key": key, "operator": "In", "values": [value] }));
-        let from_exprs = selector["matchExpressions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .cloned();
-        let selected = from_labels.chain(from_exprs).all(|expr| {
-            let value = label(expr["key"].as_str().unwrap_or_default());
-            let listed = value.is_some_and(|v| {
-                expr["values"]
+        let selected = if !selector.is_object() {
+            // Malformed selector fails closed as potentially matching.
+            true
+        } else {
+            let labels_malformed = selector
+                .get("matchLabels")
+                .is_some_and(|v| !v.is_null() && !v.is_object())
+                || selector
+                    .get("matchLabels")
+                    .and_then(Value::as_object)
+                    .is_some_and(|map| map.values().any(|v| !v.is_string()));
+            let exprs_malformed = selector
+                .get("matchExpressions")
+                .is_some_and(|v| !v.is_null() && !v.is_array());
+            if labels_malformed || exprs_malformed {
+                true
+            } else {
+                // `matchLabels: {k: v}` is the requirement `{key: k, operator: In, values: [v]}`.
+                let from_labels = selector["matchLabels"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(key, value)| json!({ "key": key, "operator": "In", "values": [value] }));
+                let from_exprs = selector["matchExpressions"]
                     .as_array()
-                    .is_some_and(|vs| vs.iter().any(|x| x == v))
-            });
-            match expr["operator"].as_str() {
-                Some("In") => listed,
-                Some("NotIn") => !listed,
-                Some("Exists") => value.is_some(),
-                Some("DoesNotExist") => value.is_none(),
-                _ => true,
+                    .into_iter()
+                    .flatten()
+                    .cloned();
+                from_labels.chain(from_exprs).all(|expr| {
+                    let Some(key) = expr["key"].as_str() else {
+                        return true;
+                    };
+                    let value = label(key);
+                    match expr["operator"].as_str() {
+                        Some("In") => match expr["values"].as_array() {
+                            Some(vs) => value.is_some_and(|v| vs.iter().any(|x| x == v)),
+                            None => true,
+                        },
+                        Some("NotIn") => match expr["values"].as_array() {
+                            Some(vs) => !value.is_some_and(|v| vs.iter().any(|x| x == v)),
+                            None => true,
+                        },
+                        Some("Exists") => value.is_some(),
+                        Some("DoesNotExist") => value.is_none(),
+                        _ => true,
+                    }
+                })
             }
-        });
-        if selected && network_policy_has_wildcard_egress(policy.pointer("/spec/egress")) {
+        };
+        let egress = policy.pointer("/spec/egress");
+        if selected
+            && (network_policy_has_wildcard_egress(egress)
+                || network_policy_has_public_ip_block(egress))
+        {
             let name = policy["metadata"]["name"].as_str().unwrap_or("?");
             return Err(format!(
-                "NetworkPolicy '{name}' may select the workspace Pod with wildcard egress (fail-closed)"
+                "NetworkPolicy '{name}' may select the workspace Pod with wildcard or public ipBlock egress (fail-closed)"
             ));
         }
     }
@@ -1283,6 +1326,7 @@ impl fmt::Display for PersistentWorkspaceBackendError {
 
 impl std::error::Error for PersistentWorkspaceBackendError {}
 
+// Checkpoint producers pipe only archive bytes. Diagnostics must not block their exit.
 fn finish_checkpoint(
     child: &mut std::process::Child,
     path: &Path,
@@ -1587,7 +1631,7 @@ impl PersistentWorkspaceBackend for DockerPersistentWorkspaceBackend {
                 ".",
             ])
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|e| {
                 PersistentWorkspaceBackendError::new(
@@ -1932,7 +1976,7 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
                 ".",
             ])
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|e| {
                 PersistentWorkspaceBackendError::new(
@@ -2233,5 +2277,67 @@ mod proxy_key_rotation_tests {
         let without =
             build_zero_secret_worker_env(&record, None).expect("worker env without origin");
         assert!(!without.contains_key("UNLEASH_WEB_PUBLIC_ORIGIN"));
+    }
+
+    #[test]
+    fn opus_032_workspace_network_policy_verifier_fails_closed_on_malformed_and_public_ip_block() {
+        let pod = json!({
+            "metadata": {
+                "namespace": "ai-guard",
+                "labels": {
+                    "app.kubernetes.io/component": "persistent-workspace",
+                    "ai-guard.ovpt.io/workspace-id": "ws-1"
+                }
+            }
+        });
+        // Public /24 ipBlock selecting the workspace Pod must be refused fail-closed.
+        let public_ip = json!({
+            "items": [{
+                "metadata": { "name": "allow-public-24", "namespace": "ai-guard" },
+                "spec": {
+                    "podSelector": {},
+                    "egress": [{ "to": [{ "ipBlock": { "cidr": "198.51.100.0/24" } }] }]
+                }
+            }]
+        });
+        assert!(verify_workspace_network_policies(&pod, &public_ip).is_err());
+
+        // Malformed matchLabels value (non-string) must fail closed, never silently skip.
+        let malformed_labels = json!({
+            "items": [{
+                "metadata": { "name": "malformed-labels", "namespace": "ai-guard" },
+                "spec": {
+                    "podSelector": { "matchLabels": { "role": 42 } },
+                    "egress": [{}]
+                }
+            }]
+        });
+        assert!(verify_workspace_network_policies(&pod, &malformed_labels).is_err());
+
+        // Malformed matchExpressions values (non-array) must fail closed.
+        let malformed_expr = json!({
+            "items": [{
+                "metadata": { "name": "malformed-expr", "namespace": "ai-guard" },
+                "spec": {
+                    "podSelector": {
+                        "matchExpressions": [{ "key": "role", "operator": "In", "values": "bad" }]
+                    },
+                    "egress": [{}]
+                }
+            }]
+        });
+        assert!(verify_workspace_network_policies(&pod, &malformed_expr).is_err());
+
+        // Foreign namespace wildcard policy does not affect this Pod's namespace.
+        let foreign_ns = json!({
+            "items": [{
+                "metadata": { "name": "other-ns-open", "namespace": "other-ns" },
+                "spec": {
+                    "podSelector": {},
+                    "egress": [{}]
+                }
+            }]
+        });
+        assert!(verify_workspace_network_policies(&pod, &foreign_ns).is_ok());
     }
 }

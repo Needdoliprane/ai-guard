@@ -10,7 +10,11 @@ Preuves à développer : redémarrage, livraison désordonnée, doublon, conflit
 
 ## Format livré par le registre
 
-`GET /api/v1/usage` renvoie une page `{items,next_cursor}`, limitée à 100 lignes. Chaque `AllocationV1` du [contrat Rust](../../src/control.rs) lie `worker_id`, `attempt_id` et `terminal_observation_id`, les bornes runtime `started_at`/`finished_at`, `method_version:1` et `billable:false`. Les montants `duration_ns`, `cpu_millicore_nanoseconds`, `memory_byte_nanoseconds` sont des **chaînes décimales d'entiers exacts**. Ils ne doivent pas être convertis en `Number` JavaScript avant calcul ; le dashboard utilise des entiers et affiche les unités d'allocation.
+`GET /api/v1/human/admin/usage` renvoie les allocations terminales du tenant associé au contexte nominatif d’administration. Utiliser `limit` et le `cursor` opaque pour parcourir les résultats. Le contrôle utilise 50 lignes par défaut et accepte au plus 100 lignes par page.
+
+La réponse `HumanUsagePageV1` porte `version` (1), `context_id`, `authorization_version`, `evaluated_at`, `source` (`tenant_terminal_allocations`), `method_version` (1), `billable: false`, `items`, `has_more`, `next_cursor` et `read_receipt`. Le reçu rattache la lecture au contexte autorisé. `next_cursor` est `null` à la fin de la liste.
+
+Chaque `AllocationV1` du [contrat Rust](../../src/control.rs) lie `worker_id`, `attempt_id` et `terminal_observation_id`, les bornes runtime `started_at`/`finished_at`, `method_version:1` et `billable:false`. Les montants `duration_ns`, `cpu_millicore_nanoseconds`, `memory_byte_nanoseconds` sont des **chaînes décimales d'entiers exacts**. Ils ne doivent pas être convertis en `Number` JavaScript avant calcul ; le dashboard utilise des entiers et affiche les unités d'allocation.
 
 La source conserve `authority_id`, `runtime_kind`, `container_id`, `spec_hash` et `provenance:observed`. La durée est l'intervalle de processus `StartedAt` → `FinishedAt` inspecté par le broker, sans préparation/import/export. Le calcul multiplie cet intervalle par le CPU et la mémoire alloués inspectés, sans lire un compteur de CPU consommé. Les horloges d'observation du poste et du moteur peuvent différer ; elles ne sont pas substituées aux deux bornes runtime.
 

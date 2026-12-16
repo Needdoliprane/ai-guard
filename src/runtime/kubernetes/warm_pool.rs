@@ -1,8 +1,13 @@
 //! Namespace-scoped warm-pool effects. This does not admit Pods to the Mode 2 manager.
-use super::{KubernetesError, KubernetesRuntime, MissionRequestPurpose, valid_dns_label};
+use super::{
+    KubernetesError, KubernetesRuntime, MissionRequestPurpose, lease::LeaseAuthorityV1,
+    valid_dns_label,
+};
 use crate::aifm::warm_pool::PodUidV1;
 use crate::aifm::warm_pool_controller::{ReconcileReportV1, WarmPoolControllerConfigV1};
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,6 +15,10 @@ pub(crate) enum WarmPoolReconciliationError {
     Inspection(KubernetesError),
     NetworkPolicyNotQualified,
     EffectUncertain,
+    /// ASTRA-121: Lease authority expired, conflicted, or was lost prior to mutation.
+    LeaseLost,
+    /// ASTRA-121: Graceful shutdown was requested while a reconciliation read was in progress.
+    ShutdownRequested,
 }
 
 impl From<KubernetesError> for WarmPoolReconciliationError {
@@ -19,12 +28,69 @@ impl From<KubernetesError> for WarmPoolReconciliationError {
 }
 
 impl KubernetesRuntime {
-    pub(crate) async fn reconcile_warm_pool(
+    /// ASTRA-125: Observe all warm-pool Pod UIDs currently occupying slots in `config.namespace`
+    /// (including Pending, Running, and Terminating Pods), failing closed on partial lists
+    /// (`metadata.continue != ""`) or duplicate UIDs.
+    pub(crate) async fn observe_warm_pool_pod_uids(
+        &self,
+        config: &WarmPoolControllerConfigV1,
+    ) -> Result<BTreeSet<PodUidV1>, WarmPoolReconciliationError> {
+        if config.namespace != self.binding.namespace {
+            return Err(KubernetesError::InvalidAuthority.into());
+        }
+        let path = format!("/api/v1/namespaces/{}/pods", config.namespace);
+        let (status, listed) = self
+            .transport
+            .get_json(&path, MissionRequestPurpose::Observation)
+            .await?;
+        if status != 200 {
+            return Err(KubernetesError::ApiRejected(status).into());
+        }
+        let pods = list_items(&listed, "v1", "PodList")?;
+        let mut occupied = BTreeSet::new();
+        for pod in pods {
+            if pod
+                .pointer("/metadata/labels/app.kubernetes.io~1component")
+                .and_then(Value::as_str)
+                != Some("warm-pool-virgin")
+                || pod
+                    .pointer("/metadata/labels/app.kubernetes.io~1part-of")
+                    .and_then(Value::as_str)
+                    != Some("ai-guard")
+            {
+                continue;
+            }
+            if pod["metadata"]["namespace"].as_str() != Some(config.namespace.as_str()) {
+                return Err(KubernetesError::InvalidResponse.into());
+            }
+            let raw_uid = pod["metadata"]["uid"]
+                .as_str()
+                .ok_or(KubernetesError::InvalidResponse)?;
+            let parsed_uid =
+                PodUidV1::parse(raw_uid).map_err(|_| KubernetesError::InvalidResponse)?;
+            if !occupied.insert(parsed_uid) {
+                return Err(KubernetesError::InvalidResponse.into());
+            }
+        }
+        Ok(occupied)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn reconcile_warm_pool_with_lease<ClockFn, AbortFn, ProgressFn>(
         &self,
         config: &WarmPoolControllerConfigV1,
         check_only: bool,
         now_ms: i64,
-    ) -> Result<ReconcileReportV1, WarmPoolReconciliationError> {
+        mut lease: Option<&mut LeaseAuthorityV1>,
+        mut clock: ClockFn,
+        mut should_abort: AbortFn,
+        mut mark_progress: ProgressFn,
+    ) -> Result<ReconcileReportV1, WarmPoolReconciliationError>
+    where
+        ClockFn: FnMut() -> (DateTime<Utc>, i64),
+        AbortFn: FnMut() -> bool,
+        ProgressFn: FnMut(),
+    {
         if config.namespace != self.binding.namespace || now_ms <= 0 {
             return Err(KubernetesError::InvalidAuthority.into());
         }
@@ -58,8 +124,9 @@ impl KubernetesRuntime {
             .get_json(&path, MissionRequestPurpose::Observation)
             .await?;
         let pods = list_items(&listed, "v1", "PodList")?;
+        mark_progress();
         let mut occupied = 0;
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         let mut report = ReconcileReportV1 {
             version: 1,
             runtime_class_qualified: true,
@@ -96,7 +163,7 @@ impl KubernetesRuntime {
             let created = pod
                 .pointer("/metadata/creationTimestamp")
                 .and_then(Value::as_str)
-                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
                 .map(|value| value.timestamp_millis())
                 .filter(|created| *created > 0 && *created <= now_ms)
                 .ok_or(KubernetesError::InvalidResponse)?;
@@ -107,7 +174,17 @@ impl KubernetesRuntime {
             );
             if expired || terminal {
                 if !check_only {
-                    if !self.delete_warm_pool_pod(&path, pod).await? {
+                    let confirmed = self
+                        .delete_warm_pool_pod(
+                            &path,
+                            pod,
+                            lease.as_deref_mut(),
+                            &mut clock,
+                            &mut should_abort,
+                        )
+                        .await?;
+                    mark_progress();
+                    if !confirmed {
                         continue;
                     }
                     occupied -= 1;
@@ -129,6 +206,14 @@ impl KubernetesRuntime {
                 .min(config.max_ready.saturating_sub(occupied));
             for _ in 0..deficit {
                 self.verify_authority().await?;
+                if should_abort() {
+                    return Err(WarmPoolReconciliationError::ShutdownRequested);
+                }
+                if let Some(auth) = lease.as_deref_mut() {
+                    self.ensure_lease_authority_with_clock(auth, &mut clock)
+                        .await
+                        .map_err(|_| WarmPoolReconciliationError::LeaseLost)?;
+                }
                 let name = format!("ai-guard-wp-{}", &Uuid::new_v4().simple().to_string()[..12]);
                 let manifest = config
                     .render_virgin_pod_manifest(&name)
@@ -158,6 +243,7 @@ impl KubernetesRuntime {
                 {
                     return Err(WarmPoolReconciliationError::EffectUncertain);
                 }
+                mark_progress();
                 report.virgin_created += 1;
                 report.virgin_pods_ready += usize::from(pod_ready(&observed));
             }
@@ -165,12 +251,27 @@ impl KubernetesRuntime {
         Ok(report)
     }
 
-    async fn delete_warm_pool_pod(
+    async fn delete_warm_pool_pod<ClockFn, AbortFn>(
         &self,
         path: &str,
         pod: &Value,
-    ) -> Result<bool, WarmPoolReconciliationError> {
+        lease: Option<&mut LeaseAuthorityV1>,
+        clock: &mut ClockFn,
+        should_abort: &mut AbortFn,
+    ) -> Result<bool, WarmPoolReconciliationError>
+    where
+        ClockFn: FnMut() -> (DateTime<Utc>, i64),
+        AbortFn: FnMut() -> bool,
+    {
         self.verify_authority().await?;
+        if should_abort() {
+            return Err(WarmPoolReconciliationError::ShutdownRequested);
+        }
+        if let Some(auth) = lease {
+            self.ensure_lease_authority_with_clock(auth, clock)
+                .await
+                .map_err(|_| WarmPoolReconciliationError::LeaseLost)?;
+        }
         let name = pod["metadata"]["name"]
             .as_str()
             .ok_or(KubernetesError::InvalidResponse)?;
@@ -191,7 +292,7 @@ impl KubernetesRuntime {
     }
 }
 
-fn deletion_confirmed(
+pub(super) fn deletion_confirmed(
     status: u16,
     pod: &Value,
     observed: &Value,
@@ -378,3 +479,7 @@ fn verify_network_policies(
         Err(WarmPoolReconciliationError::NetworkPolicyNotQualified)
     }
 }
+
+#[cfg(test)]
+#[path = "warm_pool_tests.rs"]
+mod tests;

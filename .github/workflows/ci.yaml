@@ -127,7 +127,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          export TMPDIR="$(mktemp -d /tmp/aig-s${{ matrix.shard }}.XXXXXX)"
+          TMPDIR="$(mktemp -d "${RUNNER_TEMP:?}/a.XXXXXX")" || exit 1
+          export TMPDIR
           chmod 700 "$TMPDIR"
           trap 'rm -rf "$TMPDIR"' EXIT
           mapfile -t all_targets < <(find tests -maxdepth 1 -name '*.rs' -printf '%f\n' | sed 's/\.rs$//' | sort)

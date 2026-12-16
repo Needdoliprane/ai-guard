@@ -1780,6 +1780,7 @@ fn lot3_warm_pool_multithreaded_concurrent_claim_never_double_binds_and_speciali
                 attempt_id: Uuid::new_v4(),
                 generation: 1,
                 mission_kind: CloudMissionKindV1::WebResearch,
+                data_workspace_id: None,
             };
             bar_c.wait();
             mgr_c.claim_virgin_pod(binding, 1_700_000_001_000, 1_700_000_001_050)
@@ -1820,6 +1821,7 @@ fn lot3_warm_pool_multithreaded_concurrent_claim_never_double_binds_and_speciali
         attempt_id: Uuid::new_v4(),
         generation: 1,
         mission_kind: CloudMissionKindV1::WorkflowRun,
+        data_workspace_id: None,
     };
     let spec_err = mgr
         .claim_virgin_pod_with_specializer(
@@ -1856,6 +1858,7 @@ fn lot3_warm_pool_multithreaded_concurrent_claim_never_double_binds_and_speciali
                 attempt_id: Uuid::new_v4(),
                 generation: 1,
                 mission_kind: CloudMissionKindV1::WorkflowRun,
+                data_workspace_id: None,
             },
             1_700_000_004_000,
         )
@@ -2866,6 +2869,7 @@ async fn lot3_http_warm_pool_lifecycle_kill_switch_callback_and_broadcast_push()
         attempt_id: Uuid::new_v4(),
         generation: 1,
         mission_kind: CloudMissionKindV1::WorkflowRun,
+        data_workspace_id: None,
     };
     let (st_xtenant, _) = h
         .send(
@@ -2885,6 +2889,7 @@ async fn lot3_http_warm_pool_lifecycle_kill_switch_callback_and_broadcast_push()
         attempt_id: Uuid::new_v4(),
         generation: 1,
         mission_kind: CloudMissionKindV1::WorkflowRun,
+        data_workspace_id: None,
     };
     let (st_claim, val_claim) = h
         .send(
@@ -4551,6 +4556,7 @@ async fn pnc_g5_kill_switch_reconciles_after_k8s_outage_and_matches_warm_pool_po
                 attempt_id: obs.mission.attempt_id,
                 generation: 1,
                 mission_kind: CloudMissionKindV1::WorkflowRun,
+                data_workspace_id: None,
             },
             BASE_NOW * 1_000,
             BASE_NOW * 1_000,

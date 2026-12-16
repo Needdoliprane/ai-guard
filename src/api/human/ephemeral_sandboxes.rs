@@ -10,6 +10,7 @@
 //! - Re-verifies active human context (`verify_still_active`) BEFORE executing any
 //!   emergency stop (PNC-G4), and forwards revocations directly to `KillSwitchCoordinator`.
 
+use super::super::oidc::AuthorizedDataWorkspacesV1;
 use super::*;
 use crate::aifm::{
     EPHEMERAL_SANDBOX_LIST_V1, EphemeralSandboxListResponseV1, EphemeralSandboxViewV1,
@@ -96,13 +97,21 @@ async fn resolve_caller(
             selected_context(&state, &proof, &headers_owned)?
         };
         let principal_id = canonical_human_principal_id(scope.principal())?;
-        let can_stop = scope.mode() == ContextModeV1::Administration
-            && scope.has_capability(HumanCapabilityV1::StopSession);
-        if require_stop && !can_stop {
+        let is_admin = scope.mode() == ContextModeV1::Administration;
+        if require_stop {
+            if !is_admin || !scope.has_capability(HumanCapabilityV1::StopSession) {
+                return Err(failure(
+                    StatusCode::FORBIDDEN,
+                    "permission_denied",
+                    "This context does not hold permission to stop ephemeral sandboxes.",
+                    "review_permissions",
+                ));
+            }
+        } else if !is_admin || !scope.has_capability(HumanCapabilityV1::ReadTenantMetadata) {
             return Err(failure(
                 StatusCode::FORBIDDEN,
                 "permission_denied",
-                "This context does not hold permission to stop ephemeral sandboxes.",
+                "This context does not hold permission to inspect tenant ephemeral sandboxes.",
                 "review_permissions",
             ));
         }
@@ -245,19 +254,7 @@ async fn list_sandboxes(
         .await
         .map_err(map_aifm_error)?;
     if let Some(allowed) = proof.authorized_data_workspaces() {
-        resp.items.retain(|item| {
-            allowed.allows(item.data_workspace_id, item.data_workspace_slug.as_deref())
-        });
-        resp.active_count = resp
-            .items
-            .iter()
-            .filter(|i| {
-                matches!(
-                    i.display_status.as_str(),
-                    "PROVISIONING" | "RUNNING" | "RESUMING"
-                )
-            })
-            .count();
+        filter_sandboxes_for_workspaces(&mut resp, allowed);
         resp.awaiting_approval_count = resp
             .items
             .iter()
@@ -271,6 +268,15 @@ async fn list_sandboxes(
         resp.residual_pods_total = resp.items.iter().map(|i| i.residual_pods).sum();
     }
     Ok(Json(resp))
+}
+
+fn filter_sandboxes_for_workspaces(
+    resp: &mut EphemeralSandboxListResponseV1,
+    allowed: &AuthorizedDataWorkspacesV1,
+) {
+    resp.items
+        .retain(|item| allowed.allows(item.data_workspace_id, item.data_workspace_slug.as_deref()));
+    resp.active_count = resp.items.iter().filter(|item| item.is_active()).count();
 }
 
 async fn kill_sandbox(
@@ -315,4 +321,75 @@ async fn kill_sandbox(
         .await
         .map_err(map_aifm_error)?;
     Ok(Json(view))
+}
+
+#[cfg(test)]
+mod workspace_count_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn permitted_sandbox_counts_active_until_destruction_is_confirmed() {
+        let workspace_id = Uuid::from_u128(1);
+        let allowed = AuthorizedDataWorkspacesV1 {
+            allowed_ids: [workspace_id].into(),
+            allowed_slugs: Default::default(),
+            matched_claim_paths: vec!["groups".into()],
+        };
+        let sandbox = |status: &str, data_workspace_id: Uuid| -> EphemeralSandboxViewV1 {
+            let destroyed = status == "DESTROYED";
+            serde_json::from_value(json!({
+                "operation_id": Uuid::new_v4(),
+                "mission_id": Uuid::new_v4(),
+                "workflow": "lifecycle",
+                "profile": "readiness-probe",
+                "display_status": status,
+                "raw_state": "cancelled",
+                "generation": 1,
+                "policy_generation": 1,
+                "isolation": {
+                    "egress_blocked": true,
+                    "egress_policy": "deny-all",
+                    "zero_secret_c14_relay": true,
+                    "non_root_readonly_rootfs": true,
+                    "namespace": "synthetic",
+                    "cluster_id": "synthetic"
+                },
+                "residual_pods": u32::from(!destroyed),
+                "terminal": true,
+                "cleanup_confirmed": destroyed,
+                "resources_absent": destroyed,
+                "quota_held": !destroyed,
+                "created_at": 1,
+                "observed_at": 2,
+                "expires_at": 3,
+                "job_name": "sandbox",
+                "data_workspace_id": data_workspace_id
+            }))
+            .unwrap()
+        };
+        for (status, active) in [("DESTROYING", 1), ("DESTROYED", 0)] {
+            let mut response = EphemeralSandboxListResponseV1 {
+                schema_version: EPHEMERAL_SANDBOX_LIST_V1.into(),
+                enabled: true,
+                active_count: 2,
+                awaiting_approval_count: 0,
+                destroyed_count: 0,
+                residual_pods_total: 2,
+                items: vec![
+                    sandbox(status, workspace_id),
+                    sandbox("DESTROYING", Uuid::from_u128(2)),
+                ],
+            };
+
+            filter_sandboxes_for_workspaces(&mut response, &allowed);
+
+            assert_eq!(response.items.len(), 1);
+            assert_eq!(response.items[0].data_workspace_id, Some(workspace_id));
+            assert_eq!(
+                response.active_count, active,
+                "permitted sandbox is {status}"
+            );
+        }
+    }
 }

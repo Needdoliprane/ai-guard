@@ -1235,7 +1235,7 @@ fn install_until_with(
         || registry
             .sessions
             .values()
-            .filter(|session| session.proof.principal == principal)
+            .filter(|session| session.proof.principal == principal && session_fresh(session))
             .count()
             >= 64
     {

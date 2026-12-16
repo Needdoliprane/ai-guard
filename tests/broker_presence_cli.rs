@@ -50,7 +50,7 @@ use uuid::Uuid;
 const TENANT: &str = "tenant-broker-presence-cli";
 const ORG: &str = "org-broker-presence-cli";
 const IPC_TOKEN: &str = "broker-presence-cli-ipc-token-0000000000000000";
-const GUARD_ROLE: &str = "presence-guard";
+const GUARD_ROLE: &str = "g";
 const CLI_BIN: &str = env!("CARGO_BIN_EXE_agentsandbox");
 
 fn private_dir(path: &Path) {
@@ -582,9 +582,9 @@ impl OwnedControlHarness {
 
     fn create_owned_broker_registry(&self, index: usize) -> (PathBuf, PathBuf, PathBuf) {
         let broker = &self.brokers[index];
-        // Keep the full guardian socket path within Darwin’s sockaddr_un limit.
+        // Keep the full guardian socket path within Darwin & Linux RUNNER_TEMP sockaddr_un limits.
         let zone = self.root_path.join(format!("b{index}"));
-        let broker_root = zone.join("broker-state");
+        let broker_root = self.root_path.join(format!("r{index}"));
         let config_dir = zone.join("config");
         let source = zone.join("source");
         let export = zone.join("exports");
