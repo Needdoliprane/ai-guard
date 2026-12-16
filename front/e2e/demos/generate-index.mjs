@@ -288,9 +288,9 @@ function main() {
         ]
       : []),
     ...(existsSync(join(DEMO_ROOT, "showcase.html"))
-      ? ["- **Portail Studio Cinéma & Preuves Hors-Ligne v11 (Mandat 75)** : [showcase.html](./showcase.html) (lecteur 1080p + sous-titres WebVTT FR/EN, 5 Reels `xfade`, comparateur Avant/Après interactif, Storyboard Filmstrip cliquable, téléchargement preuves, lightbox clavier, vitesse `0.75×..2×`, matrice `F01..F40 × B1..B6` & sondes Quadruple-Oracle)"]
+      ? ["- **Portail Studio Cinéma & Preuves Hors-Ligne v11 (Mandat 76)** : [showcase.html](./showcase.html) (lecteur 1080p + sous-titres WebVTT FR/EN, 5 Reels `xfade`, comparateur Avant/Après interactif, Storyboard Filmstrip cliquable, téléchargement preuves, lightbox clavier, vitesse `0.75×..2×`, matrice `F01..F40 × B1..B6` & sondes Quadruple-Oracle)"]
       : []),
-    "- **9 Fichiers Maîtres & Audits (v3 `B1..B6` + M75)** : [gaps-audit.md](./gaps-audit.md) · [audit-closure-matrix.md](./audit-closure-matrix.md) · [functional-matrix.md](./functional-matrix.md) ([JSON](./functional-matrix.json)) · [buttons-coverage.md](./buttons-coverage.md) · [deployments-matrix.md](./deployments-matrix.md) · [resilience-report.md](./resilience-report.md) · [ux-friction-log.md](./ux-friction-log.md) · [visual-ux-audit.md](./visual-ux-audit.md)",
+    "- **9 Fichiers Maîtres & Audits (v3 `B1..B6` + M75/M76)** : [gaps-audit.md](./gaps-audit.md) · [audit-closure-matrix.md](./audit-closure-matrix.md) · [functional-matrix.md](./functional-matrix.md) ([JSON](./functional-matrix.json)) · [buttons-coverage.md](./buttons-coverage.md) · [deployments-matrix.md](./deployments-matrix.md) · [resilience-report.md](./resilience-report.md) · [ux-friction-log.md](./ux-friction-log.md) · [visual-ux-audit.md](./visual-ux-audit.md)",
     "",
     "---",
     "",

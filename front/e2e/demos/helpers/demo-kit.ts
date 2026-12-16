@@ -57,7 +57,7 @@ export interface DemoSessionHandle {
   oracle: TripleOracle;
   steps: DemoStepRecord[];
   pause: (ms?: number) => Promise<void>;
-  captureStep: (name: string, title: string, detail: string) => Promise<void>;
+  captureStep: (name: string, title: string, detail: string, targetPage?: Page) => Promise<void>;
   finish: (meta: {
     title: string;
     promise: string;
@@ -796,23 +796,32 @@ function createSessionHandle(args: {
     await args.page.waitForTimeout(ms);
   };
 
-  const captureStep = async (name: string, title: string, detail: string) => {
+  const captureStep = async (name: string, title: string, detail: string, targetPage?: Page) => {
     const idx = steps.length + 1;
     const prefix = String(idx).padStart(2, "0");
     const safeName = name.replace(/[^a-z0-9-]+/gi, "-").toLowerCase();
     const filename = `${prefix}-${safeName}.png`;
     const elapsedSec = Math.max(0, (Date.now() - args.recordedAtMs) / 1000);
-    await args.page.screenshot({ path: join(args.stepsDir, filename), fullPage: false });
+    await (targetPage ?? args.page).screenshot({ path: join(args.stepsDir, filename), fullPage: false });
     steps.push({ index: idx, filename, title, detail, elapsedSec });
   };
 
   const finish: DemoSessionHandle["finish"] = async (meta) => {
     await args.page.waitForTimeout(1500);
 
-    // Ensure crisp 1920x1080 thumbnail.png (prefer richest step screenshot, fallback to current 1920x1080 screen)
+    // Ensure crisp 1920x1080 thumbnail.png (prefer middle 1920x1080 step screenshot, fallback to current 1920x1080 screen)
     const thumbnailPath = join(args.outDir, "thumbnail.png");
+    const hdSteps = steps.filter((step) => {
+      const p = join(args.stepsDir, step.filename);
+      if (!existsSync(p)) return false;
+      const buf = readFileSync(p);
+      if (buf.length < 24) return false;
+      const width = (buf.readUInt16BE(16) << 16) + buf.readUInt16BE(18);
+      const height = (buf.readUInt16BE(20) << 16) + buf.readUInt16BE(22);
+      return width === 1920 && height === 1080;
+    });
     const flagshipStep =
-      steps.length >= 2 ? steps[Math.floor(steps.length / 2)] : steps[0];
+      hdSteps.length >= 2 ? hdSteps[Math.floor(hdSteps.length / 2)] : hdSteps[0];
     if (flagshipStep && existsSync(join(args.stepsDir, flagshipStep.filename))) {
       copyFileSync(join(args.stepsDir, flagshipStep.filename), thumbnailPath);
     } else {

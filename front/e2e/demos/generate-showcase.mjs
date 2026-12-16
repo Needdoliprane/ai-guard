@@ -550,7 +550,7 @@ function writeOfflineShowcaseHtml(demos, reels) {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ai-guard — Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v9 (Mandat 58)</title>
+<title>ai-guard — Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v11 (Mandat 76)</title>
 <style>
   :root {
     --bg: #090b10; --surface: #111520; --surface-2: #171d2c; --border: #252f44;
@@ -631,7 +631,7 @@ function writeOfflineShowcaseHtml(demos, reels) {
   <div class="brand">
     <span class="pill">OVPT · ai-guard</span>
     <div>
-      <h1 style="font-size:17px">Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v9 (Mandat 58)</h1>
+      <h1 style="font-size:17px">Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v11 (Mandat 76)</h1>
       <div class="muted" style="font-size:12px">100 % hors-ligne · 5 Reels xfade · Comparateur Avant/Après (${comparePairs.length} paires) · Storyboard · WebVTT FR/EN · B1..B6 · Zéro mock · Zéro secret · v0.0.1</div>
     </div>
   </div>
@@ -711,7 +711,7 @@ function writeOfflineShowcaseHtml(demos, reels) {
 
   <section class="card" id="matrix-section" style="overflow-x:auto">
     <div class="toolbar" style="margin-bottom:12px">
-      <h2 style="font-size:16px">Matrice Fonctionnelle 100 % Cas / Boutons / Branches (F01..F27 · B1..B6)</h2>
+      <h2 style="font-size:16px">Matrice Fonctionnelle 100 % Cas / Boutons / Branches (F01..F${String(matrix?.features?.length ?? 40).padStart(2, "0")} · B1..B6)</h2>
       <input id="matrix-search" type="search" placeholder="Filtrer la matrice (data_workspace_id, B6, affectation, Kill-Switch B vs D, SSRF, Ed25519, G10...)" />
     </div>
     <div id="matrix-table"></div>
@@ -1073,7 +1073,7 @@ function main() {
     badge: "MASTER REEL 37ch",
     title: "ai-guard — Master Product Showcase 2026 (37 Chapitres · Crossfade 1080p)",
     description:
-      "Bande-annonce complète des 35 capacités phares d’ai-guard : Boucle Complète M58 Vagues 1 à 5 (Panne d’audit live 503 fail-closed + exception révocation d’urgence Podman audit:unavailable + Top-Layer popover=manual UX-16/17, Relais http-relay isolé + matrice CONNECT/Authority/Witness + révocation Egress 2 sessions, Broker IPC + export workspace filtré + audit-retention/audit-backup + BUG-SIGKILL-03/04 & BUG-SEC-BACKUP-01, Checkpoints Ed25519 & macOS Seatbelt, Isolation bi-tenant Astérive vs Béryl + stress 9 vues 0×429, Matrice Chaos 32-threads M55 + BUG-SIGKILL-02, Qualification G06 MySQL 8.4 TLS/mTLS, Jev réel + SIGKILL + G10 100+1, Podman noyau + WCAG 9 vues, OIDC PKCE S256 + Deny-Wins, OpenAI Opt-In + Store15 tamper, Kill-Switch double proxy WS).",
+      "Bande-annonce complète des 37 capacités phares d’ai-guard : Boucle Complète M58 Vagues 1 à 5 (Panne d’audit live 503 fail-closed + exception révocation d’urgence Podman audit:unavailable + Top-Layer popover=manual UX-16/17, Relais http-relay isolé + matrice CONNECT/Authority/Witness + révocation Egress 2 sessions, Broker IPC + export workspace filtré + audit-retention/audit-backup + BUG-SIGKILL-03/04 & BUG-SEC-BACKUP-01, Checkpoints Ed25519 & macOS Seatbelt, Isolation bi-tenant Astérive vs Béryl + stress 9 vues 0×429, Matrice Chaos 32-threads M55 + BUG-SIGKILL-02, Qualification G06 MySQL 8.4 TLS/mTLS, Jev réel + SIGKILL + G10 100+1, Podman noyau + WCAG 9 vues, OIDC PKCE S256 + Deny-Wins, OpenAI Opt-In + Store15 tamper, Kill-Switch double proxy WS).",
     thumb: "53-m58-live-audit-outage-fail-closed-and-emergency-revocation-recovery/thumbnail.png",
     writeYoutubeDesc: true,
     segments: [
@@ -1199,7 +1199,7 @@ function main() {
   const reels = [master, dataWorkspacesReel, teaser, security, incidentArch].filter(Boolean);
   writeOfflineShowcaseHtml(demos, reels);
   console.log(
-    `[generate-showcase] PASS — showcase.html v9 (${demos.length} demos) + ` +
+    `[generate-showcase] PASS — showcase.html v11 (${demos.length} demos) + ` +
       reels.map((r) => `${r.filename} (${r.durationSec}s, ${r.sizeKb} Kio, ${r.chapters.length} ch)`).join(" + "),
   );
 }

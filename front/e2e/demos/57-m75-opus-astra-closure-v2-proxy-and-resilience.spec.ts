@@ -309,8 +309,13 @@ test.describe("Demo 57 (M75) — Clôture Opus 5.5 + Astra 6.3 : Proxy HMAC v2, 
           (v) => Number(v ?? 0) >= 3,
         );
 
-        // Reset workspace filter to All + Hard F5 reload confirming durable persistence!
+        // Reset workspace filter to All + wait for post-kill UI refresh before capturing!
         await page.getByTestId("pw-ws-filter-all").click();
+        await expect(page.getByTestId(`pw-row-${pwBId}`)).toContainText(/Révoqué/i, { timeout: 15_000 });
+        await expect(page.getByTestId(`pw-row-${pwDId}`)).toContainText("Actif", { timeout: 15_000 });
+        await expect(page.getByTestId("ephemeral-sandboxes-section")).toContainText(/Destruction vérifiée/i, {
+          timeout: 15_000,
+        });
         await demo.pause(1100);
         await demo.captureStep(
           "m75-57-03-rh-killed-rd-alive-post-killswitch",
@@ -407,6 +412,13 @@ test.describe("Demo 57 (M75) — Clôture Opus 5.5 + Astra 6.3 : Proxy HMAC v2, 
               return res.ephStatus === 403 && res.ksStatus === 403;
             },
           );
+          await expect(personalPage.locator(".ag-skeleton")).toHaveCount(0, { timeout: 10_000 });
+          await demo.captureStep(
+            "m75-57-05-personal-2nd-session-rbac-opus030-zero-403",
+            "2e Session Personnel vérifiée — OPUS-030 (403 serveur direct · 0 erreur UI)",
+            "L’utilisateur standard ne déclenche aucun 403 en UI et échoue en 403 serveur sur toute tentative directe.",
+            personalPage,
+          );
         } finally {
           await personalCtx.close();
         }
@@ -415,11 +427,6 @@ test.describe("Demo 57 (M75) — Clôture Opus 5.5 + Astra 6.3 : Proxy HMAC v2, 
         await expect(sessD.page.getByTestId("unleash-proxy-ws-status")).toHaveAttribute("data-state", "open");
 
         await demo.pause(1000);
-        await demo.captureStep(
-          "m75-57-05-personal-2nd-session-rbac-opus030-zero-403",
-          "2e Session Personnel vérifiée — OPUS-030 (403 serveur direct · 0 erreur UI)",
-          "L’utilisateur standard ne déclenche aucun 403 en UI et échoue en 403 serveur sur toute tentative directe.",
-        );
 
         await demo.finish({
           trimStartSeconds,
