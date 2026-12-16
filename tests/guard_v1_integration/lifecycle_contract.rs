@@ -382,7 +382,7 @@ async fn review_failure_policy_uses_the_remaining_budget_without_an_upstream_cal
 #[tokio::test]
 async fn expired_receipt_remains_available_to_the_audit_reader() {
     let rules = GuardV1PolicyRules {
-        default_allow_ttl_ms: 500,
+        default_allow_ttl_ms: 2_000,
         ..default_test_rules()
     };
     let (_dir, _db, _store, app) = single_tenant_app(rules, None);

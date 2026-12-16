@@ -1179,8 +1179,10 @@ async fn claim_warm_pool_pod(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
-    let binding: AttemptBindingV1 =
+    let header_dws = extract_optional_data_workspace_header(&headers)?;
+    let mut binding: AttemptBindingV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    binding.data_workspace_id = merge_data_workspace_scope(binding.data_workspace_id, header_dws)?;
     let ks = Arc::clone(state.kill_switch());
     let receipt = tokio::task::spawn_blocking(move || {
         service.warm_pool_claim(&identity, installation_id, binding, &ks)
@@ -1197,7 +1199,11 @@ async fn claim_warm_pool_pod(
         Some(receipt.pod_uid.as_str()),
         Some(&receipt.binding.attempt_id.to_string()),
     );
-    Ok((StatusCode::OK, Json(receipt)).into_response())
+    let tenant_id = receipt.binding.tenant_id;
+    let dws_id = receipt.binding.data_workspace_id;
+    let mut resp = (StatusCode::OK, Json(receipt)).into_response();
+    attach_aifm_log_meta(&mut resp, tenant_id, dws_id);
+    Ok(resp)
 }
 
 async fn terminate_warm_pool_pod(

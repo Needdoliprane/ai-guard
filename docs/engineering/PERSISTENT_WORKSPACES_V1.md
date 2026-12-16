@@ -133,9 +133,9 @@ When the browser sends several `__Secure-aiguard_ws_ui` cookies, for example one
 
 Quand le navigateur envoie plusieurs cookies `__Secure-aiguard_ws_ui`, par exemple un cookie posé par une origine sœur avec un `Path` plus long ou un `Domain` parent (envoyé en premier), la passerelle valide les 32 premières valeurs non vides et retient la première session valide pour cet espace. Sinon, elle renvoie le refus de la première valeur. Au-delà de 32 cookies posés, l'accès reste refusé : un domaine enregistrable distinct des autres services pour `ui_proxy_origin` reste la parade de fond.
 
-Each accepted UI request (ticket exchange, HTTP request, SSE opening or WebSocket upgrade) advances the workspace `last_active_at`, at most once per minute, or once per `idle_sleep_secs / 2` seconds when that is shorter. A refused request does not. AIFM compares this value with `idle_sleep_secs` before an automatic pause. An open stream without new requests does not advance it.
+Each accepted UI request (ticket exchange, HTTP request, SSE opening or WebSocket upgrade) and active WebSocket/SSE application traffic (text/binary frames or non-empty SSE chunks, throttled to at most once per minute or `idle_sleep_secs / 2`, OPUS-035) advances the workspace `last_active_at`. A refused request or an idle open stream carrying zero traffic does not advance it. AIFM compares this value with `idle_sleep_secs` before an automatic pause.
 
-Chaque requête UI acceptée (échange de ticket, requête HTTP, ouverture SSE ou upgrade WebSocket) avance `last_active_at` de l’espace, au plus une fois par minute, ou toutes les `idle_sleep_secs / 2` secondes si c’est plus court. Une requête refusée ne l’avance pas. AIFM compare cette valeur à `idle_sleep_secs` avant une mise en veille automatique. Un flux ouvert sans nouvelle requête ne l’avance pas.
+Chaque requête UI acceptée (échange de ticket, requête HTTP, ouverture SSE ou upgrade WebSocket) ainsi que le trafic applicatif actif sur un flux WebSocket ou SSE (trames texte/binaires ou morceaux SSE non vides, limité à au plus une fois par minute ou `idle_sleep_secs / 2`, OPUS-035) avance `last_active_at` de l’espace. Une requête refusée ou un flux ouvert inactif sans trafic ne l’avance pas. AIFM compare cette valeur à `idle_sleep_secs` avant une mise en veille automatique.
 
 The ticket exchange, the trailing-slash redirect and every relayed HTTP or SSE response carry `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and a CSP set by the gateway, which replaces the `unleash-web` one. This CSP is no weaker than the `unleash-web` one: `connect-src 'self'` (same-origin WebSocket and SSE only), `style-src 'self'` plus the hash of React Aria's static `usePress` style, without `'unsafe-inline'`, `img-src 'self' data:`, `font-src 'self'`, `frame-ancestors 'none'`.
 
@@ -165,6 +165,8 @@ Where `key` is the 32-byte key mounted read-only (`0400`) at `/run/secrets/ui-pr
   || ts_unix
 ```
 
+For a workspace linked to a business workspace, AI-Guard also injects `x-aiguard-data-workspace-id`. The canonical message uses the domain `aiguard.ui_proxy.identity.v2\0` and appends `\n` followed by the canonical data workspace UUID after `ts_unix`. Unlinked workspaces use the v1 message above.
+
 `unleash-web` MUST verify `x-aiguard-auth-sig` in constant time, reject timestamps older than ±60 s, and attribute all actions to `(x-aiguard-tenant-id, x-aiguard-owner-principal)`.
 
 ### 3.3 Environment Injected Into Confined Worker (Zero-Secret)
@@ -176,9 +178,10 @@ Where `key` is the 32-byte key mounted read-only (`0400`) at `/run/secrets/ui-pr
 ## 4. Dashboard Human Control Routes
 
 - `GET /api/v1/human/persistent-workspaces` — returns workspaces scoped to the authenticated human's tenant (filtered to `owner_principal_id` in personal mode; full tenant in `Administration` mode; empty list when Mode 2 is inactive).
+  - **Canonical `owner_principal_id` contract (`OPUS-121`)**: in personal mode, AI-Guard compares the stored `owner_principal_id` byte-for-byte against `local:{installation_id}:{account_id}` for local human accounts or `oidc:{hex(sha256(issuer)[..16])}:{hex(sha256(subject)[..16])}` for OIDC humans (70 ASCII chars; trailing slashes on `issuer` produce a distinct hash). Machine callers (e.g. AIFM) wishing personal-mode owners to see and control their own workspaces MUST submit this exact canonical identifier and share the same trusted OIDC issuer; under isolated product realms, operators manage workspaces through AIFM or an AI-Guard `Administration` context.
 - `POST /api/v1/human/persistent-workspaces/{workspace_id}/pause` — pauses a running workspace (requires `StopSession`; an `Administration` context extends it to every workspace of the tenant; re-verifies active context before mutating).
 - `POST /api/v1/human/persistent-workspaces/{workspace_id}/kill` — activates live Kill-Switch (revokes UI sessions/WebSockets and destroys container/Pod). Same authorization as pause.
-- `POST /api/v1/human/data-workspaces/{data_workspace_id}/kill-switch` — activates a live Kill-Switch scoped to one business/data workspace `(tenant_id, data_workspace_id)` (`ovpt.workspaces.v1`), immediately revoking its persistent ateliers, WebSockets/SSE, and ephemeral runs without affecting sibling workspaces of the same tenant. Requires `StopSession` in every mode.
+- `POST /api/v1/human/data-workspaces/{data_workspace_id}/kill-switch` — activates a live Kill-Switch scoped to one business/data workspace `(tenant_id, data_workspace_id)` (`ovpt.workspaces.v1`), immediately revoking its persistent ateliers, WebSockets/SSE, and ephemeral runs without affecting sibling workspaces of the same tenant. Requires an `Administration` context holding `StopSession` (and workspace authorization when OIDC-scoped, OPUS-030).
 
 The dashboard confirms an emergency stop only when the receipt identifies the requested workspace, reports `KILLED` and matches the volume removal choice. A conflicting receipt leaves the outcome unconfirmed.
 

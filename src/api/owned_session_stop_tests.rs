@@ -865,6 +865,7 @@ async fn opus_030_ownerless_stops_require_stop_session_at_tenant_scope() -> anyh
         ("settler", settler, admin, &workspace_kill, denied),
         ("settler", settler, admin, &data_workspace_kill, denied),
         ("stopper", stopper, personal, &sandbox_kill, denied),
+        ("stopper", stopper, personal, &data_workspace_kill, denied),
         ("operator", operator, admin, &sandbox_kill, admitted),
         ("operator", operator, admin, &workspace_kill, admitted),
         ("operator", operator, admin, &data_workspace_kill, admitted),
@@ -883,5 +884,38 @@ async fn opus_030_ownerless_stops_require_stop_session_at_tenant_scope() -> anyh
         assert_eq!(actual, status, "{name} {mode} {path}: {body}");
         assert_eq!(body["error"]["code"], code, "{name} {mode} {path}: {body}");
     }
+    // OPUS-030: listing tenant-wide ephemeral sandboxes requires Administration + ReadTenantMetadata.
+    let personal_ctx = offered_context(&human, stopper, TENANT_A, personal).await;
+    let (personal_status, personal_body) = call(
+        &human,
+        "GET",
+        "/api/v1/human/ephemeral-sandboxes",
+        &stopper.bearer,
+        Some(&personal_ctx),
+        None,
+    )
+    .await;
+    assert_eq!(
+        personal_status,
+        StatusCode::FORBIDDEN,
+        "personal context must not list tenant ephemeral sandboxes: {personal_body}"
+    );
+    assert_eq!(personal_body["error"]["code"], "permission_denied");
+
+    let admin_ctx = offered_context(&human, operator, TENANT_A, admin).await;
+    let (admin_status, admin_body) = call(
+        &human,
+        "GET",
+        "/api/v1/human/ephemeral-sandboxes",
+        &operator.bearer,
+        Some(&admin_ctx),
+        None,
+    )
+    .await;
+    assert_eq!(
+        admin_status,
+        StatusCode::OK,
+        "Administration context with ReadTenantMetadata must list ephemeral sandboxes: {admin_body}"
+    );
     Ok(())
 }

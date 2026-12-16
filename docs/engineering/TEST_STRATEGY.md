@@ -22,6 +22,8 @@ le libtest dont l’empreinte a été vérifiée et conserver son binaire compag
 `agentsandbox` au chemin utilisé à la compilation.
 [Borne IPC](../../src/broker/local_ipc.rs) · [Fixture Full3](../../tests/support/broker_relay_full3.rs) · [Fixture Handoff](../../tests/support/broker_relay_handoff.rs)
 
+Les jobs Rust de `ci`, `lane-check` et `lot-verify` allouent leur `TMPDIR` privé sous `RUNNER_TEMP`. Pour le chemin de socket du banc de présence du broker, le suffixe sous la racine du runner occupe 67 octets. Vérifier que la racine canonique du runner tient dans les 36 octets disponibles pour respecter la limite du broker de 103 octets.
+
 ## 17 novembre — sélection D7 et portée des sources
 
 Le [relevé D7 EN/FR](evidence/2026-11-17/d7-native-stop-owners/README.fr.md) et son JSON donnent 16 FQN lib réellement réussis sur le gel `6c5554cd…` / commit `6a32771`, après reproduction du défaut de révision vide sur R4. Les 15 cas alors non exécutés ont été lancés sur R5 avec le cas corrigé ; les quatre PASS R4, dont l’ancien V1 explicitement invoqué, restent attachés à R4. Check toutes cibles, build libtest et Clippy toutes cibles RC0 non strict vérifiés ; 561 émissions d’avertissement, gate stricte ouverte. Les listes contiennent 1 772 tests **dont** 24 ignorés ; ces 24 ne s’ajoutent pas au total et aucun n’est compté PASS par défaut.

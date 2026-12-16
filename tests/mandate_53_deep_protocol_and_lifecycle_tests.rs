@@ -593,6 +593,7 @@ fn m53_warm_pool_16_thread_concurrent_claim_never_double_binds_any_pod_uid() {
                 attempt_id: Uuid::new_v4(),
                 generation: 1,
                 mission_kind: CloudMissionKindV1::WorkflowRun,
+                data_workspace_id: None,
             };
             mgr.claim_virgin_pod(binding, 1_990, 2_000)
                 .ok()
@@ -949,6 +950,7 @@ fn m53_warm_pool_durable_sqlite_cold_restart_forbids_pod_uid_reuse() {
                     attempt_id: Uuid::new_v4(),
                     generation: 1,
                     mission_kind: CloudMissionKindV1::WorkflowRun,
+                    data_workspace_id: None,
                 },
                 1_990,
                 2_000,

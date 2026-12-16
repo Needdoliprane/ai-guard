@@ -86,6 +86,8 @@ jobs:
     # this protected `main`/`v*`-only release publish job runs on `ubuntu-24.04` (invariant #2).
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      LOCAL_SCAN_IMAGE: ai-guard-control-scan:${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Check out revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -197,14 +199,15 @@ jobs:
             printf 'dockerhub_enabled=%s\n' "$dockerhub_enabled"
           } >>"$GITHUB_OUTPUT"
 
-      - name: Isolate DOCKER_CONFIG per run
+      - name: Allocate private Docker client config
         run: |
           set -euo pipefail
-          mkdir -p -m 0700 "$RUNNER_TEMP/.docker"
+          docker_config=$(mktemp -d "${RUNNER_TEMP:?}/docker.XXXXXX")
+          chmod 0700 "$docker_config"
           if [[ -d "${HOME}/.docker/cli-plugins" ]]; then
-            ln -s "${HOME}/.docker/cli-plugins" "$RUNNER_TEMP/.docker/cli-plugins"
+            ln -s "${HOME}/.docker/cli-plugins" "$docker_config/cli-plugins"
           fi
-          printf '%s\n' "DOCKER_CONFIG=$RUNNER_TEMP/.docker" >>"$GITHUB_ENV"
+          printf 'DOCKER_CONFIG=%s\n' "$docker_config" >>"$GITHUB_ENV"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -238,12 +241,11 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}
             org.opencontainers.image.licenses=Apache-2.0
-          tags: ${{ steps.meta.outputs.image_ref }}
+          tags: ${{ env.LOCAL_SCAN_IMAGE }}
 
       - name: Pre-publish CVE gate (Docker Scout in isolated config when Hub creds set, Trivy fail-closed otherwise)
         id: cve_gate
         env:
-          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           DOCKER_SCOUT_HUB_USER: ${{ secrets.DOCKER_SCOUT_HUB_USER }}
@@ -290,7 +292,7 @@ jobs:
                 --only-severity critical,high \
                 --only-fixed \
                 --exit-code \
-                "local://${IMAGE_REF}"
+                "local://${LOCAL_SCAN_IMAGE}"
             printf 'cve_scanner=docker-scout\n' >>"$GITHUB_OUTPUT"
           else
             echo "Docker Scout Hub credentials not configured; running fail-closed Trivy CVE gate before GHCR publish (Docker Hub publish remains skipped)."
@@ -309,7 +311,7 @@ jobs:
               --severity CRITICAL,HIGH \
               --ignore-unfixed \
               --exit-code 1 \
-              "${IMAGE_REF}"
+              "${LOCAL_SCAN_IMAGE}"
             printf 'cve_scanner=trivy\n' >>"$GITHUB_OUTPUT"
           fi
 
@@ -368,7 +370,7 @@ jobs:
         run: |
           set -euo pipefail
           test -n "${INDEX_DIGEST}"
-          scanned_image_id=$(docker image inspect --format '{{.Id}}' "${IMAGE_REF}")
+          scanned_image_id=$(docker image inspect --format '{{.Id}}' "${LOCAL_SCAN_IMAGE}")
           repo_digest="${IMAGE_REPO}@${INDEX_DIGEST}"
           expected_builder="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}"
           expected_source="https://github.com/${GITHUB_REPOSITORY}"
@@ -562,8 +564,8 @@ jobs:
           scout_cfg=$(mktemp -d "$RUNNER_TEMP/docker-scout-post-cfg.XXXXXX")
           chmod 0700 "$anon_cfg" "$scout_cfg"
           trap 'rm -rf "$anon_cfg" "$scout_cfg"' EXIT
-          if [[ -d "${HOME}/.docker/cli-plugins" ]]; then
-            ln -s "${HOME}/.docker/cli-plugins" "$anon_cfg/cli-plugins"
+          if [[ -d "$DOCKER_CONFIG/cli-plugins" ]]; then
+            ln -s "$DOCKER_CONFIG/cli-plugins" "$anon_cfg/cli-plugins"
           fi
 
           # CDX-GUARD-015: Run the Docker Scout registry CVE gate on the verified GHCR
@@ -571,7 +573,7 @@ jobs:
           scout_user="${DOCKER_SCOUT_HUB_USER:-$DOCKERHUB_USERNAME}"
           scout_token="${DOCKER_SCOUT_HUB_PASSWORD:-$DOCKERHUB_TOKEN}"
           ln -s "$RUNNER_TEMP/scout-cli-plugins" "$scout_cfg/cli-plugins"
-          cp "${DOCKER_CONFIG:-${HOME}/.docker}/config.json" "$scout_cfg/config.json" 2>/dev/null || true
+          cp "$DOCKER_CONFIG/config.json" "$scout_cfg/config.json" 2>/dev/null || true
           chmod 0600 "$scout_cfg/config.json" 2>/dev/null || true
           export TMPDIR="$RUNNER_TEMP/docker-scout-tmp"
           export DOCKER_SCOUT_CACHE_DIR="$RUNNER_TEMP/docker-scout-cache"
@@ -648,6 +650,9 @@ jobs:
           path: ${{ runner.temp }}/receipt/ghcr-control-amd64.txt
           retention-days: 14
 
-      - name: Remove local scan image
-        if: always() && steps.meta.outputs.image_ref != ''
-        run: docker image rm -f "${{ steps.meta.outputs.image_ref }}" >/dev/null 2>&1 || true
+      - name: Remove local CVE scan image
+        if: always()
+        run: |
+          if docker image inspect "${LOCAL_SCAN_IMAGE}" >/dev/null 2>&1; then
+            docker image rm -- "${LOCAL_SCAN_IMAGE}"
+          fi

@@ -1207,6 +1207,7 @@ fn m55_warm_pool_32_thread_quota_ceiling_and_tombstone_cold_restart_chaos() {
                 attempt_id: Uuid::new_v4(),
                 generation: 1,
                 mission_kind: CloudMissionKindV1::WorkflowRun,
+                data_workspace_id: None,
             };
             mgr_c.claim_virgin_pod(binding, 1_990, 2_000).ok().map(|r| {
                 win_c.fetch_add(1, Ordering::SeqCst);

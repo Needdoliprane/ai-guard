@@ -630,6 +630,21 @@ function main() {
       oracles: ["Demo 56 1080p", "UX-18 + UX-19 (RED->GREEN)", "Store15 > 105 events pagination + 2 Sessions + Computed CSS OVPT §0", "60/60 ffprobe + 0 secret"],
       status: "PASS",
     },
+    {
+      id: "F40",
+      feature: "M75 Clôture Croisée Audits Claude Opus 5.5 (`OPUS-001..203`) + Codex Astra 6.3 (`ASTRA-001..200`, 15 commits + Groupe 3) & Campagne 1080p Intégrale",
+      zero_cheat: true,
+      branches: {
+        B1_nominal: "57-m75-opus-astra-closure-v2-proxy-and-resilience (`ASTRA-075` HMAC v2 canonique, `OPUS-035` activité WS, `OPUS-036` stockage exact `SUM(size_bytes)` → `0`, `ASTRA-130` audit `data_workspace_id`, F5 + 2e session)",
+        B2_edit_delete: "`ASTRA-006` warm-pool `data_workspace_id` + kill-switch scopé B sans toucher D ; `ASTRA-008` phase `MissionCreatePhaseV1` transactionnelle `BEGIN IMMEDIATE` (quota conservé en CREATE `InFlight` et repris après redémarrage)",
+        B3_validation_unicode: "`OPUS-032` durcissement fail-closed `NetworkPolicy` (rejet `ipBlock` public & sélecteurs malformés) ; `ASTRA-177` `REQUEST_TIMEOUT` dans le schéma fermé ; `ASTRA-179` silence `stderr` tar checkpoint",
+        B4_rbac_isolation: "`OPUS-030` garde serveur `Administration + ReadTenantMetadata` (`GET /ephemeral-sandboxes`) et `Administration + StopSession` (`POST /data-workspaces/{id}/kill-switch`) + garde UI `SessionsView` (0 erreur 403 en mode Personnel) ; `OPUS-029` allowlist 6 routes Mode 2 ; `OPUS-121` vecteur `owner_principal_id` ; `OPUS-179` filtre `session_fresh`",
+        B5_resilience: "`ASTRA-121` contrôle monotone du `Lease` avant chaque `POST`/`DELETE` de Pod (contre-exemple horloge contrôlée A=0/B=1) ; `ASTRA-125` déduplication d'occupation `--state-dir` à la réouverture (préservant M56) ; `ASTRA-122/123/124/126/127` SIGTERM, probe 120 s, 404 post-DELETE, NDJSON",
+        B6_workspaces_hybrides: "`docs/audit-closure-matrix.md` + `audit-closure-matrix.md` synchronisés (`40` entrées Opus 5.5 + `30` entrées Astra 6.3, exclusion documentaire `ASTRA-009/010` préservée) + `61/61` vidéos 1080p fraîches sur le SHA final",
+      },
+      oracles: ["Demo 57 1080p", "astra_group3_blocking_plans (5/5) + astra_12* (8/8) + astra_m69_repatriated_contracts (4/4)", "OPUS-029/030/032/035/036/113/114/121/164/179 RED->GREEN", "61/61 ffprobe + 0 secret"],
+      status: "PASS",
+    },
   ];
 
   const matrixJson = {

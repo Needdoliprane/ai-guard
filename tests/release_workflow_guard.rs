@@ -1129,11 +1129,11 @@ fn publish_oci_control_isolates_docker_scout_cache_and_docker_config_per_run() {
         );
     }
 
-    // CI NAS multi-runner invariant (#8): isolate DOCKER_CONFIG per run under
-    // $RUNNER_TEMP before docker/login-action so Docker Hub OAT credentials never
-    // leak into persistent $HOME/.docker/config.json across runs.
+    // CI NAS multi-runner invariant (#8) & ASTRA-118/119: allocate private DOCKER_CONFIG
+    // per run under $RUNNER_TEMP before Buildx/login consumers, and remove attempt-scoped
+    // LOCAL_SCAN_IMAGE with if: always().
     let isolate_pos = wf
-        .find("DOCKER_CONFIG=$RUNNER_TEMP/.docker")
+        .find("printf 'DOCKER_CONFIG=%s\\n' \"$docker_config\" >>\"$GITHUB_ENV\"")
         .expect("per-run DOCKER_CONFIG isolation via GITHUB_ENV");
     let login_pos = wf
         .find("uses: docker/login-action@")
@@ -1143,8 +1143,8 @@ fn publish_oci_control_isolates_docker_scout_cache_and_docker_config_per_run() {
         "DOCKER_CONFIG isolation must run before docker/login-action"
     );
     assert!(
-        wf.contains("docker image rm -f \"${{ steps.meta.outputs.image_ref }}\""),
-        "publish-control-amd64 must clean up local scan image with if: always()"
+        wf.contains("docker image rm -- \"${LOCAL_SCAN_IMAGE}\""),
+        "publish-control-amd64 must clean up attempt-scoped local scan image with if: always()"
     );
 
     // CDX-GUARD-015 requires `push-by-digest=true` (untagged candidate verified

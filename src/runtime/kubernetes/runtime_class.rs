@@ -456,7 +456,7 @@ fn cidr_is_private_cluster_range(raw: &str) -> bool {
     })
 }
 
-fn network_policy_has_public_ip_block(egress: Option<&Value>) -> bool {
+pub(crate) fn network_policy_has_public_ip_block(egress: Option<&Value>) -> bool {
     let rules = egress
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
