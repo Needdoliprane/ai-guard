@@ -16,6 +16,7 @@ pub(crate) mod policy;
 pub mod protocol;
 pub mod proxy_env;
 mod types;
+pub mod web_mediator;
 
 pub use browser_profile::{
     BROWSER_EGRESS_PROFILE_SCHEMA_V1, BrowserEgressAuditRecordV1, BrowserEgressDecisionV1,
