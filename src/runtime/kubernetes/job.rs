@@ -84,9 +84,9 @@ pub enum MissionResourceProfileV1 {
     WorkerV2J05,
     /// Canonical `worker-missions.v2` web research profile (`web_research` /
     /// `unleash-browser`): mandatory gVisor/Kata + default-deny egress except
-    /// pinned mTLS AIFM C12; web egress refused until an off-pod mediator is
-    /// wired (OPUS-031) + projected token & mTLS identity mounted read-only in
-    /// the main `worker` container.
+    /// pinned mTLS AIFM C12 and off-pod web-egress mediator (`POST /egress/mediated-connect`,
+    /// ≤ 30s live revocation latency; refused fail-closed when mediator is unconfigured)
+    /// + projected tokens & mTLS identity mounted read-only in the main `worker` container.
     WorkerV2Web,
 }
 
@@ -305,6 +305,36 @@ fn canonical_isolated_mount_path(path: &str) -> Option<&str> {
     Some(normalized)
 }
 
+fn valid_web_egress_proxy_url(raw: &str) -> bool {
+    let Some(rest) = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    if rest.contains('/') || rest.contains('@') || rest.contains('?') || rest.contains('#') {
+        return false;
+    }
+    let Some((host, port_str)) = rest.rsplit_once(':') else {
+        return false;
+    };
+    let Ok(port) = port_str.parse::<u16>() else {
+        return false;
+    };
+    !host.is_empty()
+        && host.len() <= 253
+        && port > 0
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+}
+
+fn extract_c12_host(c12_base_url: &str) -> Option<&str> {
+    let rest = c12_base_url.strip_prefix("https://")?;
+    let host = rest.split(':').next()?;
+    (!host.is_empty()).then_some(host)
+}
+
 fn mount_paths_overlap(a: &str, b: &str) -> bool {
     a == b
         || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
@@ -458,6 +488,9 @@ pub struct JobLaunchSpec {
     pub data_workspace_slug: Option<String>,
     /// OPUS-027 : obligatoire pour `worker-v2*`, interdit ailleurs.
     pub worker_launch: Option<WorkerLaunchContextV1>,
+    /// OPUS-031 (G3): off-pod web-egress mediator proxy URL (`http(s)://host:port`),
+    /// required exclusively on `WorkerV2Web` and forbidden on all other profiles.
+    pub web_egress_proxy_url: Option<String>,
 }
 
 impl JobLaunchSpec {
@@ -596,6 +629,30 @@ impl JobLaunchSpec {
                     "worker-v2 profile requires a worker launch context (C12 origin, policy digest)"
                         .into(),
                 ));
+            }
+            (None, false) => {}
+        }
+        match (
+            &self.web_egress_proxy_url,
+            self.profile == MissionResourceProfileV1::WorkerV2Web,
+        ) {
+            (Some(_), false) => {
+                return Err(KubernetesJobError::InvalidSpec(
+                    "profile does not allow web_egress_proxy_url".into(),
+                ));
+            }
+            (None, true) => {
+                return Err(KubernetesJobError::InvalidSpec(
+                    "worker-v2-web requires web_egress_proxy_url".into(),
+                ));
+            }
+            (Some(raw), true) => {
+                let valid = valid_web_egress_proxy_url(raw);
+                if !valid {
+                    return Err(KubernetesJobError::InvalidSpec(
+                        "invalid web_egress_proxy_url".into(),
+                    ));
+                }
             }
             (None, false) => {}
         }
@@ -845,6 +902,46 @@ impl JobLaunchSpec {
                     "value": launch.policy_digest
                 }));
             }
+        }
+
+        // OPUS-031 (G3 / D3 / D7): inject HTTPS_PROXY / HTTP_PROXY / NO_PROXY and dedicated
+        // projected token (audience `ai-guard-web-egress`) strictly on `worker-v2-web`.
+        if self.profile == MissionResourceProfileV1::WorkerV2Web
+            && let Some(proxy_url) = &self.web_egress_proxy_url
+        {
+            volumes.push(json!({
+                "name": "web-egress-token",
+                "projected": {
+                    "defaultMode": 256,
+                    "sources": [{
+                        "serviceAccountToken": {
+                            "audience": "ai-guard-web-egress",
+                            "expirationSeconds": 600,
+                            "path": "token"
+                        }
+                    }]
+                }
+            }));
+            worker_mounts.push(json!({
+                "name": "web-egress-token",
+                "mountPath": "/run/aifm/web-egress",
+                "readOnly": true
+            }));
+            let c12_host = self
+                .worker_launch
+                .as_ref()
+                .and_then(|l| extract_c12_host(&l.c12_base_url));
+            let no_proxy = match c12_host {
+                Some(h) => format!("{h},localhost,127.0.0.1,::1"),
+                None => "localhost,127.0.0.1,::1".to_owned(),
+            };
+            mission_env_items.push(json!({ "name": "HTTPS_PROXY", "value": proxy_url }));
+            mission_env_items.push(json!({ "name": "HTTP_PROXY", "value": proxy_url }));
+            mission_env_items.push(json!({ "name": "NO_PROXY", "value": no_proxy }));
+            mission_env_items.push(json!({
+                "name": "AIGUARD_WEB_EGRESS_TOKEN_PATH",
+                "value": "/run/aifm/web-egress/token"
+            }));
         }
 
         let mission_env = Value::Array(mission_env_items);
@@ -1635,6 +1732,7 @@ mod tests {
             data_workspace_id: None,
             data_workspace_slug: None,
             worker_launch: None,
+            web_egress_proxy_url: None,
         };
         let manifest = base_spec.render_job_manifest().unwrap();
         let pod_spec = &manifest["spec"]["template"]["spec"];
@@ -1793,6 +1891,7 @@ mod tests {
                 checkpoint_generation: 1,
             }),
             worker_launch: None,
+            web_egress_proxy_url: None,
         };
 
         let manifest = spec.render_job_manifest().expect("valid resume manifest");
@@ -1920,6 +2019,9 @@ mod tests {
                     8446,
                     &format!("sha256:{}", "a".repeat(64)),
                 )),
+                web_egress_proxy_url: (profile == MissionResourceProfileV1::WorkerV2Web).then(|| {
+                    "http://ai-guard-web-egress.ai-guard.svc.cluster.local:3128".to_owned()
+                }),
             };
 
             let manifest = spec
@@ -2178,6 +2280,7 @@ mod tests {
                 data_workspace_id: None,
                 data_workspace_slug: None,
                 worker_launch: None,
+                web_egress_proxy_url: None,
             };
             assert!(matches!(
                 bad_spec.render_job_manifest(),
@@ -2230,6 +2333,7 @@ mod tests {
                 8446,
                 &format!("sha256:{}", "a".repeat(64)),
             )),
+            web_egress_proxy_url: None,
         }
     }
 
@@ -2337,5 +2441,63 @@ mod tests {
             j05.render_job_manifest(),
             Err(KubernetesJobError::InvalidSpec(_))
         ));
+    }
+
+    #[test]
+    fn opus_031_g3_worker_v2_web_injects_proxy_env_and_refuses_missing_mediator_url() {
+        let mut spec = opus_027_worker_v2_spec(false);
+        // WorkerV2 MUST NOT render HTTPS_PROXY/HTTP_PROXY/NO_PROXY.
+        let c12_manifest = spec.render_job_manifest().expect("worker-v2 valid");
+        let c12_env = c12_manifest["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap();
+        assert!(!c12_env.iter().any(|e| e["name"] == "HTTPS_PROXY"));
+
+        // WorkerV2 with a proxy URL MUST be rejected.
+        let mut bad_c12 = spec.clone();
+        bad_c12.web_egress_proxy_url =
+            Some("http://ai-guard-web-egress.ai-guard.svc.cluster.local:3128".into());
+        assert!(matches!(
+            bad_c12.validate(),
+            Err(KubernetesJobError::InvalidSpec(_))
+        ));
+
+        // WorkerV2Web WITHOUT web_egress_proxy_url MUST fail validate().
+        spec.profile = MissionResourceProfileV1::WorkerV2Web;
+        assert!(matches!(
+            spec.validate(),
+            Err(KubernetesJobError::InvalidSpec(_))
+        ));
+
+        // WorkerV2Web WITH web_egress_proxy_url renders HTTPS_PROXY, HTTP_PROXY, NO_PROXY (C12 host),
+        // and dedicated projected token audience `ai-guard-web-egress`.
+        spec.web_egress_proxy_url =
+            Some("http://ai-guard-web-egress.ai-guard.svc.cluster.local:3128".into());
+        let web_manifest = spec.render_job_manifest().expect("worker-v2-web valid");
+        let pod_spec = &web_manifest["spec"]["template"]["spec"];
+        let web_env = pod_spec["containers"][0]["env"].as_array().unwrap();
+        assert!(web_env.iter().any(|e| {
+            e["name"] == "HTTPS_PROXY"
+                && e["value"] == "http://ai-guard-web-egress.ai-guard.svc.cluster.local:3128"
+        }));
+        assert!(web_env.iter().any(|e| {
+            e["name"] == "HTTP_PROXY"
+                && e["value"] == "http://ai-guard-web-egress.ai-guard.svc.cluster.local:3128"
+        }));
+        assert!(web_env.iter().any(|e| {
+            e["name"] == "NO_PROXY"
+                && e["value"]
+                    .as_str()
+                    .is_some_and(|v| v.contains("c12-orchestrator.ovpt-aifm.svc.cluster.local"))
+        }));
+        assert!(web_env.iter().any(|e| {
+            e["name"] == "AIGUARD_WEB_EGRESS_TOKEN_PATH"
+                && e["value"] == "/run/aifm/web-egress/token"
+        }));
+        assert!(pod_spec["volumes"].as_array().unwrap().iter().any(|v| {
+            v["name"] == "web-egress-token"
+                && v["projected"]["sources"][0]["serviceAccountToken"]["audience"]
+                    == "ai-guard-web-egress"
+        }));
     }
 }

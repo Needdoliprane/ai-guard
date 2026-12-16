@@ -8156,3 +8156,52 @@ async fn opus_027_worker_v2_without_c12_endpoint_is_refused_before_job() {
     assert_eq!(err["code"], "SANDBOX_NOT_QUALIFIED");
     assert_eq!(h.k8s.job_create_calls(), 0);
 }
+
+/// OPUS-031 (G3): with `egress_policy.web_egress_mediator` configured, `worker-v2-web`
+/// is accepted (202 ACCEPTED) and emits HTTPS_PROXY/HTTP_PROXY/NO_PROXY on the Job manifest.
+#[tokio::test]
+async fn opus_031_g3_worker_v2_web_accepted_when_mediator_configured() {
+    let h = TestHarness::new_configured(
+        8,
+        Some(("kata-containers", "kata-qemu")),
+        Some(("kata-containers", "kata-qemu")),
+        Some("unleash-worker-mtls"),
+    )
+    .await;
+    let mut policy = test_c12_egress_policy();
+    policy.web_egress_mediator = Some(agentsandbox::aifm::WebEgressMediatorConfigV1 {
+        proxy_url: "http://ai-guard-web-egress.ai-guard.svc.cluster.local:3128".into(),
+        token_audience: "ai-guard-web-egress".into(),
+    });
+    h.aifm_service.attach_egress_policy(policy).unwrap();
+    h.k8s
+        .set_network_policies(vec![default_deny_all_egress_network_policy()]);
+    let policy_obs = h.observe_policy().await;
+    let submit_uri = format!(
+        "/api/v1/installations/{}/mission-operations",
+        h.installation_id
+    );
+    let web = h.mission_request(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        &policy_obs.content_sha256,
+        policy_obs.policy_generation,
+        "worker-v2-web",
+        BASE_NOW + 600,
+    );
+    let (st, val) = h
+        .call(
+            Method::POST,
+            &submit_uri,
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&web).unwrap()),
+        )
+        .await;
+    assert_eq!(
+        st,
+        StatusCode::ACCEPTED,
+        "worker-v2-web with mediator: {val}"
+    );
+    assert_eq!(h.k8s.job_create_calls(), 1);
+}

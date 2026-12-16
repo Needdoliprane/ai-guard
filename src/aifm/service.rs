@@ -160,6 +160,67 @@ const fn default_max_browser_permit_ttl_seconds() -> u64 {
 /// on `/egress/browser-evaluate` and `/egress/c12-evaluate` can never relax these
 /// server-owned invariants (C12 endpoint/CA pin/CIDRs, HTTP-80 ban, redirect hop cap,
 /// or permit TTL ceiling).
+/// OPUS-031 (G3): Off-pod web-egress mediator configuration for `worker-v2-web`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebEgressMediatorConfigV1 {
+    /// Internal proxy URL injected as `HTTPS_PROXY`/`HTTP_PROXY` on `worker-v2-web` Pods
+    /// (e.g. `http://ai-guard-web-egress.ai-guard.svc.cluster.local:3128`).
+    pub proxy_url: String,
+    /// Projected ServiceAccount token audience presented by `worker-v2-web` to the mediator.
+    #[serde(default = "default_web_egress_token_audience")]
+    pub token_audience: String,
+}
+
+fn default_web_egress_token_audience() -> String {
+    "ai-guard-web-egress".to_owned()
+}
+
+impl WebEgressMediatorConfigV1 {
+    pub fn validate(&self) -> Result<()> {
+        let rest = self
+            .proxy_url
+            .strip_prefix("http://")
+            .or_else(|| self.proxy_url.strip_prefix("https://"))
+            .ok_or_else(|| {
+                anyhow::anyhow!("web_egress_mediator.proxy_url must use http:// or https://")
+            })?;
+        ensure!(
+            !rest.contains('/')
+                && !rest.contains('@')
+                && !rest.contains('?')
+                && !rest.contains('#'),
+            "web_egress_mediator.proxy_url must be a clean http(s)://host:port origin"
+        );
+        let (host, port_str) = rest.rsplit_once(':').ok_or_else(|| {
+            anyhow::anyhow!("web_egress_mediator.proxy_url must include host:port")
+        })?;
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| anyhow::anyhow!("web_egress_mediator.proxy_url has invalid port"))?;
+        ensure!(
+            !host.is_empty()
+                && host.len() <= 253
+                && port > 0
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')),
+            "web_egress_mediator.proxy_url host/port is invalid"
+        );
+        ensure!(
+            !self.token_audience.is_empty()
+                && self.token_audience.len() <= 128
+                && !self
+                    .token_audience
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace())
+                && !ProjectedTokenSpec::is_forbidden_k8s_api_audience_str(&self.token_audience),
+            "web_egress_mediator.token_audience is invalid or forbidden"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AifmServerEgressPolicyV1 {
@@ -175,6 +236,9 @@ pub struct AifmServerEgressPolicyV1 {
     /// Maximum TTL (seconds) for browser egress permits issued via HTTP (default: 86400s / 24h).
     #[serde(default = "default_max_browser_permit_ttl_seconds")]
     pub max_browser_permit_ttl_seconds: u64,
+    /// OPUS-031 (G3): Optional off-pod web-egress mediator enabling `worker-v2-web`.
+    #[serde(default)]
+    pub web_egress_mediator: Option<WebEgressMediatorConfigV1>,
 }
 
 impl Default for AifmServerEgressPolicyV1 {
@@ -184,6 +248,7 @@ impl Default for AifmServerEgressPolicyV1 {
             allow_http_port_80: false,
             max_redirect_hops: None,
             max_browser_permit_ttl_seconds: default_max_browser_permit_ttl_seconds(),
+            web_egress_mediator: None,
         }
     }
 }
@@ -203,6 +268,9 @@ impl AifmServerEgressPolicyV1 {
         );
         if let Some(max_hops) = self.max_redirect_hops {
             ensure!(max_hops <= 10, "max_redirect_hops must be <= 10");
+        }
+        if let Some(mediator) = &self.web_egress_mediator {
+            mediator.validate()?;
         }
         Ok(())
     }
@@ -1127,6 +1195,20 @@ impl AifmService {
 
     /// Attach a server-side authoritative egress policy (AUD-GUARD-005 / A18).
     /// Fails closed if already attached or invalid.
+    pub fn web_egress_mediator_configured(&self) -> bool {
+        self.egress_policy
+            .get()
+            .and_then(|policy| policy.web_egress_mediator.as_ref())
+            .is_some()
+    }
+
+    pub fn web_egress_mediator_proxy_url(&self) -> Option<String> {
+        self.egress_policy
+            .get()
+            .and_then(|policy| policy.web_egress_mediator.as_ref())
+            .map(|m| m.proxy_url.clone())
+    }
+
     pub fn attach_egress_policy(&self, policy: AifmServerEgressPolicyV1) -> Result<()> {
         policy.validate()?;
         self.egress_policy
@@ -2958,9 +3040,10 @@ impl AifmService {
             );
             return Err(AifmServiceError::new(AifmErrorCodeV1::SandboxNotQualified));
         }
-        // OPUS-031: no deployed component enforces permits, kill-switch WorkerEgress and
-        // anti-SSRF on worker-v2-web web egress. Refuse the profile until a mediator is wired.
-        if profile == MissionResourceProfileV1::WorkerV2Web {
+        // OPUS-031 (G2/G3): refuse worker-v2-web fail-closed whenever no off-pod mediator is configured.
+        if profile == MissionResourceProfileV1::WorkerV2Web
+            && !self.web_egress_mediator_configured()
+        {
             let _ = self.store.record_refusal(
                 self.installation_id,
                 self.tenant_id,
@@ -3231,6 +3314,15 @@ impl AifmService {
             }
         };
 
+        let web_egress_proxy_url = if profile == MissionResourceProfileV1::WorkerV2Web {
+            Some(
+                self.web_egress_mediator_proxy_url()
+                    .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::SandboxNotQualified))?,
+            )
+        } else {
+            None
+        };
+
         let spec = JobLaunchSpec {
             cluster_id: self.backend.cluster_id().to_owned(),
             namespace: self.backend.namespace().to_owned(),
@@ -3253,6 +3345,7 @@ impl AifmService {
             data_workspace_id: reserved.data_workspace_id,
             data_workspace_slug: reserved.data_workspace_slug.clone(),
             worker_launch,
+            web_egress_proxy_url,
         };
 
         // ASTRA-008: Atomic pre-dispatch arbitration under BEGIN IMMEDIATE (zero network

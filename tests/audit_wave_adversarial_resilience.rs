@@ -3021,6 +3021,7 @@ async fn lot3_http_browser_egress_and_c12_evaluate_endpoints_enforce_ssrf_tenant
             allow_http_port_80: true,
             max_redirect_hops: Some(5),
             max_browser_permit_ttl_seconds: 3600,
+            web_egress_mediator: None,
         })
         .unwrap();
     let forged_permit = active_permit(
@@ -3486,6 +3487,7 @@ async fn wave2_http_egress_sha256_prefix_and_10_c12_channels_strict_contract() {
             allow_http_port_80: false,
             max_redirect_hops: Some(5),
             max_browser_permit_ttl_seconds: 3600,
+            web_egress_mediator: None,
         })
         .unwrap();
 
@@ -3700,6 +3702,7 @@ async fn aud_guard_003_and_005_http_browser_permits_suspended_mission_c12_truth_
             allow_http_port_80: false,
             max_redirect_hops: Some(3),
             max_browser_permit_ttl_seconds: 3600,
+            web_egress_mediator: None,
         })
         .unwrap();
     let (st_ghost_issue, _) = h
@@ -4194,6 +4197,7 @@ async fn aud_guard_003_and_005_closure_mandatory_egress_policy_mission_kind_and_
             allow_http_port_80: false,
             max_redirect_hops: Some(5),
             max_browser_permit_ttl_seconds: 3600,
+            web_egress_mediator: None,
         })
         .unwrap();
 

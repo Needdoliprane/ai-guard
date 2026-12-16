@@ -577,7 +577,10 @@ pub(super) async fn egress_coverage_get(
             .ok_or_else(human_sources::unavailable)?;
         let index = owned_context_source(&state, &proof, &tenant)?;
         let store = tenant.store.sqlite_api()?;
-        let mediator_configured = false;
+        let mediator_configured = state
+            .aifm
+            .as_ref()
+            .is_some_and(|svc| svc.web_egress_mediator_configured());
         let body = owned.human_egress_coverage(
             index,
             store,

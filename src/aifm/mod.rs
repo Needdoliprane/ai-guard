@@ -52,7 +52,7 @@ pub use service::{
     BrowserEgressEvaluateRequestV1, BrowserEgressPermitListResponseV1,
     BrowserEgressPermitRevokeResponseV1, C12EgressEvaluateRequestV1, DataWorkspacePolicyConfigV1,
     IssueBrowserEgressPermitRequestV1, KillSwitchMissionReport, PersistentWorkspaceBackendConfigV1,
-    SystemClock, WarmPoolTerminateRequestV1,
+    SystemClock, WarmPoolTerminateRequestV1, WebEgressMediatorConfigV1,
 };
 pub use store::{AifmStore, AifmStoreError, MissionCreatePhaseV1};
 pub use warm_pool::{
