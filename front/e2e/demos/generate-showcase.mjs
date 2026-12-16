@@ -374,6 +374,14 @@ function writeOfflineShowcaseHtml(demos, reels) {
   const validReels = reels.filter(Boolean);
   const comparePairs = [
     {
+      id: "m80-egress-7-views-grants-vs-live-revocation-enforcing",
+      title: "M80 Suite 7 Vues Accès Réseau (`egress_*`) : Approbation Bornée Active ↔ Révocation en Direct (`En application`)",
+      beforeLabel: "Vue 4 — Approbations temporaires bornées actives (api.github.com, crates.io, registry.npmjs.org)",
+      afterLabel: "Vue 5 — Révocation auditée en direct : badge & stepper `En application` (KPI 0 actif · 1 en révocation)",
+      beforeSrc: "58-m80-egress-7-views-simulator-coverage-revocation-and-prec-pagination/steps/04-m80-58-04-bounded-temporary-grants.png",
+      afterSrc: "58-m80-egress-7-views-simulator-coverage-revocation-and-prec-pagination/steps/05-m80-58-05-live-revocation-enforcing-stepper.png",
+    },
+    {
       id: "m58-audit-outage-503-vs-emergency-revoke-recovered",
       title: "M58 V5 Panne d’Audit Live (503 + UX-17 Inline) ↔ Révocation d’Urgence (`audit: unavailable`) & Reprise",
       beforeLabel: "Sous panne SQLite (BEGIN EXCLUSIVE) — Lancement bloqué 503 & alerte inline UX-17 dans <dialog>",
@@ -550,7 +558,7 @@ function writeOfflineShowcaseHtml(demos, reels) {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ai-guard — Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v11 (Mandat 76)</title>
+<title>ai-guard — Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v12 (Mandat 80)</title>
 <style>
   :root {
     --bg: #090b10; --surface: #111520; --surface-2: #171d2c; --border: #252f44;
@@ -631,7 +639,7 @@ function writeOfflineShowcaseHtml(demos, reels) {
   <div class="brand">
     <span class="pill">OVPT · ai-guard</span>
     <div>
-      <h1 style="font-size:17px">Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v11 (Mandat 76)</h1>
+      <h1 style="font-size:17px">Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v12 (Mandat 80)</h1>
       <div class="muted" style="font-size:12px">100 % hors-ligne · 5 Reels xfade · Comparateur Avant/Après (${comparePairs.length} paires) · Storyboard · WebVTT FR/EN · B1..B6 · Zéro mock · Zéro secret · v0.0.1</div>
     </div>
   </div>
@@ -1070,14 +1078,15 @@ function main() {
   const master = buildCinemaReel(demos, {
     key: "__master__",
     prefix: "00-ai-guard-master-showcase",
-    badge: "MASTER REEL 37ch",
-    title: "ai-guard — Master Product Showcase 2026 (37 Chapitres · Crossfade 1080p)",
+    badge: "MASTER REEL 38ch",
+    title: "ai-guard — Master Product Showcase 2026 (38 Chapitres · Crossfade 1080p)",
     description:
-      "Bande-annonce complète des 37 capacités phares d’ai-guard : Boucle Complète M58 Vagues 1 à 5 (Panne d’audit live 503 fail-closed + exception révocation d’urgence Podman audit:unavailable + Top-Layer popover=manual UX-16/17, Relais http-relay isolé + matrice CONNECT/Authority/Witness + révocation Egress 2 sessions, Broker IPC + export workspace filtré + audit-retention/audit-backup + BUG-SIGKILL-03/04 & BUG-SEC-BACKUP-01, Checkpoints Ed25519 & macOS Seatbelt, Isolation bi-tenant Astérive vs Béryl + stress 9 vues 0×429, Matrice Chaos 32-threads M55 + BUG-SIGKILL-02, Qualification G06 MySQL 8.4 TLS/mTLS, Jev réel + SIGKILL + G10 100+1, Podman noyau + WCAG 9 vues, OIDC PKCE S256 + Deny-Wins, OpenAI Opt-In + Store15 tamper, Kill-Switch double proxy WS).",
-    thumb: "53-m58-live-audit-outage-fail-closed-and-emergency-revocation-recovery/thumbnail.png",
+      "Bande-annonce complète des 38 capacités phares d’ai-guard : Suite M80 7 Vues Accès Réseau (egress_*, simulateur live anti-SSRF, couverture honnête macOS/TLS opaque, révocation en direct & pagination PREC-024/031), Clôture M75 Opus 5.5 + Astra 6.3, Boucle Complète M58 Vagues 1 à 5 (Panne d’audit live 503 fail-closed + exception révocation d’urgence Podman audit:unavailable + Top-Layer popover=manual UX-16/17, Relais http-relay isolé + matrice CONNECT/Authority/Witness + révocation Egress 2 sessions, Broker IPC + export workspace filtré + audit-retention/audit-backup + BUG-SIGKILL-03/04 & BUG-SEC-BACKUP-01, Checkpoints Ed25519 & macOS Seatbelt, Isolation bi-tenant Astérive vs Béryl + stress 9 vues 0×429, Matrice Chaos 32-threads M55 + BUG-SIGKILL-02, Qualification G06 MySQL 8.4 TLS/mTLS, Jev réel + SIGKILL + G10 100+1, Podman noyau + WCAG 9 vues, OIDC PKCE S256 + Deny-Wins, OpenAI Opt-In + Store15 tamper, Kill-Switch double proxy WS).",
+    thumb: "58-m80-egress-7-views-simulator-coverage-revocation-and-prec-pagination/thumbnail.png",
     writeYoutubeDesc: true,
     segments: [
-      { slug: "57-m75-opus-astra-closure-v2-proxy-and-resilience", start: 1, dur: 9, label: "NOUVEAU M75 — Clôture Opus 5.5 + Astra 6.3 : Proxy HMAC v2, Stockage Exact, RBAC OPUS-030 & Kill-Switch", labelEn: "NEW M75 — Opus 5.5 + Astra 6.3 Closure: Canonical v2 HMAC Proxy, Exact Storage, OPUS-030 RBAC & Kill-Switch" },
+      { slug: "58-m80-egress-7-views-simulator-coverage-revocation-and-prec-pagination", start: 1, dur: 9, label: "NOUVEAU M80 — 7 Vues Accès Réseau (egress_*), Simulateur SSRF, Couverture Honnête, Révocation Live & PREC-024", labelEn: "NEW M80 — 7 Network Access Views (egress_*), SSRF Simulator, Honest Coverage, Live Revocation & PREC-024" },
+      { slug: "57-m75-opus-astra-closure-v2-proxy-and-resilience", start: 1, dur: 9, label: "M75 — Clôture Opus 5.5 + Astra 6.3 : Proxy HMAC v2, Stockage Exact, RBAC OPUS-030 & Kill-Switch", labelEn: "M75 — Opus 5.5 + Astra 6.3 Closure: Canonical v2 HMAC Proxy, Exact Storage, OPUS-030 RBAC & Kill-Switch" },
       { slug: "56-m74-owned-session-launch-send-instruction-simulator-handoff-and-journal-pagination", start: 1, dur: 8, label: "M74 — Passerelle Simulateur → Egress, Pagination Curseur Store15 (>105) & Charte Sombre OVPT §0", labelEn: "M74 — Simulator → Egress Handoff, Store15 Cursor Pagination (>105) & OVPT §0 Dark Palette" },
       { slug: "53-m58-live-audit-outage-fail-closed-and-emergency-revocation-recovery", start: 1, dur: 9, label: "M58 V5 — Panne d’Audit Live (503), Révocation d’Urgence (audit:unavailable) & Top-Layer UX-16/17", labelEn: "M58 W5 — Live Audit Outage (503), Emergency Revocation (audit:unavailable) & Top-Layer UX-16/17" },
       { slug: "54-m58-live-real-egress-connect-proxy-tcp-ssrf-bypass-and-revocation", start: 1, dur: 8, label: "NOUVEAU M58 V5 — Relais HTTP Isolé (http-relay), Matrice CONNECT/Authority/Witness & Révocation 2 Sessions", labelEn: "NEW M58 W5 — Isolated http-relay, CONNECT/Authority/Witness Matrix & Dual-Session Egress Revocation" },
@@ -1199,7 +1208,7 @@ function main() {
   const reels = [master, dataWorkspacesReel, teaser, security, incidentArch].filter(Boolean);
   writeOfflineShowcaseHtml(demos, reels);
   console.log(
-    `[generate-showcase] PASS — showcase.html v11 (${demos.length} demos) + ` +
+    `[generate-showcase] PASS — showcase.html v12 (${demos.length} demos) + ` +
       reels.map((r) => `${r.filename} (${r.durationSec}s, ${r.sizeKb} Kio, ${r.chapters.length} ch)`).join(" + "),
   );
 }

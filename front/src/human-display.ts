@@ -634,16 +634,145 @@ export function humanEgressOwnerLabel(owner: string, locale: Locale): string {
 }
 
 export function humanEgressStatus(
-  status: "active" | "revoke_requested" | "revoked" | "expired" | string,
+  status: "active" | "revoke_requested" | "revoked" | "expired" | "pending" | string,
   locale: Locale,
 ): string {
   if (status === "active") return "Active";
+  if (status === "pending") return locale === "fr" ? "Planifiée" : "Scheduled";
   if (status === "revoke_requested") {
-    return locale === "fr" ? "Révocation demandée" : "Revocation requested";
+    return locale === "fr" ? "En application" : "Enforcing revocation";
   }
   if (status === "revoked") return locale === "fr" ? "Révoquée" : "Revoked";
   if (status === "expired") return locale === "fr" ? "Expirée" : "Expired";
   return status.replace(/_/g, " ");
+}
+
+export function humanEgressOutcome(outcome: string, locale: Locale): string {
+  const map: Record<Locale, Record<string, string>> = {
+    fr: {
+      allow: "Autorisé",
+      deny: "Refusé",
+      review: "En attente",
+      direct_drop: "Blocage direct",
+    },
+    en: {
+      allow: "Allowed",
+      deny: "Denied",
+      review: "Pending review",
+      direct_drop: "Direct block",
+    },
+  };
+  return map[locale][outcome] ?? outcome.replace(/_/g, " ");
+}
+
+export function humanEgressConnectionStatus(status: string, locale: Locale): string {
+  const map: Record<Locale, Record<string, string>> = {
+    fr: {
+      not_observed: "Non observée",
+      connected: "Connectée",
+      failed: "Échec connexion",
+      closed: "Fermée",
+    },
+    en: {
+      not_observed: "Not observed",
+      connected: "Connected",
+      failed: "Connection failed",
+      closed: "Closed",
+    },
+  };
+  return map[locale][status] ?? status.replace(/_/g, " ");
+}
+
+export function humanEgressReason(reason: string, locale: Locale): string {
+  const map: Record<Locale, Record<string, string>> = {
+    fr: {
+      allowed_by_policy: "Destination autorisée par la politique active",
+      allowed_by_grant: "Destination couverte par une autorisation temporaire active",
+      not_in_policy: "Domaine absent de la politique (refus par défaut)",
+      default_deny: "Refus par défaut (aucune règle active)",
+      policy_inactive: "Politique expirée ou en cours de révocation",
+      ssrf_blocked: "Bloqué : adresse interne ou métadonnées protégées (SSRF)",
+      invalid_host: "Nom d’hôte ou autorité réseau invalide",
+      kill_switch_revoked: "Bloqué par un arrêt d’urgence actif",
+      revoked: "Autorisation révoquée",
+      expired: "Autorisation temporaire expirée",
+      direct_egress_blocked: "Tentative directe bloquée hors médiation (CNI / netfilter)",
+      audit_unavailable: "Audit obligatoire indisponible (blocage de sûreté)",
+      binding_mismatch: "Contexte d’exécution non concordant",
+    },
+    en: {
+      allowed_by_policy: "Destination permitted by active policy",
+      allowed_by_grant: "Destination covered by an active temporary grant",
+      not_in_policy: "Domain not in active policy (default deny)",
+      default_deny: "Default deny (no active policy)",
+      policy_inactive: "Policy expired or undergoing revocation",
+      ssrf_blocked: "Blocked: internal network or protected metadata (SSRF)",
+      invalid_host: "Invalid host name or network authority",
+      kill_switch_revoked: "Blocked by an active emergency stop",
+      revoked: "Authorization revoked",
+      expired: "Temporary grant expired",
+      direct_egress_blocked: "Direct unmediated attempt blocked (CNI / netfilter)",
+      audit_unavailable: "Mandatory audit unavailable (fail-closed)",
+      binding_mismatch: "Execution binding mismatch",
+    },
+  };
+  return map[locale][reason] ?? stripBidiControls(reason).replace(/_/g, " ");
+}
+
+export function humanEgressEnforcementMode(mode: string, locale: Locale): string {
+  const map: Record<Locale, Record<string, string>> = {
+    fr: {
+      broker_proxy_v1: "Proxy médié par broker",
+      web_egress_mediator: "Médiateur réseau dédié (Kubernetes)",
+      deny_all_only: "Refus total par défaut uniquement",
+    },
+    en: {
+      broker_proxy_v1: "Broker-mediated proxy",
+      web_egress_mediator: "Dedicated network mediator (Kubernetes)",
+      deny_all_only: "Default deny-all only",
+    },
+  };
+  return map[locale][mode] ?? mode.replace(/_/g, " ");
+}
+
+export function humanEgressSensorBackend(backend: string, locale: Locale): string {
+  const map: Record<Locale, Record<string, string>> = {
+    fr: {
+      linux_netfilter: "Compteurs noyau Linux (netfilter)",
+      k8s_cilium_hubble: "Capteur CNI Kubernetes (Cilium / Hubble)",
+      unsupported_macos: "Non observable sur macOS",
+    },
+    en: {
+      linux_netfilter: "Linux kernel counters (netfilter)",
+      k8s_cilium_hubble: "Kubernetes CNI sensor (Cilium / Hubble)",
+      unsupported_macos: "Unobservable on macOS",
+    },
+  };
+  return map[locale][backend] ?? backend.replace(/_/g, " ");
+}
+
+export function humanEgressUncoveredPath(code: string, locale: Locale): string {
+  const map: Record<Locale, Record<string, string>> = {
+    fr: {
+      worker_v2_web_off_pod_mediator_unconfigured: "Médiateur web hors-pod non configuré sur cette instance",
+      direct_attempt_kernel_counter_unobserved: "Compteur noyau des tentatives directes non observé sur cet hôte",
+    },
+    en: {
+      worker_v2_web_off_pod_mediator_unconfigured: "Off-pod web mediator is not configured on this instance",
+      direct_attempt_kernel_counter_unobserved: "Kernel direct-attempt drop counter is unobserved on this host",
+    },
+  };
+  return map[locale][code] ?? code.replace(/_/g, " ");
+}
+
+export function formatBytesShort(bytes: number, locale: Locale): string {
+  if (bytes < 1024) return locale === "fr" ? `${bytes} o` : `${bytes} B`;
+  if (bytes < 1024 * 1024) {
+    const val = (bytes / 1024).toFixed(1);
+    return locale === "fr" ? `${val.replace(".", ",")} Kio` : `${val} KiB`;
+  }
+  const val = (bytes / (1024 * 1024)).toFixed(1);
+  return locale === "fr" ? `${val.replace(".", ",")} Mio` : `${val} MiB`;
 }
 
 const WORKER_STATE_LABELS: Record<Locale, Record<HumanWorker["state"], string>> = {

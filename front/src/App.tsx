@@ -497,8 +497,17 @@ function WorkspaceApp() {
       });
     }
 
-    // 4. Accès réseau
-    if (can(context, "egress_policies_read") || can(context, "egress_grant_approve") || isAdmin) {
+    // 4. Accès réseau (any granted & served egress operation, or administration)
+    if (
+      can(context, "egress_policies_read") ||
+      can(context, "egress_attempts_read") ||
+      can(context, "egress_grants_read") ||
+      can(context, "egress_coverage_read") ||
+      can(context, "egress_summary_read") ||
+      can(context, "egress_grant_approve") ||
+      can(context, "egress_grant_revoke") ||
+      isAdmin
+    ) {
       primary.push({
         id: "egress",
         label: t("navEgress"),
@@ -1117,6 +1126,7 @@ function WorkspaceApp() {
           />
         ) : view === "egress" ? (
           <EgressView
+            key={JSON.stringify([context.id, context.authorization_version])}
             api={api}
             context={context}
             capabilities={runtimeCaps}
