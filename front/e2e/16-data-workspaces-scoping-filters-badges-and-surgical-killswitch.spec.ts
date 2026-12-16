@@ -329,6 +329,15 @@ test.describe("Mandat 54 Live E2E — Data Workspaces Scoping, 4-View Filters/Ba
       expect(stack.podmanInspect(pwD.workload_name)).not.toBeNull();
       expect(aifm.k8sStats().activeJobs).toBe(1);
 
+      // Refresh policy observation before the post-kill probe so slow host/Podman timing never trips 30s policy freshness (503) before the 409 revoked-workspace check
+      const freshPolicyObs = await aifm.apiJson<{
+        policy_generation: number;
+        content_sha256: string;
+        fresh: boolean;
+      }>(`/api/v1/installations/${inst}/policy-observation`, { token: aifm.readToken });
+      expect(freshPolicyObs.status).toBe(200);
+      expect(freshPolicyObs.body.fresh).toBe(true);
+
       // Revoked workspace B refuses new runs fail-closed (409)
       const postKillB = await aifm.apiJson(`/api/v1/installations/${inst}/mission-operations`, {
         method: "POST",
@@ -345,14 +354,14 @@ test.describe("Mandat 54 Live E2E — Data Workspaces Scoping, 4-View Filters/Ba
             workflow: "aifm-rh-sirh-cdr",
             revision: 1,
             installation_id: inst,
-            policy_digest: policyObs.body.content_sha256,
+            policy_digest: freshPolicyObs.body.content_sha256,
             image_digest: aifm.imageDigest,
             expires_at: nowSec + 1800,
             data_workspace_id: wsB,
             data_workspace_slug: slugB,
           },
           workflow_digest: `sha256:${"b".repeat(64)}`,
-          expected_policy_generation: policyObs.body.policy_generation,
+          expected_policy_generation: freshPolicyObs.body.policy_generation,
           profile: "bootstrap-abc-v1",
           source_commit: "0123456789abcdef0123456789abcdef01234567",
         },

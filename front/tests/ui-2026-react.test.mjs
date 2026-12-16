@@ -169,7 +169,9 @@ test("zéro style inline dans les composants TSX et zéro jargon technique banni
     assert.doesNotMatch(i18nCode, rx, `i18n/index.tsx ne doit pas exposer le jargon banni ${rx}`);
   }
 
-  // Ensure SessionsView workspace facade also avoids raw internal jargon
+  // Ensure OverviewView & SessionsView facades never hardcode raw internal jargon outside i18n
+  const overviewViewCode = readFileSync(join(srcRoot, "views", "OverviewView.tsx"), "utf8");
+  assert.doesNotMatch(overviewViewCode, /["']GuardPort["']/, "OverviewView ne doit pas coder GuardPort en dur sur la façade utilisateur (utiliser i18n)");
   const sessionsViewCode = readFileSync(join(srcRoot, "views", "SessionsView.tsx"), "utf8");
   assert.doesNotMatch(sessionsViewCode, /GuardPort v1\.1|Relais C14|C14 Relay/, "SessionsView ne doit pas exposer GuardPort v1.1 ou Relais C14 en façade");
   assert.doesNotMatch(sessionsViewCode, />Kill-Switch<|confirmLabel="Kill-Switch"|Activer le Kill-Switch|Activate Kill-Switch/, "SessionsView doit utiliser Arrêt d'urgence / Emergency stop en façade");

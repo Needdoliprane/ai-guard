@@ -87,10 +87,17 @@ test.describe("Admin Adaptive UX 2026 (live stack, zero mocks)", () => {
       await page.keyboard.press("Escape");
       await expect(page.getByTestId("health-diagnostic-dialog")).toBeHidden();
 
-      // 3. Period filter buttons on Overview + explicit Refresh CTA
+      // 3. All 4 Overview period buttons (BARB-007: 1h / 24h / 7d / 30d period alignment & zero jargon) + explicit Refresh CTA
+      await page.getByTestId("overview-period-1h").click();
+      await expect(page.getByTestId("overview-period-1h")).toHaveAttribute("aria-pressed", "true");
       await page.getByTestId("overview-period-7d").click();
       await expect(page.getByTestId("overview-period-7d")).toHaveAttribute("aria-pressed", "true");
+      await page.getByTestId("overview-period-30d").click();
+      await expect(page.getByTestId("overview-period-30d")).toHaveAttribute("aria-pressed", "true");
+      // BARB-007: 30d uses complete journal summary while activity/latency cards remain honestly capped at 7d/7j
+      await expect(page.locator("main")).toContainText(/·\s*7j/i, { timeout: 10_000 });
       await page.getByTestId("overview-period-24h").click();
+      await expect(page.getByTestId("overview-period-24h")).toHaveAttribute("aria-pressed", "true");
       await page.getByTestId("nav-refresh-btn").click();
 
       // 4. 1-Click Action Simulator (including action-kind Combobox) + Opt-in Safe AI Explain (zero silent auto-apply!)

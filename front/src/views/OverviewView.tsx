@@ -199,7 +199,7 @@ export function OverviewView({
   const totalVerdicts = verdictData
     ? verdictData.allow + verdictData.deny + verdictData.requireApproval + (verdictData.review ?? 0)
     : null;
-  const verdictSource = telemetry?.window === period ? "GuardPort" : t("navJournal");
+  const verdictSource = telemetry?.window === period ? t("verdictSourceTelemetry") : t("navJournal");
 
   const activityWindow = telemetry?.buckets.length ? telemetry.window : trends?.window;
   const windowLabel = (win: string) => locale === "fr" ? win.replace("d", "j") : win;
@@ -558,7 +558,11 @@ export function OverviewView({
               <Skeleton className="h-44 w-full" />
             ) : (
               <div className="w-full">
-                {verdictData ? <VerdictDistributionChart data={verdictData} /> : t("unavailable")}
+                {verdictData ? (
+                  <VerdictDistributionChart data={verdictData} />
+                ) : (
+                  <p className="py-8 text-center text-sm text-[var(--ink-muted)]">{t("unavailable")}</p>
+                )}
               </div>
             )}
           </div>
