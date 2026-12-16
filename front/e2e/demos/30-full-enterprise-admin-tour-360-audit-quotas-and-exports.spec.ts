@@ -40,6 +40,7 @@ test.describe("Demo 30 — Tour Exécutif 360° Mode Sombre Obsidian & Anglais (
     // 2. Egress Rules & Active Policy
     await page.getByTestId("nav-egress").click();
     await expect(page.getByTestId("egress-view")).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator(".ag-skeleton")).toHaveCount(0, { timeout: 15_000 });
     await demo.pause(1000);
     await demo.captureStep(
       "exec360-02-egress-dark-en",
@@ -61,6 +62,7 @@ test.describe("Demo 30 — Tour Exécutif 360° Mode Sombre Obsidian & Anglais (
         { timeout: 10_000 },
       )
       .catch(() => {});
+    await expect(page.locator(".ag-skeleton")).toHaveCount(0, { timeout: 15_000 });
     await demo.pause(1100);
     await demo.captureStep(
       "exec360-03-journal-dark-en",
@@ -72,6 +74,7 @@ test.describe("Demo 30 — Tour Exécutif 360° Mode Sombre Obsidian & Anglais (
     await page.getByTestId("nav-admin-menu").click();
     await page.getByTestId("nav-admin-usage").click();
     await expect(page.getByTestId("usage-view")).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator(".ag-skeleton")).toHaveCount(0, { timeout: 15_000 });
     await demo.pause(1000);
     await demo.captureStep(
       "exec360-04-quotas-dark-en",
