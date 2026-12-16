@@ -35,6 +35,7 @@ pub const SERVICE_INGRESS: &str = "ai-guard-ingress";
 pub const SERVICE_SETUP_PREPARE: &str = "setup-prepare";
 pub const SERVICE_HTTP_RELAY: &str = "ai-guard-http-relay";
 pub const SERVICE_MODEL_INGRESS: &str = "ai-guard-model-ingress";
+pub const SERVICE_WEB_EGRESS_MEDIATOR: &str = "ai-guard-web-egress";
 
 type SharedLogBuffer = Arc<Mutex<Vec<String>>>;
 
