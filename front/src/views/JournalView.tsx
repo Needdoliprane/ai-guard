@@ -81,20 +81,25 @@ export function JournalView({
 
   const abortRef = useRef<AbortController | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
+  const trendAbortRef = useRef<AbortController | null>(null);
 
   const loadTrends = useCallback(
     async (win: TrendWindow) => {
       if (!canTrends) return;
+      trendAbortRef.current?.abort();
+      const controller = new AbortController();
+      trendAbortRef.current = controller;
+      setTrends(null);
       setTrendsLoading(true);
       try {
-        const res = await api.journalTrends(win);
-        setTrends(res);
+        const res = await api.journalTrends(win, controller.signal);
+        if (!controller.signal.aborted) setTrends(res);
       } catch (err) {
-        if (!(err instanceof HumanSuperseded)) {
+        if (!controller.signal.aborted && !(err instanceof HumanSuperseded)) {
           setTrends(null);
         }
       } finally {
-        setTrendsLoading(false);
+        if (!controller.signal.aborted) setTrendsLoading(false);
       }
     },
     [api, canTrends],
@@ -158,6 +163,7 @@ export function JournalView({
     return () => {
       abortRef.current?.abort();
       streamAbortRef.current?.abort();
+      trendAbortRef.current?.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [context.id, refreshSignal]);

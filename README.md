@@ -24,6 +24,12 @@ Want an illustrated step-by-step walkthrough with expected outputs? Read **[docs
 
 The decision total uses telemetry for the selected period or a complete activity log for that period. Without either source the breakdown shows “Unavailable”. The activity chart and latency card show their own time window, up to seven days.
 
+<details>
+<summary>Reading the charts and counts</summary>
+
+- In the Activity Log, changing the period clears the chart until the selected period loads.
+</details>
+
 | Local Overview | Egress Wizard & Anti-SSRF Simulation | Action Simulator |
 |---|---|---|
 | ![Local Overview](docs/evidence/v2-ux-2026-12-09/01-local-compose-overview-desktop.png) | ![Egress Wizard & Simulation](docs/evidence/v2-ux-2026-12-09/02-egress-wizard-simulate-ai-desktop.png) | ![Action Simulator](docs/evidence/v2-ux-2026-12-09/03-action-simulator-modal-desktop.png) |
