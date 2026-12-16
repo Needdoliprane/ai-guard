@@ -33,7 +33,7 @@ export function UsageView({
   const { t, locale } = useI18n();
   const canUsage = can(context, "usage_read");
   const [quota, setQuota] = useState<HumanQuota | null>(null);
-  const [allocations, setAllocations] = useState<Allocation[]>([]);
+  const [allocations, setAllocations] = useState<Allocation[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -55,9 +55,8 @@ export function UsageView({
       setQuota(null);
       firstErr = qRes.reason instanceof Error ? qRes.reason.message : t("unavailable");
     }
-    if (uRes.status === "fulfilled" && uRes.value) setAllocations(uRes.value.items);
-    else if (uRes.status === "rejected" && !(uRes.reason instanceof HumanSuperseded)) {
-      setAllocations([]);
+    setAllocations(uRes.status === "fulfilled" && uRes.value ? uRes.value.items : null);
+    if (uRes.status === "rejected" && !(uRes.reason instanceof HumanSuperseded)) {
       firstErr ??= uRes.reason instanceof Error ? uRes.reason.message : t("unavailable");
     }
     setError(firstErr);
@@ -115,7 +114,7 @@ export function UsageView({
         </Card>
       ) : null}
 
-      {!loading && canUsage ? (
+      {!loading && canUsage && allocations !== null ? (
         allocations.length === 0 ? (
           <EmptyState
             icon={<Layers className="h-6 w-6" />}
