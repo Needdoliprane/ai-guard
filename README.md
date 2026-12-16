@@ -30,6 +30,7 @@ The decision total uses telemetry for the selected period or a complete activity
 - In the Activity Log, changing the period clears the chart until the selected period loads.
 - The Activity Log bars include events with no recorded outcome under “Unspecified”.
 - If the list in **Quotas & Usage** fails to load, choose **Retry**. An empty list means the read succeeded.
+- Durations retain fractional seconds. Small reservations use MiB or bytes. Positive allocations under 0.1 GiB·s display as “< 0.1 GiB·s”.
 </details>
 
 | Local Overview | Egress Wizard & Anti-SSRF Simulation | Action Simulator |

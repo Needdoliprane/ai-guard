@@ -30,6 +30,7 @@ Le total des décisions utilise la télémétrie de la période choisie ou le jo
 - Dans le Journal d’activité, le graphique attend les données de la période choisie.
 - Les barres du Journal incluent les événements sans décision dans « Sans avis ».
 - Si le chargement des allocations échoue dans **Quotas & consommation**, choisissez **Réessayer**. Une liste vide signifie que la lecture a réussi.
+- Les durées conservent les fractions de seconde. Les petites réservations apparaissent en Mio ou en octets. Les allocations positives sous 0,1 Gio·s affichent « < 0,1 Gio·s ».
 </details>
 
 | Vue d’ensemble locale | Assistant Egress & simulation anti-SSRF | Simulateur d’actions |

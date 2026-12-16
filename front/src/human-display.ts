@@ -40,7 +40,13 @@ export function formatGroupedInteger(decimalStr: string, locale: Locale): string
 
 /** Exact GiB/Gio formatting from a decimal byte string without float loss. */
 export function formatGibibytes(bytesStr: string, locale: Locale): string {
-  const tenths = (BigInt(bytesStr) * 10n) / (1n << 30n);
+  const bytes = BigInt(bytesStr);
+  const tenths = (bytes * 10n) / (1n << 30n);
+  if (bytes > 0n && tenths === 0n) {
+    const mib = 1n << 20n;
+    if (bytes % mib === 0n) return formatGroupedInteger(String(bytes / mib), locale) + (locale === "fr" ? " Mio" : " MiB");
+    return formatGroupedInteger(bytesStr, locale) + (locale === "fr" ? " o" : " B");
+  }
   const whole = formatGroupedInteger((tenths / 10n).toString(), locale);
   const dec = (tenths % 10n).toString();
   return locale === "fr" ? `${whole},${dec} Gio` : `${whole}.${dec} GiB`;
@@ -48,15 +54,20 @@ export function formatGibibytes(bytesStr: string, locale: Locale): string {
 
 /** Exact GiB·s / Gio·s formatting from a decimal byte-nanoseconds string without float loss. */
 export function formatGibSeconds(byteNsStr: string, locale: Locale): string {
-  const tenths = (BigInt(byteNsStr) * 10n) / ((1n << 30n) * 1_000_000_000n);
+  const byteNs = BigInt(byteNsStr);
+  const tenths = (byteNs * 10n) / ((1n << 30n) * 1_000_000_000n);
+  if (byteNs > 0n && tenths === 0n) return locale === "fr" ? "< 0,1 Gio·s" : "< 0.1 GiB·s";
   const whole = formatGroupedInteger((tenths / 10n).toString(), locale);
   const dec = (tenths % 10n).toString();
   return locale === "fr" ? `${whole},${dec} Gio·s` : `${whole}.${dec} GiB·s`;
 }
 
-/** Exact nanosecond-to-second truncation formatted for locale. */
+/** Keep the fractional seconds of observed durations and CPU allocations. */
 export function formatPerSecond(nsStr: string, locale: Locale): string {
-  return formatGroupedInteger((BigInt(nsStr) / 1_000_000_000n).toString(), locale);
+  const ns = BigInt(nsStr);
+  const whole = formatGroupedInteger(String(ns / 1_000_000_000n), locale);
+  const fraction = String(ns % 1_000_000_000n).padStart(9, "0").replace(/0+$/, "");
+  return fraction ? whole + (locale === "fr" ? "," : ".") + fraction : whole;
 }
 
 /** Localized revision tag: `rév. 1` in FR, `rev 1` in EN. */
