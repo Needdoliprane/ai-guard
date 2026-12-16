@@ -38,6 +38,7 @@ pub mod persistent_session;
 pub mod policy;
 pub mod provider;
 pub mod provider_activity;
+pub mod qualify_g07_oauth;
 pub mod redaction;
 pub mod relay;
 pub mod runner;

@@ -4351,7 +4351,12 @@ impl Service {
                         if !guardian_terminal_matches(&evidence, &observed) {
                             continue;
                         }
-                        let source = (evidence.operation_id(), evidence.head().revision());
+                        let source = (
+                            evidence.operation_id(),
+                            evidence.head().revision(),
+                            evidence.worker().clone(),
+                            observed,
+                        );
                         if !within_budget() || results.send(source).await.is_err() {
                             break;
                         }
@@ -4374,16 +4379,30 @@ impl Service {
         }
         // The fixed recovery report contributes at most one pair per eligible job.
         let mut observations = Vec::new();
-        while let Ok(Some((operation, revision))) =
+        while let Ok(Some((operation, revision, worker, observed))) =
             tokio::time::timeout_at(deadline, received.recv()).await
         {
             if Instant::now() >= deadline {
                 break;
             }
             if let Some(job) = jobs.known(operation) {
-                // The original START needs reconciliation before publication.
+                // Record verified Full3 guardian terminal so `reconcile_loop` can
+                // publish `WorkerTransitionV1::Observe` on the owned channel and
+                // release `quota_held` without admitting any new business start.
                 job.result(Some(BrokerErrorCodeV1::NeedsReconciliation));
                 observations.push((operation, revision));
+                if let Ok(mut pending) = jobs.recovered_full3_terminals.lock()
+                    && !pending.iter().any(|entry| {
+                        entry.operation_id == operation && entry.source_revision == revision
+                    })
+                {
+                    pending.push(jobs::RecoveredFull3Terminal {
+                        operation_id: operation,
+                        source_revision: revision,
+                        worker,
+                        observed,
+                    });
+                }
             }
         }
         let _ = accepted.send(observations);
@@ -4530,6 +4549,7 @@ impl Service {
             // starts are fenced or the writer has only its STOP facade.
             if self.validate_registry().await.is_ok() {
                 self.reconcile_retirement_audit().await;
+                self.publish_recovered_full3_terminals().await;
             }
             // A recovery fence allows inspection/cancellation but never a new
             // business start, including an autonomous reconciliation.
@@ -4698,6 +4718,99 @@ impl Service {
                         break;
                     }
                 }
+            }
+        }
+    }
+
+    /// M80 G09-A: Publish verified Full3 guardian terminal observations (`Exited 137`, etc.)
+    /// collected during `--enforcer-full3-existing` startup onto the owned execution channel
+    /// so `worker.state -> Terminal` and `quota_held -> false` (`held_workers -> 0`) even
+    /// while new starts remain fenced. Never admits a new business start.
+    async fn publish_recovered_full3_terminals(&self) {
+        use crate::{
+            broker_registry::owned_execution::OwnedBrokerExecutionOperationV1 as Member,
+            control::{MutationResultV1, WorkerMutationV1, WorkerTransitionV1},
+        };
+        let Some(channels) = self.registry.owned_executions.get() else {
+            return;
+        };
+        for profile in &self.registry.data.profiles {
+            if !profile.owned_execution {
+                continue;
+            }
+            let Some(owned) = channels.get(&profile.id) else {
+                continue;
+            };
+            let Ok(jobs) = self.profile_jobs(&profile.id) else {
+                continue;
+            };
+            let pending = {
+                let Ok(guard) = jobs.recovered_full3_terminals.lock() else {
+                    continue;
+                };
+                if guard.is_empty() {
+                    continue;
+                }
+                guard.clone()
+            };
+            let mut resolved_ops = Vec::new();
+            for entry in pending {
+                let Ok(observation) =
+                    crate::runner::managed::observation_dto(&entry.worker, &entry.observed)
+                else {
+                    resolved_ops.push(entry.operation_id);
+                    continue;
+                };
+                let digest = Sha256::new()
+                    .chain_update(b"ai-guard:full3-terminal-publish:v1\0")
+                    .chain_update(entry.worker.worker_id.as_bytes())
+                    .chain_update(b"\0")
+                    .chain_update(entry.worker.attempt.attempt_id.as_bytes())
+                    .chain_update(entry.source_revision.to_le_bytes())
+                    .finalize();
+                let mut id_bytes = [0u8; 16];
+                id_bytes.copy_from_slice(&digest[..16]);
+                let op_id = uuid::Builder::from_bytes(id_bytes).into_uuid();
+                let mutation = WorkerMutationV1 {
+                    version: 1,
+                    operation_id: op_id.to_string(),
+                    worker_id: entry.worker.worker_id.clone(),
+                    attempt_id: entry.worker.attempt.attempt_id.clone(),
+                    expected_revision: entry.worker.revision,
+                    transition: WorkerTransitionV1::Observe { observation },
+                };
+                match owned
+                    .client
+                    .post_worker::<MutationResultV1>(
+                        Member::WorkerTransition,
+                        &entry.worker.worker_id,
+                        &mutation,
+                    )
+                    .await
+                {
+                    Ok(result) if !result.worker.quota_held => {
+                        write_bounded_broker_line(
+                            std::io::stderr(),
+                            &json!({
+                                "version": 1,
+                                "component": "broker",
+                                "event": "worker_terminal_published",
+                                "source": "full3_guardian",
+                                "operation_id": entry.operation_id,
+                                "worker_id": entry.worker.worker_id,
+                                "quota_held": result.worker.quota_held,
+                            }),
+                        );
+                        resolved_ops.push(entry.operation_id);
+                    }
+                    Ok(_) => {}
+                    Err(_) => {}
+                }
+            }
+            if !resolved_ops.is_empty()
+                && let Ok(mut guard) = jobs.recovered_full3_terminals.lock()
+            {
+                guard.retain(|entry| !resolved_ops.contains(&entry.operation_id));
             }
         }
     }

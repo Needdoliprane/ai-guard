@@ -76,9 +76,16 @@ fn settle(worker: &mut WorkerV1) -> Result<()> {
 }
 
 fn settle_indoubt(worker: &mut WorkerV1) -> Result<()> {
+    // M80 G09-A: post-StartClaim operator settlement releases stranded quota when:
+    // - `InDoubt` with `allocation_inconsistent` (live or retired broker), OR
+    // - `Running | Stopping | InDoubt` after broker incarnation retirement (gated
+    //   strictly behind `incarnation_retired == true` in `owned_operator_settle_body`).
     conflict(
         worker.quota_held
-            && worker.state == WorkerStateV1::InDoubt
+            && matches!(
+                worker.state,
+                WorkerStateV1::InDoubt | WorkerStateV1::Running | WorkerStateV1::Stopping
+            )
             && worker.attempt.start_operation_id.is_some(),
     )?;
     worker.state = WorkerStateV1::Cancelled;
