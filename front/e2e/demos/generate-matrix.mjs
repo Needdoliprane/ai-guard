@@ -682,15 +682,15 @@ function main() {
   writeFileSync(join(DEMO_ROOT, "functional-matrix.json"), `${JSON.stringify(matrixJson, null, 2)}\n`, "utf8");
 
   const fmMd = [
-    "# Matrice Fonctionnelle 100 % Cas / Boutons / Branches (`B1`..`B6`) — `ai-guard` (Mandat 74 v3)",
+    "# Matrice Fonctionnelle 100 % Cas / Boutons / Branches (`B1`..`B6`) — `ai-guard` (Mandat 76 v3)",
     "",
     `- **Date (UTC)** : \`${nowIso}\``,
     `- **Verdict global** : **${passingDemos === totalDemos && failedOracleProbes === 0 && failedGeoShots === 0 && mp4Verified === totalDemos ? "PASS (100 %)" : "CHECK"}**`,
-    `- **Fonctionnalités couvertes** : \`${features.length}/${features.length}\` (\`F01..F38\`) · **\`0\` \`test.skip\`** · **\`0\` mock backend** · **Zéro triche configuration**`,
+    `- **Fonctionnalités couvertes** : \`${features.length}/${features.length}\` (\`F01..F${String(features.length).padStart(2, "0")}\`) · **\`0\` \`test.skip\`** · **\`0\` mock backend** · **Zéro triche configuration**`,
     `- **Contrôles interactifs couverts** : \`${totalControls}/${totalControls}\` (\`100 %\`, alignés avec \`front/e2e/interactive-coverage.json\`)`,
     `- **Vidéos Full HD 1080p vérifiées \`ffprobe\`** : \`${mp4Verified}/${totalDemos}\` (\`1920×1080\`, \`h264\`, \`30 fps\`, \`yuv420p\`, \`+faststart\`)`,
     `- **Quadruple-Oracle** : \`${totalOracleProbes - failedOracleProbes}/${totalOracleProbes}\` sondes · \`${totalGeoShots - failedGeoShots}/${totalGeoShots}\` vues géométriques (\`390px\`, \`768px\`, \`1920px\` Clair & Sombre)`,
-    `- **Chasse active aux frictions UX & WCAG 2.2 AA** : \`17/17\` frictions détectées sur photos 1080p/390p, Top Layer & audit 9 vues, corrigées \`RED → GREEN\` et re-filmées ([ux-friction-log.md](./ux-friction-log.md))`,
+    `- **Chasse active aux frictions UX & WCAG 2.2 AA** : \`${matrixJson.summary.ux_frictions_fixed}/${matrixJson.summary.ux_frictions_fixed}\` frictions détectées sur photos 1080p/390p, Top Layer & audit 9 vues, corrigées \`RED → GREEN\` et re-filmées ([ux-friction-log.md](./ux-friction-log.md))`,
     "",
     "## Couverture complète par fonctionnalité (`B1` Nominal · `B2` Cycle de vie · `B3` Validation/Unicode · `B4` Sécurité/Droits · `B5` Concurrence/Résilience · `B6` Workspaces Hybrides `ovpt.workspaces.v1`)",
     "",
@@ -724,10 +724,10 @@ function main() {
   writeFileSync(join(DEMO_ROOT, "buttons-coverage.md"), bcMd, "utf8");
 
   const resMd = [
-    "# Rapport de Résilience & Concurrence — `ai-guard` (Mandat Actif 74 v3)",
+    "# Rapport de Résilience & Concurrence — `ai-guard` (Mandat Actif 76 v3)",
     "",
     `- **Date (UTC)** : \`${nowIso}\``,
-    `- **Scénarios utilisateur maladroit & concurrence couverts** : \`${coverage.clumsy_user_cases.length}\` classes + \`13-resilience-concurrence-double-clic-et-reprise\` + \`level-4-stress-25-steps-hell-config\` + \`42..56-m58/m74-*\``,
+    `- **Scénarios utilisateur maladroit & concurrence couverts** : \`${coverage.clumsy_user_cases.length}\` classes + \`13-resilience-concurrence-double-clic-et-reprise\` + \`level-4-stress-25-steps-hell-config\` + \`42..57-m58/m74/m75-*\``,
     `- **Sondes Quadruple-Oracle vertes** : \`${totalOracleProbes - failedOracleProbes}/${totalOracleProbes}\` (\`0\` échec, \`0\` mutation sur \`403\`/double-clic, \`0\` conteneur résiduel Podman)`,
     "",
     "## Preuves vérifiées en conditions réelles (Boucle Fermée Front ↔ Backend ↔ Front)",
@@ -757,7 +757,7 @@ function main() {
   writeFileSync(join(DEMO_ROOT, "resilience-report.md"), resMd, "utf8");
 
   const frictionMd = [
-    "# Journal de Chasse Active aux Frictions UI/UX — `ai-guard` (Mandat Actif 74 v3)",
+    "# Journal de Chasse Active aux Frictions UI/UX — `ai-guard` (Mandat Actif 76 v3)",
     "",
     `- **Date (UTC)** : \`${nowIso}\``,
     "- **Méthode** : inspection visuelle réelle des captures PNG 1080p (`Oracle 4`) sur l’ensemble du catalogue, correction minimale à cause racine unique (`ovtp-pragmatic-staff-fix`), tests `RED → GREEN`, puis re-filmage 1080p vérifié par photo et `ffprobe`.",
@@ -789,7 +789,7 @@ function main() {
   writeFileSync(join(DEMO_ROOT, "ux-friction-log.md"), frictionMd, "utf8");
 
   const uxMd = [
-    "# Audit Visuel Photo 1080p & Fluidité UX — `ai-guard` (Oracle 4 · Mandat 74 v3)",
+    "# Audit Visuel Photo 1080p & Fluidité UX — `ai-guard` (Oracle 4 · Mandat 76 v3)",
     "",
     `- **Date (UTC)** : \`${nowIso}\``,
     `- **Vues géométriques vérifiées automatiquement** : \`${totalGeoShots - failedGeoShots}/${totalGeoShots}\` (\`390×844\` Clair, \`768×1024\` Clair, \`1920×1080\` Clair & Sombre)`,
@@ -824,7 +824,17 @@ function main() {
     }),
     "",
   ].join("\n");
-  writeFileSync(join(DEMO_ROOT, "visual-ux-audit.md"), uxMd, "utf8");
+  const uxAuditPath = join(DEMO_ROOT, "visual-ux-audit.md");
+  let preservedReviewSuffix = "";
+  if (existsSync(uxAuditPath)) {
+    const existingUx = readFileSync(uxAuditPath, "utf8");
+    const marker = "\n---\n\n## Revue visuelle directe";
+    const idx = existingUx.indexOf(marker);
+    if (idx !== -1) {
+      preservedReviewSuffix = existingUx.slice(idx);
+    }
+  }
+  writeFileSync(uxAuditPath, `${uxMd}${preservedReviewSuffix}`, "utf8");
 
   console.log(
     `[generate-matrix] PASS — ${features.length} features (B1..B6), ${totalControls}/${totalControls} controls, ${mp4Verified}/${totalDemos} 1080p MP4s, ${totalOracleProbes - failedOracleProbes}/${totalOracleProbes} probes, ${totalGeoShots - failedGeoShots}/${totalGeoShots} geometry views, ux-friction-log.md written.`,

@@ -96,7 +96,7 @@ Démarrer ensuite le gateway et le dashboard en mode `owned_sources` avec les r�
   --front-dir front/dist
 ```
 
-Pour l'OIDC facultatif, ajouter `--oidc-config <fichier-privé>` et `--human-oidc-mapping-revision <révision>` au gateway, et `--oidc-web-origin <origine-publique>` au dashboard ([guide SSO](setup/sso/README.fr.md)). Derrière un reverse proxy et `ingress` (Kubernetes), associer `--oidc-trust-relay-client-key` (gateway), `--trust-ingress-client-key` (dashboard, protégé par NetworkPolicy) et `--trusted-forwarder <CIDR,…>` (ingress) pour isoler les seaux anonymes par client ([guide SSO](setup/sso/README.fr.md#démarrer-gateway-et-dashboard-avec-oidc)). En déploiement derrière `ingress`, isoler `--control-listen` via `--control-upstream` ([transport de contrôle](setup/local/README.fr.md#transport-explicite-de-contrôle)).
+Pour l'OIDC facultatif, ajouter `--oidc-config <fichier-privé>` et `--human-oidc-mapping-revision <révision>` au gateway, et `--oidc-web-origin <origine-publique>` au dashboard ([guide SSO](setup/sso/README.fr.md)). Derrière un reverse proxy et `ingress` (Kubernetes), associer `--oidc-trust-relay-client-key` (gateway), `--trust-ingress-client-key` (dashboard, protégé par NetworkPolicy) et `--trusted-forwarder <CIDR,…>` (ingress) pour isoler les seaux anonymes par client ([guide SSO](setup/sso/README.fr.md#démarrer-ou-rouvrir-les-services-oidc-natifs-v1)). En déploiement derrière `ingress`, isoler `--control-listen` via `--control-upstream` ([transport de contrôle](setup/local/README.fr.md#transport-explicite-de-contrôle)).
 
 Pour vérifier les fichiers de configuration avant démarrage, lancer `ai-guard-diagnose` (voir le [guide de diagnostic](setup/diagnostics/README.fr.md)).
 
