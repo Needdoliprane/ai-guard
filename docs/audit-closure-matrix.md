@@ -5,11 +5,12 @@
 > - Audit Codex Astra 6.3 — Mandat 69 (`ASTRA-001..200`) : `/Volumes/Home/MacStudioData/tmp/astra-63-deep-audit/` (`registry.json`, `reports/01..04`, `lots/lot0/history/opus-integration-20261215T020609Z.jsonl`, `lots/lot7/plans/`)
 >
 > **Branche d'intégration** : `feat/m75-opus-astra-closure-and-full-e2e` (base `origin/dev@64e3ed564`)
-> **Commits M75** :
+> **Commits & Promotion M75** :
 > - `e31eba7ae` — Rapatriement & réconciliation des 15 commits privés Astra 6.3 (`876bc837..93a3b097`)
 > - `e23fb1a2b` — Contre-vérification complète Opus 5.5 (40 constats) & clôture de tous les écarts résiduels `ai-guard`
 > - `72057c8b7` — Clôture des plans bloquants Groupe 3 (`ASTRA-006`, `ASTRA-008`, `ASTRA-121`, `ASTRA-125`) + verrouillage des contrats serveur `ASTRA-013/171/181` (exclusion administrative `ASTRA-009/010` strictement préservée)
-> - Démo 57 + matrice d'audit + campagne 1080p intégrale (commit courant)
+> - `9a99c58e3`, `8f4f4353d`, `86135da9c` — Démo 57, matrice d'audit, alignement `OPUS-033`, compactage sockets `broker_presence_cli` (`ASTRA-117`) & campagne vidéo 1080p **61/61 + 5/5 reels** sur `8f4f4353d` (**PR #21** CI NAS `49676760065` `9/9 PASS` → `dev@d64492140` CI `49682659608` `9/9 PASS` → **PR #22** `main@8017c82cdbc3` CI `49683012919` `9/9 PASS`, `publish-oci-control.yaml` `49683013016` `10/10 PASS`)
+> - **Digest OCI attesté unique déployé sur DEV & QA** : `sha-8017c82cdbc3@sha256:8e11be2ebb5a9472db76e9384d10fa4858059ee4d0c79ac90d44ba6f6d11c432` (`SLSA v1`, `SPDX-2.3` `80` paquets, Docker Scout **`0C 0H 0M 0L`**)
 
 ## 1. Synthèse & Verdict Honnête de Tampon V1
 
@@ -18,8 +19,11 @@
 | **Claude Opus 5.5 (`OPUS-###`)** | 40 entrées référençant `ai-guard` (30 primaires + 10 transverses) | **29** (`21` déjà en code vérifiés + `8` écarts fermés en `e23fb1a2b`) | **2** (`OPUS-031` Phase 2 PEP hors-Pod refusé fail-closed ; `OPUS-033` C11 origine dédiée validée en prod/QA) | 0 | **9** (`5` externes seuls : `001, 007, 043, 050, 125` ; `4` mauvais dépôt registre : `074, 145, 167, 176`) |
 | **Codex Astra 6.3 (`ASTRA-###`)** | 30 entrées périmètre `ai-guard` | **21** (`15` commits privés `e31eba7ae` + `4` plans bloquants Groupe 3 `006, 008, 121, 125` + `2` contrats déjà fermés/verrouillés `178, 180`) | 0 | **2** (`ASTRA-009`, `ASTRA-010` — conservation documentaire SEULE, `suspend_mission_for_approval` intact) | **7** (côté consommateur `ovpt-aifm`/`Unleash` avec contrats serveur `ai-guard` verrouillés en CI : `005, 007, 011, 013, 171, 181` + `075` volet Unleash) |
 
-- **Verdict Tampon V1 `ai-guard`** : **REFUSÉ** (décision honnête — zéro faux vert). Bien que **100 % des écarts de code `ai-guard` d'Opus 5.5 et d'Astra 6.3 (hors exclusion administrative `ASTRA-009/010`) soient fermés et prouvés en CI**, la publication V1 reste conditionnée aux gates ouverts (`G05` médiateur P1 web-egress `OPUS-031`, `G07` qualification réelle multi-runtime complète, `G10` limite publiée de charge active 100 workers, conservation documentaire `ASTRA-009/010` et clôture coordonnée des dépôts pairs `ovpt-aifm`/`Unleash`/`ovtp-ops`).
-- **Déploiement DEV / QA & Digest OCI réel** : *mis à jour immédiatement après promotion CI NAS + attestation Docker Scout `0C/0H` + vérification live `verify-k8s-*` (voir `HANDOFF.md` et `/Volumes/Home/MacStudioData/demo/ai-guard/deployments-matrix.md`).*
+- **Verdict Tampon V1 `ai-guard`** : **REFUSÉ** (décision honnête — zéro faux vert). Bien que **100 % des écarts de code `ai-guard` d'Opus 5.5 et d'Astra 6.3 (hors exclusion administrative `ASTRA-009/010`) soient fermés, prouvés en CI NAS et déployés en live DEV/QA avec `0` 5xx sur `--pod-kill`**, la publication V1 reste conditionnée aux gates ouverts (`G05` médiateur P1 web-egress `OPUS-031`, `G07` qualification réelle multi-runtime complète, `G10` limite publiée de charge active 100 workers, conservation documentaire `ASTRA-009/010` et clôture coordonnée des dépôts pairs `ovpt-aifm`/`Unleash`/`ovtp-ops`).
+- **Déploiement Live DEV & QA vérifié (`imageID` réels identiques)** :
+  - **DEV (`3/3` pods)** : `registry.k8s.home.arpa/dev/ai-guard-control@sha256:8e11be2ebb5a9472db76e9384d10fa4858059ee4d0c79ac90d44ba6f6d11c432` — `verify-k8s-interconnect.py --env dev --require-worker-v2` **`14/14` PASS**, `verify-k8s-keycloak.py --env dev` **PASS**, `verify-k8s-logs.py --env dev` `ns=ai-guard 100.0 % JSON / invalid=0 / leaks=0`, sondes TLS strictes `revision=8017c82cdbc3dbe087eeb3134a35e15df1c7442a`, `OPUS-028=200`, `OPUS-033=401/404`, `OPUS-196=200`.
+  - **QA (`5/5` pods HA)** : `docker.io/dolicorp/ai-guard-control@sha256:8e11be2ebb5a9472db76e9384d10fa4858059ee4d0c79ac90d44ba6f6d11c432` — `verify-k8s-ha.py --audit-only --env qa` **`PASS=23, EXEMPT=5, GAP=0`**, **`verify-k8s-ha.py --pod-kill --env qa --target ai-guard` `total=225 ok=225 5xx=0 conn_err=0 max_ms=51.0`**, `verify-k8s-interconnect.py --env qa --require-worker-v2` **`14/14` PASS** (gVisor `OPUS-004` O-4 inclus), `verify-k8s-keycloak.py --env qa --compare-dev` **PASS**, `verify-k8s-logs.py --env qa` `ns=ai-guard 100.0 % JSON / invalid=0 / leaks=0` (`0` secret sur `16 854` lignes).
+  - **Reçu corrélé des pairs (`imageID` réels observés simultanément sur DEV & QA)** : `ovpt-aifm/c12-orchestrator@sha256:7b7f9b96...`, `ovpt-aifm/engine-v1@sha256:d2ed2e46...`, `ovpt-aifm/c14-gateway@sha256:d3783083...`, `unleash@sha256:e6cb252d...`, `ovtp-identity/keycloak@sha256:b12c63c2...` (détail complet dans `HANDOFF.md` §43 et `/Volumes/Home/MacStudioData/demo/ai-guard/deployments-matrix.md`).
 
 ---
 
