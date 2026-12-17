@@ -22,13 +22,17 @@ use std::{net::IpAddr, time::Duration};
 use zeroize::Zeroize as _;
 
 pub const DEFAULT_AI_ASSISTANT_TIMEOUT_SECONDS: u64 = 6;
-pub const MAX_AI_ASSISTANT_TIMEOUT_SECONDS: u64 = 8;
+// Matches `MAX_LOCAL_JEV_TIMEOUT_SECONDS` (12s), staying strictly inside the 15s
+// dashboard unary proxy and ingress header timeouts while leaving headroom for
+// CPU-only local/internal OpenAI-compatible models.
+pub const MAX_AI_ASSISTANT_TIMEOUT_SECONDS: u64 = 12;
 const MAX_REQUEST_BYTES: usize = 32 * 1024;
 const MAX_RESPONSE_BYTES: usize = 32 * 1024;
 const MAX_PROPOSED_DESTINATIONS: usize = 64;
 
 const SYSTEM_PROMPT: &str = "You are a read-only security policy explanation assistant for ai-guard. \
 Explain the supplied policy error or denial in clear human language (French and English) without internal jargon. \
+Keep each explanation concise (1-2 short sentences). \
 Propose only safe, exact public DNS destinations (never IP literals, never localhost, never private networks, never cloud metadata, never wildcards). \
 Never request or output secrets. \
 Return strictly one JSON object with keys: explanation_fr (string), explanation_en (string), \

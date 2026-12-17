@@ -2203,7 +2203,7 @@ mod tests {
                 "--ai-assistant-model",
                 "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB",
                 "--ai-assistant-timeout-seconds",
-                "9",
+                "13",
             ],
             vec!["--ai-assistant-disable-thinking"],
         ] {
@@ -2275,12 +2275,12 @@ mod tests {
             "/run/local-llm/tls.key",
             "--ai-assistant-disable-thinking",
             "--ai-assistant-timeout-seconds",
-            "8",
+            "12",
         ]);
         assert!(matches!(select_jev(&ok, None), Ok(SelectedJev::Local(_))));
         assert!(ok.jev_local_disable_thinking);
         assert!(ok.ai_assistant_disable_thinking);
-        assert_eq!(ok.ai_assistant_timeout_seconds, Some(8));
+        assert_eq!(ok.ai_assistant_timeout_seconds, Some(12));
     }
 
     #[test]
