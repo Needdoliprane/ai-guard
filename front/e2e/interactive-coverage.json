@@ -1191,8 +1191,8 @@
       "modes": ["local_compose", "enterprise", "kubernetes"],
       "roles": ["admin-ai-guard"],
       "api_route": "GET /api/v1/human/admin/usage & /quota",
-      "f5_persistence": "Keeps keyboard focus on Retry during loading (aria-busy, no HTML disabled) and moves focus to pagination nav on recovery",
-      "spec": "e2e/19-res011-012-usage-pagination-and-timestamps.spec.ts"
+      "f5_persistence": "Keeps keyboard focus on Retry during loading (aria-busy, no HTML disabled) and moves focus to pagination nav on recovery (verified without route mocking in React resilience unit suite)",
+      "spec": "tests/usage-refresh-resilience.test.mjs"
     }
   ]
 }
