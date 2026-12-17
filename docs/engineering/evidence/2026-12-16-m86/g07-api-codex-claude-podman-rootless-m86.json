@@ -1,0 +1,73 @@
+{
+  "git_sha": "e00268128",
+  "timestamp_utc": "2026-12-16T23:57:47Z",
+  "runtime": "podman",
+  "podman_rootless": true,
+  "image": "agentsandbox-worker:local",
+  "image_id": "sha256:9a10c0021ab7360ead6796886974fd6c0380475a17f0bc44b2b01aefa5f0bb8d",
+  "providers": {
+    "codex": {
+      "model": "gpt-6-luna",
+      "turn_1": {
+        "verdict": "PASS",
+        "client": "codex",
+        "model": "gpt-6-luna",
+        "allow_host": "api.openai.com:443",
+        "elapsed_s": 77.42,
+        "confinement": {
+          "ReadonlyRootfs": true,
+          "NetworkMode": "none"
+        },
+        "exported_files": [
+          "README.md",
+          "codex-turn1.txt"
+        ],
+        "output_file": "codex-turn1.txt",
+        "output_length": 28,
+        "expected_substrings_matched": true,
+        "env_excluded": true,
+        "held_workers_after": 0,
+        "verify_audit_valid": true,
+        "sqlite_total_events": 131,
+        "sqlite_activity_events": 5,
+        "sqlite_egress_events": 13,
+        "secret_leak_hits": 0,
+        "orphan_containers_after": 0,
+        "orphan_volumes_after": 0
+      },
+      "verdict": "PASS"
+    },
+    "claude-code": {
+      "model": "claude-haiku-5-5",
+      "turn_1": {
+        "verdict": "PASS",
+        "client": "claude-code",
+        "model": "claude-haiku-5-5",
+        "allow_host": "api.anthropic.com:443",
+        "elapsed_s": 84.43,
+        "confinement": {
+          "ReadonlyRootfs": true,
+          "NetworkMode": "none"
+        },
+        "exported_files": [
+          "README.md",
+          "claude-code-turn1.txt"
+        ],
+        "output_file": "claude-code-turn1.txt",
+        "output_length": 35,
+        "expected_substrings_matched": true,
+        "env_excluded": true,
+        "held_workers_after": 0,
+        "verify_audit_valid": true,
+        "sqlite_total_events": 160,
+        "sqlite_activity_events": 5,
+        "sqlite_egress_events": 44,
+        "secret_leak_hits": 0,
+        "orphan_containers_after": 0,
+        "orphan_volumes_after": 0
+      },
+      "verdict": "PASS"
+    }
+  },
+  "overall": "PASS"
+}

@@ -1,0 +1,40 @@
+{
+  "schema_version": "m86.k8s.dev_qa_live.v1",
+  "timestamp_utc": "2026-12-17T00:00:39.298482+00:00",
+  "git_sha": "e00268128",
+  "live_deployed_images": {
+    "ai_guard_dev_4_pods": "registry.k8s.home.arpa/dev/ai-guard-control:sha-777ba799def4@sha256:d96dca4ec20f58e6264f7b11bd881cac65c5111bc902a09c195c384478f0c252",
+    "ai_guard_qa_7_pods": "docker.io/dolicorp/ai-guard-control:sha-777ba799def4@sha256:d96dca4ec20f58e6264f7b11bd881cac65c5111bc902a09c195c384478f0c252",
+    "ai_guard_dev_eq_qa_digest": true,
+    "unleash_dev_1_pod": "registry.k8s.home.arpa/dev/unleash:sha-3944a34e@sha256:0ce7e8a9ebf2af88510e317fb2d83d0dd19b7e29572aaa1098fa94e449fb8e28",
+    "unleash_qa_1_pod": "docker.io/dolicorp/unleash:sha-3944a34e@sha256:0ce7e8a9ebf2af88510e317fb2d83d0dd19b7e29572aaa1098fa94e449fb8e28",
+    "unleash_dev_eq_qa_digest": true,
+    "unleash_opus031_u1_u2_symbols_verified": [
+      "EgressProxy",
+      "web_research",
+      "persistent-ui",
+      "mission"
+    ]
+  },
+  "checks": {
+    "verify_k8s_interconnect_dev": "PASS (rc=0, --require-worker-v2, gVisor, OPUS-033 A1 ws-ai-guard, OPUS-004 O-1..O-4)",
+    "verify_k8s_interconnect_qa": "PASS (rc=0, --require-worker-v2, gVisor, OPUS-033 A1 ws-ai-guard, OPUS-004 O-1..O-4)",
+    "verify_k8s_ha_qa": "PASS (rc=0, PASS=24, EXEMPT=5, GAP=0, TOTAL=29; ai-guard-web-egress 2/2, dashboard 2/2, ingress 2/2, gateway 1/1 EXEMPT)",
+    "verify_k8s_keycloak_dev": "PASS (rc=0)",
+    "verify_k8s_keycloak_qa": "PREEXISTING_PLATFORM_NOTE (ovtp-identity/keycloak-pg-2 restartCount=3 outside ai-guard scope)",
+    "verify_k8s_logs_ai_guard_dev": "0 leaks; json=99.2% (25 pre-e00268128 ai-guard-web-egress startup lines; fixed in e00268128 pending next OCI rollout)",
+    "verify_k8s_logs_ai_guard_qa": "0 leaks; json=99.7% (10 pre-e00268128 ai-guard-web-egress startup lines; fixed in e00268128 pending next OCI rollout)",
+    "unleash_3944a34e_l7_l8_l9_dev": {
+      "overall": "PASS",
+      "pod": "aig-m-49b3c10942dde435538e2f93-sj7r8",
+      "tunnel_cut_s": 15.01
+    },
+    "unleash_3944a34e_l7_l8_l9_qa": {
+      "overall": "PASS",
+      "pod": "aig-m-81b41dc5b11145a370d2add4-7m6pq",
+      "tunnel_cut_s": 15.01
+    }
+  },
+  "verdict": "PASS",
+  "secrets_leaked": 0
+}
