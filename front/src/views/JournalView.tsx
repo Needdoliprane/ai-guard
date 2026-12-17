@@ -5,6 +5,7 @@ import { HumanSuperseded } from "../human-api.ts";
 import type { HumanContext, HumanEvent } from "../human-model.ts";
 import { can } from "../access-model.ts";
 import type { JournalTrends, TrendWindow } from "../journal-trends-model.ts";
+import { JOURNAL_MAX_EVENTS } from "../journal-store.ts";
 import {
   humanEventKind,
   humanEventSource,
@@ -63,11 +64,12 @@ export function JournalView({
   const toast = useToast();
   const readingList = useRef(false);
   const retryList = useRef<HTMLButtonElement>(null);
+  const newestButton = useRef<HTMLButtonElement>(null);
   const journal = useRef<HTMLDivElement>(null);
   const canStream = can(context, "events_stream");
   const canTrends = can(context, "journal_trends_read");
 
-  const [events, setEvents] = useState<HumanEvent[]>([]);
+  const [{ events, history }, setList] = useState({ events: [] as HumanEvent[], history: false, trimmed: false });
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -123,6 +125,7 @@ export function JournalView({
   const openJournal = useCallback(async () => {
     abortRef.current?.abort();
     streamAbortRef.current?.abort();
+    setLiveStatus("off");
     const controller = new AbortController();
     abortRef.current = controller;
     olderPending.current = false;
@@ -136,7 +139,7 @@ export function JournalView({
       const button = retryList.current;
       if (button && button.ownerDocument.activeElement === button) journal.current?.focus();
       setError(null);
-      setEvents(page.items);
+      setList({ events: page.items, history: false, trimmed: false });
       setNextCursor(page.next_cursor);
       setLoading(false);
 
@@ -148,16 +151,19 @@ export function JournalView({
             { view: "metadata", cursor: page.live_cursor, limit: 100 },
             streamCtrl.signal,
             (batch) => {
-              if (batch.items.length === 0) return;
-              setEvents((prev) => {
-                const seen = new Set(prev.map((e) => e.metadata.id));
+              if (streamCtrl.signal.aborted || batch.items.length === 0) return;
+              setList((prev) => {
+                if (prev.history) return prev;
+                const seen = new Set(prev.events.map((e) => e.metadata.id));
                 const fresh = batch.items.filter((e) => !seen.has(e.metadata.id));
                 if (fresh.length === 0) return prev;
-                return [...fresh.reverse(), ...prev].slice(0, 1000);
+                const rows = [...fresh.reverse(), ...prev.events];
+                return { events: rows.slice(0, JOURNAL_MAX_EVENTS), history: false,
+                  trimmed: prev.trimmed || rows.length > JOURNAL_MAX_EVENTS };
               });
             },
             (status) => {
-              setLiveStatus(status === "closed" ? "off" : status);
+              if (!streamCtrl.signal.aborted) setLiveStatus(status === "closed" ? "off" : status);
             },
           )
           .catch(() => {
@@ -167,7 +173,7 @@ export function JournalView({
     } catch (err) {
       if (!controller.signal.aborted && !(err instanceof HumanSuperseded)) {
         // Retire displayed events, details, and stream state immediately on refusal or outage.
-        setEvents([]);
+        setList({ events: [], history: false, trimmed: false });
         setNextCursor(null);
         setSelectedEvent(null);
         setLiveStatus("off");
@@ -175,7 +181,11 @@ export function JournalView({
         setLoading(false);
       }
     } finally {
-      if (!controller.signal.aborted) readingList.current = false;
+      if (!controller.signal.aborted) {
+        readingList.current = false;
+        const button = newestButton.current;
+        if (button && button.ownerDocument.activeElement === button) journal.current?.focus();
+      }
     }
   }, [api, canStream, t]);
 
@@ -190,6 +200,12 @@ export function JournalView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [context.id, refreshSignal]);
 
+  useEffect(() => {
+    if (!history) return;
+    streamAbortRef.current?.abort();
+    setLiveStatus("off");
+  }, [history]);
+
   const loadOlder = async () => {
     const signal = abortRef.current?.signal;
     if (!signal || signal.aborted || !nextCursor || olderPending.current) return;
@@ -198,9 +214,15 @@ export function JournalView({
     try {
       const page = await api.recentEvents({ view: "metadata", cursor: nextCursor, limit: 100 }, signal);
       if (signal.aborted) return;
-      setEvents((prev) => {
-        const seen = new Set(prev.map((e) => e.metadata.id));
-        return [...prev, ...page.items.filter((e) => !seen.has(e.metadata.id))].slice(0, 1000);
+      setList((prev) => {
+        const seen = new Set(prev.events.map((e) => e.metadata.id));
+        const older = page.items.filter((e) => !seen.has(e.metadata.id));
+        if (!older.length) return prev;
+        // A live update may have evicted rows between the displayed tail and this cursor.
+        if (prev.trimmed) return { events: older, history: true, trimmed: false };
+        const rows = [...prev.events, ...older];
+        return { events: rows.slice(-JOURNAL_MAX_EVENTS),
+          history: prev.history || rows.length > JOURNAL_MAX_EVENTS, trimmed: false };
       });
       const button = olderButton.current;
       if (!page.next_cursor && button && button.ownerDocument.activeElement === button) shownCount.current?.focus();
@@ -655,6 +677,18 @@ export function JournalView({
         </Card>
       )}
 
+      {history && (
+        <div className="flex flex-wrap items-center gap-3">
+          <span role="status">
+            {locale === "fr" ? "Historique" : "History"}
+            {canStream && (locale === "fr" ? " · Direct suspendu" : " · Live updates paused")}
+          </span>
+          <Button ref={newestButton} variant="secondary" size="sm" loading={loading} data-testid="journal-newest"
+            onClick={() => { if (!readingList.current) void openJournal(); }}>
+            {locale === "fr" ? "Revenir aux plus récents" : "Return to newest"}
+          </Button>
+        </div>
+      )}
       {!loading && !error && (
         <div className="flex flex-wrap items-center justify-between gap-3">
           <span ref={shownCount} tabIndex={-1} className="text-sm" data-testid="journal-shown-count">
