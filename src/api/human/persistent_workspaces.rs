@@ -485,7 +485,7 @@ async fn kill_data_workspace(
             "review_permissions",
         ));
     };
-    if service.tenant_id() != tenant_uuid {
+    if !service.is_allowed_tenant(tenant_uuid) {
         return Err(failure(
             StatusCode::FORBIDDEN,
             "permission_denied",
@@ -505,7 +505,8 @@ async fn kill_data_workspace(
     let revocation_id = format!("human-dws-ks-{}", Uuid::new_v4());
     let ks = Arc::clone(state.kill_switch());
     let report = service
-        .kill_switch_revoke_data_workspace(
+        .kill_switch_revoke_data_workspace_for_tenant(
+            tenant_uuid,
             data_workspace_id,
             &revocation_id,
             &caller.principal_id,
