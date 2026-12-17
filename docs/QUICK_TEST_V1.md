@@ -19,11 +19,15 @@
 | **Local SSO (`ovtp-ops`)** | Keycloak OIDC (realm `ai-guard`) | `https://sso.ovpt.test:18440/realms/ai-guard` | Console admin loopback uniquement : `https://sso.ovpt.test:18441/admin/` |
 | **K8s DEV** (`LB 192.168.1.215`) | Dashboard OVPT `ai-guard` | `https://ai-guard.dev.k8s.home.arpa/` | `4/4` pods (`gateway`, `dashboard`, `ingress`, `ai-guard-web-egress`) · Harbor LAN `sha-dc7e28afe702@sha256:02fab16b...` · CA `homelab-dev-ca.crt` |
 | **K8s DEV** | Proxy UI Workspace dédié (`OPUS-033`) | `https://ws-ai-guard.dev.k8s.home.arpa/` | Origine strictement distincte du dashboard admin (composant wildcard opt-in : `https://w-<uuid>.ws.ai-guard.dev.k8s.home.arpa/`) |
+| **K8s DEV Airgap** (`ai-guard-airgap`) | Dashboard OVPT `ai-guard` **Stack 2 Airgap B2B** | `https://ai-guard-airgap.dev.k8s.home.arpa/` | `3/3` pods (`gateway`, `dashboard`, `ingress`), `0` egress Internet, IA locale mTLS `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB` (`ovtp-local-llm:8443`) · Harbor LAN `sha-67caaafc3b0b@sha256:8e727660...` |
+| **K8s DEV Airgap** (`ai-guard-airgap`) | Proxy UI Workspace dédié Airgap (`OPUS-033`) | `https://ws-ai-guard-airgap.dev.k8s.home.arpa/` | Origine dédiée Stack 2 (`401` sans cookie sur `/ui-proxy/workspaces/<uuid>/`, `404` sur `/auth/oidc/status`) |
 | **K8s DEV** | Keycloak OIDC DEV (`ai-guard`) | `https://sso.dev.k8s.home.arpa/realms/ai-guard` | Console admin : `https://sso-admin.dev.k8s.home.arpa/admin/` |
 | **K8s DEV** | Services pairs (Scribe / AIFM) | `https://scribe.dev.k8s.home.arpa/` · `https://aifm.dev.k8s.home.arpa/` | Même realm/CA `homelab-dev-ca.crt` |
 | **K8s DEV** | VictoriaLogs (`ovtp-logging`) | `http://127.0.0.1:9428/select/vmui/` *(via port-forward)* | Service interne uniquement : `kubectl --context dev -n ovtp-logging port-forward svc/victoria-logs 9428:9428` |
 | **K8s QA** (`LB 192.168.1.230`) | Dashboard OVPT `ai-guard` (**HA 2 réplicas**) | `https://ai-guard.qa.k8s.home.arpa/` | `7/7` pods (`dashboard 2/2`, `ingress 2/2`, `ai-guard-web-egress 2/2`, `gateway 1/1`) · Docker Hub public `sha-dc7e28afe702@sha256:02fab16b...` |
 | **K8s QA** | Proxy UI Workspace dédié (`OPUS-033`) | `https://ws-ai-guard.qa.k8s.home.arpa/` | Retourne `401 missing_session_cookie` sur `/ui-proxy/workspaces/` sans cookie et `404` sur `/auth/oidc/status` |
+| **K8s QA Airgap** (`ai-guard-airgap`) | Dashboard OVPT `ai-guard` **Stack 2 Airgap B2B (HA 2 réplicas)** | `https://ai-guard-airgap.qa.k8s.home.arpa/` | `5/5` pods (`dashboard 2/2`, `ingress 2/2`, `gateway 1/1`), `0` egress Internet, IA locale mTLS `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB` · Docker Hub `sha-67caaafc3b0b@sha256:8e727660...` (même digest que DEV) |
+| **K8s QA Airgap** (`ai-guard-airgap`) | Proxy UI Workspace dédié Airgap (`OPUS-033`) | `https://ws-ai-guard-airgap.qa.k8s.home.arpa/` | Origine dédiée Stack 2 (`401` sans cookie sur `/ui-proxy/workspaces/<uuid>/`, `404` sur `/auth/oidc/status`) |
 | **K8s QA** | Keycloak OIDC QA (**HA 2 réplicas**) | `https://sso.qa.k8s.home.arpa/realms/ai-guard` | Console admin : `https://sso-admin.qa.k8s.home.arpa/admin/` |
 | **K8s QA** | Services pairs (Scribe / AIFM) | `https://scribe.qa.k8s.home.arpa/` · `https://aifm.qa.k8s.home.arpa/` | CA `homelab-qa-ca.crt` |
 | **K8s QA** | VictoriaLogs (`ovtp-logging`) | `http://127.0.0.1:9428/select/vmui/` *(via port-forward)* | `kubectl --context qa -n ovtp-logging port-forward svc/victoria-logs 9428:9428` (`POST /select/logsql/query`) |
@@ -32,8 +36,8 @@
 
 ```text
 127.0.0.1     sso.ovpt.test
-192.168.1.215 ai-guard.dev.k8s.home.arpa ws-ai-guard.dev.k8s.home.arpa sso.dev.k8s.home.arpa sso-admin.dev.k8s.home.arpa scribe.dev.k8s.home.arpa aifm.dev.k8s.home.arpa
-192.168.1.230 ai-guard.qa.k8s.home.arpa  ws-ai-guard.qa.k8s.home.arpa  sso.qa.k8s.home.arpa  sso-admin.qa.k8s.home.arpa  scribe.qa.k8s.home.arpa  aifm.qa.k8s.home.arpa
+192.168.1.215 ai-guard.dev.k8s.home.arpa ws-ai-guard.dev.k8s.home.arpa ai-guard-airgap.dev.k8s.home.arpa ws-ai-guard-airgap.dev.k8s.home.arpa sso.dev.k8s.home.arpa sso-admin.dev.k8s.home.arpa scribe.dev.k8s.home.arpa aifm.dev.k8s.home.arpa
+192.168.1.230 ai-guard.qa.k8s.home.arpa  ws-ai-guard.qa.k8s.home.arpa  ai-guard-airgap.qa.k8s.home.arpa  ws-ai-guard-airgap.qa.k8s.home.arpa  sso.qa.k8s.home.arpa  sso-admin.qa.k8s.home.arpa  scribe.qa.k8s.home.arpa  aifm.qa.k8s.home.arpa
 ```
 
 ---

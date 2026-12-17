@@ -1,0 +1,138 @@
+{
+  "mandate": "M88",
+  "env": "dev",
+  "namespace": "ai-guard-airgap",
+  "timestamp_utc": "2026-12-17T09:43:48Z",
+  "origin": "https://ai-guard-airgap.dev.k8s.home.arpa",
+  "ws_origin": "https://ws-ai-guard-airgap.dev.k8s.home.arpa",
+  "checks": {
+    "pods_ready_and_secret_isolation": "PASS",
+    "https_dashboard_root": 200,
+    "https_healthz": 200,
+    "https_api_status": 200,
+    "https_oidc_status": 200,
+    "https_ws_oidc_status_404": 404,
+    "https_ws_ui_proxy_unauth_401": 401,
+    "https_stack1_api_status": 200,
+    "oidc_pkce_login": {
+      "status": "PASS",
+      "latency_ms": 1346
+    }
+  },
+  "image_id": "registry.k8s.home.arpa/dev/ai-guard-control@sha256:8e727660ff2be3cc39bc56fc9e506ad9527542e83bacd0f8296dfb3943488beb",
+  "pods": [
+    {
+      "name": "dashboard-57c74996c7-dqxqf",
+      "app": "dashboard",
+      "ready": true,
+      "restarts": 0,
+      "image": "sha256:0dce0a6600ffaaf031d89737bd552763c8d83080ff49f53983689c10e90d674e",
+      "imageID": "registry.k8s.home.arpa/dev/ai-guard-control@sha256:8e727660ff2be3cc39bc56fc9e506ad9527542e83bacd0f8296dfb3943488beb"
+    },
+    {
+      "name": "gateway-8cbd98d6c-ff9g8",
+      "app": "gateway",
+      "ready": true,
+      "restarts": 0,
+      "image": "sha256:0dce0a6600ffaaf031d89737bd552763c8d83080ff49f53983689c10e90d674e",
+      "imageID": "registry.k8s.home.arpa/dev/ai-guard-control@sha256:8e727660ff2be3cc39bc56fc9e506ad9527542e83bacd0f8296dfb3943488beb"
+    },
+    {
+      "name": "ingress-8c94d6956-gv2wg",
+      "app": "ingress",
+      "ready": true,
+      "restarts": 0,
+      "image": "sha256:0dce0a6600ffaaf031d89737bd552763c8d83080ff49f53983689c10e90d674e",
+      "imageID": "registry.k8s.home.arpa/dev/ai-guard-control@sha256:8e727660ff2be3cc39bc56fc9e506ad9527542e83bacd0f8296dfb3943488beb"
+    }
+  ],
+  "oidc_provider_label": "OVPT Keycloak DEV Airgap (ai-guard)",
+  "admin_configuration_keys": [
+    "authorization_version",
+    "context_id",
+    "entries",
+    "evaluated_at",
+    "read_receipt",
+    "version"
+  ],
+  "admin_configuration_decision_engine": [
+    {
+      "axis": "storage",
+      "key": "backend",
+      "value": "sqlite",
+      "provenance": "configured"
+    },
+    {
+      "axis": "decision",
+      "key": "engine",
+      "value": "local_model",
+      "provenance": "configured"
+    },
+    {
+      "axis": "decision",
+      "key": "selection",
+      "value": "environment",
+      "provenance": "configured"
+    },
+    {
+      "axis": "providers",
+      "key": "availability",
+      "value": "unknown",
+      "provenance": "unknown"
+    }
+  ],
+  "capabilities_ai_assistant": {
+    "enabled": true,
+    "provider_label": "internal-openai (nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB)"
+  },
+  "live_nemotron_explain_attempts": 1,
+  "live_nemotron_explain": {
+    "status": "PASS",
+    "attempts": 1,
+    "source": "ai_assistant",
+    "provider_label": "internal-openai (nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB)",
+    "latency_ms": 9139,
+    "explanation_fr_len": 147,
+    "explanation_en_len": 134
+  },
+  "worker_v2_gvisor_egress": {
+    "uname": "Linux m88-worker-v2-egress-probe 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016 x86_64 Linux",
+    "secret_env": "",
+    "has_llm_dir": false,
+    "api_openai_443": "BLOCKED:curl_28",
+    "openrouter_443": "BLOCKED:curl_28",
+    "huggingface_443": "BLOCKED:curl_28",
+    "direct_ip_1_1_1_1_443": "BLOCKED:curl_28",
+    "local_llm_8443": "BLOCKED:curl_28",
+    "stack1_c12_8446": "BLOCKED:curl_28",
+    "stack1_gw_8443": "BLOCKED:curl_28",
+    "stack2_c12_8446": "OPEN:curl_60"
+  },
+  "aifm_airgap_interconnect": {
+    "healthz": 200,
+    "policy_obs": 200,
+    "policy_fresh": true,
+    "no_bearer": 401,
+    "no_mtls": "REJECTED:SSLError",
+    "b1_policy_mismatch": 409,
+    "worker_v2_web_status": 503,
+    "worker_v2_web_body": "{\"schema_version\":\"ai-guard.aifm-error.v1\",\"code\":\"SANDBOX_NOT_QUALIFIED\",\"message\":\"gVisor RuntimeClass or j05 deny-all NetworkPolicy is not qualified\",\"retryable\":false,\"correlation_id\":\"aea5e481-94",
+    "worker_v2_create_status": 202,
+    "worker_v2_create_body": "{\"schema_version\":\"ai-guard.mission-observation.v1\",\"operation_id\":\"d6304322-5623-491b-8652-91f7329a61ff\",\"admission_id\":\"792668e7-974c-4f2f-b568-94d397ce1d0b\",\"accepted\":true,\"state\":\"pod_observed\",\"generation\":1,\"policy_generation\":1,\"cluster_id\":\"homelab-k8s-dev\",\"namespace\":\"ai-guard-airgap\",\"jo",
+    "worker_v2_obs_status": 200,
+    "worker_v2_job_name": "aig-m-84fbee7fc6591cccd08b0236",
+    "worker_v2_cancel_status": 202,
+    "worker_v2_remove_status": 202
+  },
+  "cross_stack_negative": {
+    "ovpt_aifm_to_ai_guard_airgap_8443": "BLOCKED:TimeoutError"
+  },
+  "stack1_ai_guard_ready": "4/4",
+  "residual_jobs": 0,
+  "live_ndjson": {
+    "total_lines": 113,
+    "invalid_lines": 0,
+    "sample": []
+  },
+  "verdict": "PASS"
+}
