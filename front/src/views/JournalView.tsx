@@ -239,6 +239,8 @@ export function JournalView({
     });
   }, [decisionFilter, events, locale, search, workspaceFilter]);
 
+  const recentMatches = filtered.slice(0, 25);
+
   const trendPoints = useMemo<ActivityLatencyPoint[]>(() => {
     if (!trends) return [];
     const fmt =
@@ -492,6 +494,22 @@ export function JournalView({
           ))}
         </div>
       </div>
+
+      {!loading && !error && recentMatches.length > 0 && (
+        <div className="flex flex-wrap items-center gap-3 text-sm">
+          <p>{locale === "fr" ? "Répartition des dernières lignes affichées" : "Latest matching rows"} ({recentMatches.length})</p>
+          <dl className="flex flex-wrap gap-3">
+            {(["allow", "deny", "review", null] as const).map((outcome) => (
+              <div key={outcome ?? "none"} className="flex items-center gap-1">
+                <dt>{decisionText(outcome)}</dt>
+                <dd className="font-semibold tabular-nums" data-testid={"journal-count-" + (outcome ?? "none")}>
+                  {recentMatches.filter((event) => event.metadata.decision === outcome).length}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+      )}
 
       {workspaceOptions.length > 0 ? (
         <div

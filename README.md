@@ -40,6 +40,7 @@ The decision total uses telemetry for the selected period or a complete activity
 - Quota gauges show tenths of a percent. A dash means the maximum is zero. A positive ratio below 0.1% appears as “< 0.1%”.
 - Day labels such as “yesterday” match the local date in the tooltip.
 - Resource counts follow the selected language, including “1 session” and “1 agent”.
+- The local Activity Log breakdown counts up to 25 of the newest matching rows, including unspecified decisions. CSV and Markdown include all matching rows already loaded.
 - Each latency point represents a measurement, including zero. A gap means there was no measurement in that interval.
 </details>
 
