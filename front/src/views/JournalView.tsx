@@ -61,6 +61,9 @@ export function JournalView({
 }) {
   const { t, locale } = useI18n();
   const toast = useToast();
+  const readingList = useRef(false);
+  const retryList = useRef<HTMLButtonElement>(null);
+  const journal = useRef<HTMLDivElement>(null);
   const canStream = can(context, "events_stream");
   const canTrends = can(context, "journal_trends_read");
 
@@ -124,11 +127,14 @@ export function JournalView({
     olderPending.current = false;
     setLoadingOlder(false);
     setLoading(true);
-    setError(null);
+    readingList.current = true;
 
     try {
       const page = await api.recentEvents({ view: "metadata", limit: 100 }, controller.signal);
       if (controller.signal.aborted) return;
+      const button = retryList.current;
+      if (button && button.ownerDocument.activeElement === button) journal.current?.focus();
+      setError(null);
       setEvents(page.items);
       setNextCursor(page.next_cursor);
       setLoading(false);
@@ -164,9 +170,11 @@ export function JournalView({
         setNextCursor(null);
         setSelectedEvent(null);
         setLiveStatus("off");
-        setError(err instanceof Error ? err.message : t("unavailable"));
+        setError((err instanceof Error && err.message.trim()) || t("unavailable"));
         setLoading(false);
       }
+    } finally {
+      if (!controller.signal.aborted) readingList.current = false;
     }
   }, [api, canStream, t]);
 
@@ -297,7 +305,7 @@ export function JournalView({
     p === "observed" ? t("observed") : p === "declared" ? t("declared") : t("inferred");
 
   return (
-    <div className="space-y-6" data-testid="journal-view">
+    <div ref={journal} tabIndex={-1} role="region" aria-label={t("journalTitle")} className="space-y-6" data-testid="journal-view">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <div className="flex flex-wrap items-center gap-2.5">
@@ -363,13 +371,15 @@ export function JournalView({
         </DropdownMenu.Root>
       </div>
 
-      {!loading && error ? (
+      {error ? (
         <div
-          role="alert"
+          role={loading ? "status" : "alert"}
           className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--rose-border)] bg-[var(--rose-bg)] px-5 py-4 text-sm text-[var(--rose-ink)]"
         >
-          <span>{error}</span>
-          <Button variant="secondary" size="sm" onClick={() => void openJournal()}>
+          <span>{loading ? t("loading") : error}</span>
+          <Button ref={retryList} variant="secondary" size="sm" loading={loading} onClick={() => {
+            if (!readingList.current) void openJournal();
+          }}>
             {t("retry")}
           </Button>
         </div>
@@ -526,7 +536,7 @@ export function JournalView({
       ) : null}
 
       {/* Events Table */}
-      {loading ? (
+      {error ? null : loading ? (
         <TableSkeleton rows={5} />
       ) : filtered.length === 0 ? (
         <EmptyState

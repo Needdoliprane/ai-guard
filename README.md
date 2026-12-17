@@ -30,6 +30,7 @@ The decision total uses telemetry for the selected period or a complete activity
 - In the Activity Log, changing the period clears the chart until the selected period loads.
 - Refreshing the Activity Log starts a new list. A late reply to **Load older** can no longer change its rows or the position of the next page.
 - If the activity chart is unavailable, choose **Retry** to reload that period without reloading the event list. The button keeps focus while loading. When the chart returns, it receives focus if you stayed on the button.
+- If the Activity Log list is unavailable, choose **Retry**. The empty selection message appears only after a successful read.
 - The Activity Log bars include events with no recorded outcome under “Unspecified”.
 - The Activity Log counts matching rows among the events already loaded. Choose **Load older** even when a filter currently matches no rows. CSV and Markdown include the matching rows in table order.
 - If the list in **Quotas & Usage** fails to load, choose **Retry**. An empty list means the read succeeded.
