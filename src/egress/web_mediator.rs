@@ -377,6 +377,7 @@ where
         let mut state = ConnectState::new(self.clock.now_ms());
         let mut head_buf = Vec::with_capacity(1024);
         let mut chunk = [0u8; 1024];
+        let head_deadline = tokio::time::Instant::now() + HEAD_READ_TIMEOUT;
 
         let (bearer_token, sanitized_head) = loop {
             match parse_authenticated_connect_head(&head_buf) {
@@ -387,11 +388,9 @@ where
                         return Ok(HandleOutcome::BadRequest);
                     }
                     let max_read = chunk.len().min(remaining);
-                    let read_res = tokio::time::timeout(
-                        HEAD_READ_TIMEOUT,
-                        client.read(&mut chunk[..max_read]),
-                    )
-                    .await;
+                    let read_res =
+                        tokio::time::timeout_at(head_deadline, client.read(&mut chunk[..max_read]))
+                            .await;
                     match read_res {
                         Ok(Ok(0)) => return Ok(HandleOutcome::BadRequest),
                         Ok(Ok(n)) => head_buf.extend_from_slice(&chunk[..n]),
@@ -753,6 +752,47 @@ mod tests {
         let mut out = Vec::new();
         let _ = stream.read_to_end(&mut out).await;
         String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// CLD-003: the CONNECT head has ONE overall deadline; trickling bytes must not extend it.
+    #[tokio::test]
+    async fn slowloris_head_trickle_is_rejected_within_overall_deadline() {
+        let mediator = WebEgressMediator::new(
+            Arc::new(MockTokenReviewer {
+                expected_token: "fake-token".into(),
+                pod_uid: "pod".into(),
+                calls: AtomicUsize::new(0),
+            }),
+            Arc::new(SequenceResolver {
+                responses: Mutex::new(vec![]),
+                calls: AtomicUsize::new(0),
+            }),
+            Arc::new(MockEvaluator::allowing(1_000_000)),
+            Arc::new(RecordingDialer::new_echo()),
+            Arc::new(ManualClock::new(1_000)),
+            MediatorConfig::default(),
+        );
+        let (mut client, server) = tokio::io::duplex(4096);
+        let trickler = tokio::spawn(async move {
+            let _ = client
+                .write_all(b"CONNECT a.example.org:443 HTTP/1.1\r\n")
+                .await;
+            for _ in 0..100 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if client.write_all(b"X").await.is_err() {
+                    return;
+                }
+            }
+        });
+        let outcome = tokio::time::timeout(
+            HEAD_READ_TIMEOUT + Duration::from_secs(2),
+            mediator.handle_connection(server),
+        )
+        .await
+        .expect("head read must end by the overall deadline")
+        .unwrap();
+        assert_eq!(outcome, HandleOutcome::BadRequest);
+        trickler.abort();
     }
 
     /// OPUS-031 G6a: missing Proxy-Authorization -> 407, invalid token -> 403,
