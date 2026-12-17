@@ -485,15 +485,23 @@ async fn put_policy_revision(
     let installation_id = parse_canonical_uuid(&installation_raw)?;
     let revision = parse_positive_revision(&revision_raw)?;
     verify_scope_async(&service, &identity, installation_id).await?;
-    if !identity.role.can_write_policy() {
+    if !identity.role.can_write_policy() || identity.tenant_id != service.tenant_id() {
         audit_forbidden_role(
             &service,
             &identity,
             "PUT",
             AIFM_POLICY_REVISION_PATH,
-            "role_forbidden",
+            if identity.tenant_id != service.tenant_id() {
+                "primary_tenant_required"
+            } else {
+                "role_forbidden"
+            },
         )
         .await;
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    if header_tenant.is_some_and(|t| t != service.tenant_id()) {
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
     let request: PutPolicyRevisionRequestV1 =
@@ -540,15 +548,23 @@ async fn activate_policy(
     } = auth;
     let installation_id = parse_canonical_uuid(&installation_raw)?;
     verify_scope_async(&service, &identity, installation_id).await?;
-    if !identity.role.can_write_policy() {
+    if !identity.role.can_write_policy() || identity.tenant_id != service.tenant_id() {
         audit_forbidden_role(
             &service,
             &identity,
             "POST",
             AIFM_POLICY_ACTIVATIONS_PATH,
-            "role_forbidden",
+            if identity.tenant_id != service.tenant_id() {
+                "primary_tenant_required"
+            } else {
+                "role_forbidden"
+            },
         )
         .await;
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    if header_tenant.is_some_and(|t| t != service.tenant_id()) {
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
     let request: PolicyActivationRequestV1 =
@@ -620,6 +636,55 @@ struct ListDataWorkspaceScopedQuery {
     data_workspace_id: Option<String>,
 }
 
+const HEADER_AIFM_TENANT_ID: &str = "x-aiguard-tenant-id";
+
+fn extract_optional_tenant_header(headers: &HeaderMap) -> AifmApiResult<Option<Uuid>> {
+    let mut vals = headers.get_all(HEADER_AIFM_TENANT_ID).iter();
+    let Some(val) = vals.next() else {
+        return Ok(None);
+    };
+    if vals.next().is_some() {
+        return Err(err_code(AifmErrorCodeV1::InvalidRequest));
+    }
+    let s = val
+        .to_str()
+        .map_err(|_| err_code(AifmErrorCodeV1::InvalidRequest))?
+        .trim();
+    if s.is_empty() {
+        return Err(err_code(AifmErrorCodeV1::InvalidRequest));
+    }
+    Ok(Some(parse_canonical_uuid(s)?))
+}
+
+fn merge_tenant_scope(
+    body_id: Option<Uuid>,
+    header_id: Option<Uuid>,
+) -> AifmApiResult<Option<Uuid>> {
+    if let Some(id) = body_id
+        && id.is_nil()
+    {
+        return Err(err_code(AifmErrorCodeV1::InvalidRequest));
+    }
+    if let (Some(b), Some(h)) = (body_id, header_id)
+        && b != h
+    {
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
+    Ok(body_id.or(header_id))
+}
+
+fn resolve_request_tenant(
+    service: &AifmService,
+    mut identity: AifmMachineIdentity,
+    header_tenant: Option<Uuid>,
+) -> AifmApiResult<(AifmMachineIdentity, Uuid)> {
+    let effective = service
+        .resolve_effective_tenant(&identity, header_tenant)
+        .map_err(err_response)?;
+    identity.tenant_id = effective;
+    Ok((identity, effective))
+}
+
 fn extract_optional_data_workspace_header(headers: &HeaderMap) -> AifmApiResult<Option<Uuid>> {
     let Some(val) = headers.get(crate::observability::HEADER_DATA_WORKSPACE_ID) else {
         return Ok(None);
@@ -686,9 +751,12 @@ async fn submit_mission_operation(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, _) = resolve_request_tenant(&service, identity, header_tenant)?;
     let header_dws = extract_optional_data_workspace_header(&headers)?;
     let mut request: MissionOperationRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    let _ = merge_tenant_scope(Some(request.mission.tenant_id), header_tenant)?;
     request.mission.data_workspace_id =
         merge_data_workspace_scope(request.mission.data_workspace_id, header_dws)?;
     let (status, obs) = service
@@ -719,6 +787,8 @@ async fn list_mission_operations(
     } = auth;
     let installation_id = parse_canonical_uuid(&installation_raw)?;
     verify_scope_async(&service, &identity, installation_id).await?;
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, tenant_id) = resolve_request_tenant(&service, identity, header_tenant)?;
     let axum::extract::Query(q) = query.map_err(|_| err_code(AifmErrorCodeV1::InvalidRequest))?;
     let query_dws = match q.data_workspace_id {
         Some(raw) => Some(parse_canonical_uuid(&raw)?),
@@ -726,7 +796,6 @@ async fn list_mission_operations(
     };
     let header_dws = extract_optional_data_workspace_header(&headers)?;
     let dws_filter = merge_data_workspace_scope(query_dws, header_dws)?;
-    let tenant_id = service.tenant_id();
     let list = tokio::task::spawn_blocking(move || {
         service.list_mission_operations_scoped(&identity, installation_id, dws_filter, 200)
     })
@@ -751,6 +820,9 @@ async fn get_mission_operation(
     } = auth;
     let installation_id = parse_canonical_uuid(&installation_raw)?;
     let operation_id = parse_canonical_uuid(&operation_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, _) = resolve_request_tenant(&service, identity, header_tenant)?;
     let header_dws = extract_optional_data_workspace_header(&headers)?;
     let obs = service
         .get_mission_operation(&identity, installation_id, operation_id)
@@ -782,6 +854,9 @@ async fn observe_mission_admission(
     } = auth;
     let installation_id = parse_canonical_uuid(&installation_raw)?;
     let mission_id = parse_canonical_uuid(&mission_raw)?;
+    verify_scope_async(&service, &identity, installation_id).await?;
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, _) = resolve_request_tenant(&service, identity, header_tenant)?;
     let header_dws = extract_optional_data_workspace_header(&headers)?;
     let view = service
         .observe_mission_admission(&identity, installation_id, mission_id)
@@ -832,6 +907,8 @@ async fn cancel_mission_operation(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, effective_tenant) = resolve_request_tenant(&service, identity, header_tenant)?;
     let header_dws = extract_optional_data_workspace_header(&headers)?;
     let mut request: MissionMutationRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
@@ -876,10 +953,10 @@ async fn cancel_mission_operation(
             Ok((status, Json(obs)).into_response())
         }
         Err(err) => {
-            if let Some((mission_id, pod_uid, true)) =
-                service.lookup_operation_kill_switch_target(operation_id)
+            if let Some((mission_id, pod_uid, true)) = service
+                .lookup_operation_kill_switch_target_for_tenant(operation_id, effective_tenant)
             {
-                let tenant_id = service.tenant_id().to_string();
+                let tenant_id = effective_tenant.to_string();
                 let revocation_id = format!("aifm-cancel-{req_id}");
                 state.kill_switch().bind_mission_egress(
                     &tenant_id,
@@ -939,6 +1016,8 @@ async fn remove_mission_operation(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, _) = resolve_request_tenant(&service, identity, header_tenant)?;
     let header_dws = extract_optional_data_workspace_header(&headers)?;
     let mut request: MissionMutationRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
@@ -990,6 +1069,14 @@ async fn suspend_mission_for_approval(
             "role_forbidden",
         )
         .await;
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, effective_tenant) = resolve_request_tenant(&service, identity, header_tenant)?;
+    // ASTRA-009/010 administrative freeze keeps `AifmService::suspend_mission_for_approval`
+    // pinned to `self.tenant_id`; refuse secondary-tenant callers fail-closed here so they
+    // can never mutate a primary-tenant operation.
+    if effective_tenant != service.tenant_id() {
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
     let header_dws = extract_optional_data_workspace_header(&headers)?;
@@ -1072,6 +1159,8 @@ async fn resume_mission_operation(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, _) = resolve_request_tenant(&service, identity, header_tenant)?;
     let header_dws = extract_optional_data_workspace_header(&headers)?;
     let mut request: MissionResumeRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
@@ -1091,6 +1180,7 @@ async fn resume_mission_operation(
 async fn get_warm_pool_status(
     auth: AifmAuthenticated,
     Path(installation_raw): Path<String>,
+    headers: HeaderMap,
 ) -> AifmApiResult<Response> {
     let AifmAuthenticated {
         service,
@@ -1099,6 +1189,8 @@ async fn get_warm_pool_status(
     } = auth;
     let installation_id = parse_canonical_uuid(&installation_raw)?;
     verify_scope_async(&service, &identity, installation_id).await?;
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, _) = resolve_request_tenant(&service, identity, header_tenant)?;
     if !identity.role.can_read_mission() {
         audit_forbidden_role(
             &service,
@@ -1131,15 +1223,23 @@ async fn admit_warm_pool_virgin_pod(
     } = auth;
     let installation_id = parse_canonical_uuid(&installation_raw)?;
     verify_scope_async(&service, &identity, installation_id).await?;
-    if !identity.role.can_operate_mission() {
+    if !identity.role.can_operate_mission() || identity.tenant_id != service.tenant_id() {
         audit_forbidden_role(
             &service,
             &identity,
             "POST",
             AIFM_WARM_POOL_ADMIT_VIRGIN_PATH,
-            "role_forbidden",
+            if identity.tenant_id != service.tenant_id() {
+                "primary_tenant_required"
+            } else {
+                "role_forbidden"
+            },
         )
         .await;
+        return Err(err_code(AifmErrorCodeV1::Forbidden));
+    }
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    if header_tenant.is_some_and(|t| t != service.tenant_id()) {
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
     let candidate: VirginPodCandidateV1 =
@@ -1186,9 +1286,12 @@ async fn claim_warm_pool_pod(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, _) = resolve_request_tenant(&service, identity, header_tenant)?;
     let header_dws = extract_optional_data_workspace_header(&headers)?;
     let mut binding: AttemptBindingV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    let _ = merge_tenant_scope(Some(binding.tenant_id), header_tenant)?;
     binding.data_workspace_id = merge_data_workspace_scope(binding.data_workspace_id, header_dws)?;
     let ks = Arc::clone(state.kill_switch());
     let receipt = tokio::task::spawn_blocking(move || {
@@ -1238,9 +1341,11 @@ async fn terminate_warm_pool_pod(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, effective_tenant) = resolve_request_tenant(&service, identity, header_tenant)?;
     let req: WarmPoolTerminateRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
-    let tenant_id = service.tenant_id().to_string();
+    let tenant_id = effective_tenant.to_string();
     let actor_id = identity.credential_id.clone();
     let pod_uid_for_ks = pod_uid_raw.clone();
     let reason_code = req.reason.code().to_owned();
@@ -1299,8 +1404,11 @@ async fn evaluate_browser_egress(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, _) = resolve_request_tenant(&service, identity, header_tenant)?;
     let req: BrowserEgressEvaluateRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    let _ = merge_tenant_scope(Some(req.profile.tenant_id), header_tenant)?;
     let ks = Arc::clone(state.kill_switch());
     let decision = tokio::task::spawn_blocking(move || {
         service.evaluate_browser_egress(&identity, installation_id, req, &ks)
@@ -1336,11 +1444,18 @@ async fn evaluate_mediated_connect(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
+    let header_tenant = extract_optional_tenant_header(&headers)?;
     let req: crate::aifm::MediatedConnectRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
     let ks = Arc::clone(state.kill_switch());
     let decision = tokio::task::spawn_blocking(move || {
-        service.evaluate_mediated_connect(&identity, installation_id, req, &ks)
+        service.evaluate_mediated_connect_scoped(
+            &identity,
+            installation_id,
+            header_tenant,
+            req,
+            &ks,
+        )
     })
     .await
     .map_err(|_| err_code(AifmErrorCodeV1::ServiceUnavailable))?
@@ -1373,8 +1488,11 @@ async fn evaluate_c12_egress(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, _) = resolve_request_tenant(&service, identity, header_tenant)?;
     let req: C12EgressEvaluateRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    let _ = merge_tenant_scope(Some(req.profile.tenant_id), header_tenant)?;
     let ks = Arc::clone(state.kill_switch());
     let decision = tokio::task::spawn_blocking(move || {
         service.evaluate_c12_egress(&identity, installation_id, req, &ks)
@@ -1410,6 +1528,8 @@ async fn issue_browser_egress_permit(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, _) = resolve_request_tenant(&service, identity, header_tenant)?;
     let req: IssueBrowserEgressPermitRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
     let ks = Arc::clone(state.kill_switch());
@@ -1460,9 +1580,10 @@ async fn list_browser_egress_permits(
         Some(raw) => Some(parse_canonical_uuid(&raw)?),
         None => None,
     };
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, tenant_id) = resolve_request_tenant(&service, identity, header_tenant)?;
     let header_dws = extract_optional_data_workspace_header(&headers)?;
     let data_workspace_id = merge_data_workspace_scope(query_dws, header_dws)?;
-    let tenant_id = service.tenant_id();
     let list = tokio::task::spawn_blocking(move || {
         service.list_browser_egress_permits_scoped_http(
             &identity,
@@ -1484,6 +1605,7 @@ async fn list_browser_egress_permits(
 async fn get_browser_egress_permit(
     auth: AifmAuthenticated,
     Path((installation_raw, permit_id_raw)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> AifmApiResult<Response> {
     let AifmAuthenticated {
         service,
@@ -1492,6 +1614,8 @@ async fn get_browser_egress_permit(
     } = auth;
     let installation_id = parse_canonical_uuid(&installation_raw)?;
     verify_scope_async(&service, &identity, installation_id).await?;
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, _) = resolve_request_tenant(&service, identity, header_tenant)?;
     let permit = tokio::task::spawn_blocking(move || {
         service.get_browser_egress_permit_http(&identity, installation_id, &permit_id_raw)
     })
@@ -1504,6 +1628,7 @@ async fn get_browser_egress_permit(
 async fn revoke_browser_egress_permit(
     auth: AifmAuthenticated,
     Path((installation_raw, permit_id_raw)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> AifmApiResult<Response> {
     let AifmAuthenticated {
         service,
@@ -1512,6 +1637,8 @@ async fn revoke_browser_egress_permit(
     } = auth;
     let installation_id = parse_canonical_uuid(&installation_raw)?;
     verify_scope_async(&service, &identity, installation_id).await?;
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, _) = resolve_request_tenant(&service, identity, header_tenant)?;
     if !identity.role.can_operate_mission() {
         audit_forbidden_role(
             &service,
@@ -1608,9 +1735,12 @@ async fn create_persistent_workspace(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, _) = resolve_request_tenant(&service, identity, header_tenant)?;
     let header_dws = extract_optional_data_workspace_header(&headers)?;
     let mut req: CreatePersistentWorkspaceRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
+    req.tenant_id = merge_tenant_scope(req.tenant_id, header_tenant)?;
     req.data_workspace_id = merge_data_workspace_scope(req.data_workspace_id, header_dws)?;
     let record = tokio::task::spawn_blocking(move || {
         service.create_persistent_workspace(&identity, installation_id, req)
@@ -1646,10 +1776,11 @@ async fn list_persistent_workspaces(
         Some(raw) => Some(parse_canonical_uuid(&raw)?),
         None => None,
     };
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, tenant_id) = resolve_request_tenant(&service, identity, header_tenant)?;
     let owner_filter = extract_optional_owner_header(&headers)?;
     let header_dws = extract_optional_data_workspace_header(&headers)?;
     let dws_filter = merge_data_workspace_scope(query_dws, header_dws)?;
-    let tenant_id = service.tenant_id();
     let list = tokio::task::spawn_blocking(move || {
         service.list_persistent_workspaces_scoped(
             &identity,
@@ -1679,6 +1810,8 @@ async fn get_persistent_workspace(
     let installation_id = parse_canonical_uuid(&installation_raw)?;
     let workspace_id = parse_canonical_uuid(&workspace_raw)?;
     verify_scope_async(&service, &identity, installation_id).await?;
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, _) = resolve_request_tenant(&service, identity, header_tenant)?;
     let owner_scope = extract_optional_owner_header(&headers)?;
     let header_dws = extract_optional_data_workspace_header(&headers)?;
     let record = tokio::task::spawn_blocking(move || {
@@ -1725,6 +1858,8 @@ async fn start_persistent_workspace(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, _) = resolve_request_tenant(&service, identity, header_tenant)?;
     let header_dws = extract_optional_data_workspace_header(&headers)?;
     let mut req: PersistentWorkspaceActionRequestV1 =
         decode_optional_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
@@ -1767,6 +1902,8 @@ async fn pause_persistent_workspace(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, _) = resolve_request_tenant(&service, identity, header_tenant)?;
     let header_dws = extract_optional_data_workspace_header(&headers)?;
     let mut req: PersistentWorkspaceActionRequestV1 =
         decode_optional_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
@@ -1809,11 +1946,12 @@ async fn checkpoint_persistent_workspace(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, tenant_id) = resolve_request_tenant(&service, identity, header_tenant)?;
     let header_dws = extract_optional_data_workspace_header(&headers)?;
     let req: PersistentWorkspaceActionRequestV1 =
         decode_optional_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
     let expected_dws = merge_data_workspace_scope(req.data_workspace_id, header_dws)?;
-    let tenant_id = service.tenant_id();
     let ckpt = tokio::task::spawn_blocking(move || {
         service.checkpoint_persistent_workspace_scoped(
             &identity,
@@ -1856,12 +1994,13 @@ async fn issue_persistent_workspace_ui_ticket(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, tenant_id) = resolve_request_tenant(&service, identity, header_tenant)?;
     let header_dws = extract_optional_data_workspace_header(&headers)?;
     let mut req: IssueUiTicketRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
     req.data_workspace_id = merge_data_workspace_scope(req.data_workspace_id, header_dws)?;
     let ks = Arc::clone(state.kill_switch());
-    let tenant_id = service.tenant_id();
     let ticket = tokio::task::spawn_blocking(move || {
         service.issue_persistent_workspace_ui_ticket(
             &identity,
@@ -1906,12 +2045,13 @@ async fn kill_persistent_workspace(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, tenant_id) = resolve_request_tenant(&service, identity, header_tenant)?;
     let header_dws = extract_optional_data_workspace_header(&headers)?;
     let mut req: KillPersistentWorkspaceRequestV1 =
         decode_optional_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
     req.data_workspace_id = merge_data_workspace_scope(req.data_workspace_id, header_dws)?;
     let ks = Arc::clone(state.kill_switch());
-    let tenant_id = service.tenant_id();
     let dws_id = req.data_workspace_id;
     let resp_body = tokio::task::spawn_blocking(move || {
         service.kill_persistent_workspace(&identity, installation_id, workspace_id, req, &ks)
@@ -1967,6 +2107,8 @@ async fn kill_switch_data_workspace(
         .await;
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
+    let header_tenant = extract_optional_tenant_header(&headers)?;
+    let (identity, tenant_id) = resolve_request_tenant(&service, identity, header_tenant)?;
     if let Some(hdr_dws) = extract_optional_data_workspace_header(&headers)?
         && hdr_dws != data_workspace_id
     {
@@ -1983,9 +2125,9 @@ async fn kill_switch_data_workspace(
         .to_owned();
     let revocation_id = format!("dws-ks-{}", Uuid::new_v4());
     let ks = Arc::clone(state.kill_switch());
-    let tenant_id = service.tenant_id();
     let report = service
-        .kill_switch_revoke_data_workspace(
+        .kill_switch_revoke_data_workspace_for_tenant(
+            tenant_id,
             data_workspace_id,
             &revocation_id,
             &identity.credential_id,

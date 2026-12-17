@@ -135,19 +135,29 @@ impl AifmAuthenticator {
         expected_tenant_id: Uuid,
         expected_installation_id: Uuid,
     ) -> Result<Self> {
+        Self::from_configs_for_tenants(configs, &[expected_tenant_id], expected_installation_id)
+    }
+
+    pub fn from_configs_for_tenants(
+        configs: &[AifmMachineCredentialConfig],
+        expected_tenant_ids: &[Uuid],
+        expected_installation_id: Uuid,
+    ) -> Result<Self> {
         ensure!(
-            !expected_tenant_id.is_nil() && !expected_installation_id.is_nil(),
+            !expected_tenant_ids.is_empty()
+                && expected_tenant_ids.iter().all(|id| !id.is_nil())
+                && !expected_installation_id.is_nil(),
             "AIFM expected scope UUIDs must be non-nil"
         );
         Self::from_configs_inner(
             configs,
-            Some((expected_tenant_id, expected_installation_id)),
+            Some((expected_tenant_ids, expected_installation_id)),
         )
     }
 
     fn from_configs_inner(
         configs: &[AifmMachineCredentialConfig],
-        expected_scope: Option<(Uuid, Uuid)>,
+        expected_scope: Option<(&[Uuid], Uuid)>,
     ) -> Result<Self> {
         ensure!(
             !configs.is_empty() && configs.len() <= MAX_AIFM_CREDENTIALS,
@@ -178,9 +188,9 @@ impl AifmAuthenticator {
                     && !config.installation_id.is_nil(),
                 "AIFM credential UUIDs must be non-nil"
             );
-            if let Some((expected_tenant, expected_installation)) = expected_scope {
+            if let Some((expected_tenants, expected_installation)) = expected_scope {
                 ensure!(
-                    config.tenant_id == expected_tenant
+                    expected_tenants.contains(&config.tenant_id)
                         && config.installation_id == expected_installation,
                     "AIFM credential '{}' scope does not match served tenant_id/installation_id",
                     config.credential_id
@@ -387,6 +397,45 @@ mod tests {
                     mtls_allowed_identities: Vec::new(),
                 }],
                 tenant_id,
+                installation_id,
+            )
+            .is_err()
+        );
+
+        // Secondary allowed tenant is accepted by `from_configs_for_tenants`, while unlisted tenant is rejected.
+        let allowed_secondary = Uuid::new_v4();
+        let unlisted = Uuid::new_v4();
+        let secondary_file = dir.path().join("secondary.token");
+        std::fs::write(&secondary_file, "aifm-secondary-token-0123456789abcdef").unwrap();
+        std::fs::set_permissions(&secondary_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            AifmAuthenticator::from_configs_for_tenants(
+                &[AifmMachineCredentialConfig {
+                    credential_id: "cred-secondary".into(),
+                    principal_id: Uuid::new_v4(),
+                    tenant_id: allowed_secondary,
+                    installation_id,
+                    role: AifmMachineRole::Read,
+                    token_file: secondary_file.clone(),
+                    mtls_allowed_identities: Vec::new(),
+                }],
+                &[tenant_id, allowed_secondary],
+                installation_id,
+            )
+            .is_ok()
+        );
+        assert!(
+            AifmAuthenticator::from_configs_for_tenants(
+                &[AifmMachineCredentialConfig {
+                    credential_id: "cred-unlisted".into(),
+                    principal_id: Uuid::new_v4(),
+                    tenant_id: unlisted,
+                    installation_id,
+                    role: AifmMachineRole::Read,
+                    token_file: secondary_file,
+                    mtls_allowed_identities: Vec::new(),
+                }],
+                &[tenant_id, allowed_secondary],
                 installation_id,
             )
             .is_err()

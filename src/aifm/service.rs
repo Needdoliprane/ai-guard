@@ -80,6 +80,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 pub const AIFM_CONFIG_SCHEMA_V1: &str = "ai-guard.aifm-config.v1";
+pub const MAX_ALLOWED_TENANT_IDS: usize = 64;
 mod ephemeral;
 mod stop;
 
@@ -390,6 +391,10 @@ impl PersistentWorkspaceBackendConfigV1 {
 pub struct AifmConfigV1 {
     pub schema_version: String,
     pub tenant_id: Uuid,
+    /// Optional allowlist of additional canonical non-nil tenant UUIDs served by this
+    /// installation (`0..=64`, no duplicates, no nil UUID; primary `tenant_id` may appear once).
+    #[serde(default)]
+    pub allowed_tenant_ids: Vec<Uuid>,
     pub installation_id: Uuid,
     pub state_dir: PathBuf,
     pub max_active_missions: u32,
@@ -449,6 +454,7 @@ impl AifmConfigV1 {
             !self.tenant_id.is_nil() && !self.installation_id.is_nil(),
             "AIFM config requires non-nil tenant_id and installation_id"
         );
+        validate_allowed_tenant_ids(self.tenant_id, &self.allowed_tenant_ids)?;
         ensure!(
             (1..=1000).contains(&self.max_active_missions),
             "max_active_missions must be between 1 and 1000"
@@ -533,8 +539,10 @@ impl AifmConfigV1 {
             "AIFM config requires at least one machine credential"
         );
         for cred in &self.credentials {
+            let tenant_allowed = cred.tenant_id == self.tenant_id
+                || self.allowed_tenant_ids.contains(&cred.tenant_id);
             ensure!(
-                cred.tenant_id == self.tenant_id && cred.installation_id == self.installation_id,
+                tenant_allowed && cred.installation_id == self.installation_id,
                 "AIFM credential '{}' scope does not match served tenant_id/installation_id",
                 cred.credential_id
             );
@@ -561,6 +569,32 @@ impl AifmConfigV1 {
         }
         Ok(())
     }
+}
+
+fn validate_allowed_tenant_ids(
+    primary_tenant_id: Uuid,
+    allowed_tenant_ids: &[Uuid],
+) -> Result<Vec<Uuid>> {
+    ensure!(
+        allowed_tenant_ids.len() <= MAX_ALLOWED_TENANT_IDS,
+        "allowed_tenant_ids supports at most {MAX_ALLOWED_TENANT_IDS} entries"
+    );
+    let mut seen = std::collections::HashSet::with_capacity(allowed_tenant_ids.len());
+    let mut extra = Vec::with_capacity(allowed_tenant_ids.len());
+    for &tenant_id in allowed_tenant_ids {
+        ensure!(
+            !tenant_id.is_nil(),
+            "allowed_tenant_ids cannot contain a nil UUID"
+        );
+        ensure!(
+            seen.insert(tenant_id),
+            "allowed_tenant_ids cannot contain duplicate tenant UUIDs"
+        );
+        if tenant_id != primary_tenant_id {
+            extra.push(tenant_id);
+        }
+    }
+    Ok(extra)
 }
 
 pub(crate) fn validate_ui_proxy_origin(raw: &str) -> Result<String> {
@@ -785,6 +819,7 @@ pub struct AifmServiceRuntimeOptions {
 
 pub struct AifmService {
     tenant_id: Uuid,
+    allowed_tenant_ids: Vec<Uuid>,
     installation_id: Uuid,
     authenticator: AifmAuthenticator,
     store: AifmStore,
@@ -880,6 +915,7 @@ impl fmt::Debug for AifmService {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AifmService")
             .field("tenant_id", &self.tenant_id)
+            .field("allowed_tenant_ids", &self.allowed_tenant_ids)
             .field("installation_id", &self.installation_id)
             .field("max_active_missions", &self.max_active_missions)
             .finish_non_exhaustive()
@@ -925,9 +961,10 @@ impl AifmService {
             worker_mtls_secret_name: config.kubernetes.worker_mtls_secret_name.clone(),
             allowed_images: config.kubernetes.allowed_images.clone(),
         };
-        let (service, policy_handle, redactor) = Self::new(
+        let (service, policy_handle, redactor) = Self::new_with_allowed_tenants(
             &config.state_dir,
             options,
+            &config.allowed_tenant_ids,
             &config.credentials,
             initial_policy,
             initial_policy_bytes,
@@ -1027,10 +1064,37 @@ impl AifmService {
         clock: Arc<dyn AifmClock>,
         base_redactor: &Redactor,
     ) -> Result<(Arc<Self>, Arc<LivePolicyHandle>, Redactor)> {
+        Self::new_with_allowed_tenants(
+            state_dir,
+            options,
+            &[],
+            credentials,
+            initial_policy,
+            initial_policy_bytes,
+            backend,
+            clock,
+            base_redactor,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_allowed_tenants(
+        state_dir: &Path,
+        options: AifmServiceRuntimeOptions,
+        allowed_tenant_ids: &[Uuid],
+        credentials: &[AifmMachineCredentialConfig],
+        initial_policy: Policy,
+        initial_policy_bytes: &[u8],
+        backend: Arc<dyn MissionRuntimeBackend>,
+        clock: Arc<dyn AifmClock>,
+        base_redactor: &Redactor,
+    ) -> Result<(Arc<Self>, Arc<LivePolicyHandle>, Redactor)> {
         ensure!(
             !options.tenant_id.is_nil() && !options.installation_id.is_nil(),
             "AIFM service requires non-nil tenant_id and installation_id"
         );
+        let extra_allowed_tenants =
+            validate_allowed_tenant_ids(options.tenant_id, allowed_tenant_ids)?;
         ensure!(
             (1..=1000).contains(&options.max_active_missions),
             "max_active_missions out of range"
@@ -1058,9 +1122,12 @@ impl AifmService {
             allowed_images.insert(entry.image_digest, entry.image_ref);
         }
 
-        let authenticator = AifmAuthenticator::from_configs_for_scope(
+        let mut all_tenants = Vec::with_capacity(1 + extra_allowed_tenants.len());
+        all_tenants.push(options.tenant_id);
+        all_tenants.extend_from_slice(&extra_allowed_tenants);
+        let authenticator = AifmAuthenticator::from_configs_for_tenants(
             credentials,
-            options.tenant_id,
+            &all_tenants,
             options.installation_id,
         )?;
         let redactor = authenticator.extend_redactor(base_redactor);
@@ -1189,6 +1256,7 @@ impl AifmService {
 
         let service = Arc::new(Self {
             tenant_id: options.tenant_id,
+            allowed_tenant_ids: extra_allowed_tenants,
             installation_id: options.installation_id,
             authenticator,
             store,
@@ -1434,18 +1502,14 @@ impl AifmService {
         if self.require_data_workspace() && req.data_workspace_id.is_none() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
         }
-        if let Some(req_tenant) = req.tenant_id
-            && req_tenant != self.tenant_id
-        {
-            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
-        }
-        if self.store.is_tenant_revoked(self.tenant_id)? {
+        let effective_tenant = self.resolve_effective_tenant(identity, req.tenant_id)?;
+        if self.store.is_tenant_revoked(effective_tenant)? {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
         if let Some(dws_id) = req.data_workspace_id
             && self
                 .store
-                .is_data_workspace_revoked(self.tenant_id, dws_id)?
+                .is_data_workspace_revoked(effective_tenant, dws_id)?
         {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
@@ -1471,7 +1535,7 @@ impl AifmService {
             schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
             workspace_id,
             installation_id: self.installation_id,
-            tenant_id: self.tenant_id,
+            tenant_id: effective_tenant,
             owner_principal_id: req.owner_principal_id,
             owner_display_name,
             label: req.label.trim().to_owned(),
@@ -1480,7 +1544,7 @@ impl AifmService {
             runtime_kind: req.runtime_kind,
             image_digest: req.image_digest,
             image_ref,
-            volume_name: workspace_volume_name(self.tenant_id, workspace_id),
+            volume_name: workspace_volume_name(effective_tenant, workspace_id),
             workload_name: workspace_workload_name(workspace_id),
             internal_ui_endpoint: None,
             ui_base_path: format!("{UI_PROXY_PATH_PREFIX}/{workspace_id}"),
@@ -1539,9 +1603,10 @@ impl AifmService {
         if data_workspace_filter.is_some_and(|id| id.is_nil()) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
         }
+        let effective_tenant = self.resolve_effective_tenant(identity, None)?;
         let items = self.store.list_persistent_workspaces(
             self.installation_id,
-            self.tenant_id,
+            effective_tenant,
             owner_filter,
             data_workspace_filter,
         )?;
@@ -1586,9 +1651,10 @@ impl AifmService {
             validate_principal_id(owner)
                 .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
         }
+        let effective_tenant = self.resolve_effective_tenant(identity, None)?;
         let Some(record) = self.store.get_persistent_workspace(
             self.installation_id,
-            self.tenant_id,
+            effective_tenant,
             workspace_id,
         )?
         else {
@@ -1617,13 +1683,14 @@ impl AifmService {
         if workspace_id.is_nil() || req.data_workspace_id.is_some_and(|id| id.is_nil()) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
         }
-        if self.store.is_tenant_revoked(self.tenant_id)? {
+        let effective_tenant = self.resolve_effective_tenant(identity, None)?;
+        if self.store.is_tenant_revoked(effective_tenant)? {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
         let start = WorkspaceTransition::reserve(&self.workspace_transitions, workspace_id)?;
         let Some((record, proxy_hmac_key)) = self.store.get_persistent_workspace_with_hmac_key(
             self.installation_id,
-            self.tenant_id,
+            effective_tenant,
             workspace_id,
         )?
         else {
@@ -1633,7 +1700,7 @@ impl AifmService {
         if let Some(dws_id) = record.data_workspace_id
             && self
                 .store
-                .is_data_workspace_revoked(self.tenant_id, dws_id)?
+                .is_data_workspace_revoked(effective_tenant, dws_id)?
         {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
@@ -1645,7 +1712,7 @@ impl AifmService {
         // CDX-GUARD-003: Durable audit-before-effect intent recorded BEFORE starting runtime.
         let _ = self.store.record_persistent_workspace_start_intent(
             self.installation_id,
-            self.tenant_id,
+            effective_tenant,
             workspace_id,
             &identity.credential_id,
             now,
@@ -1661,7 +1728,7 @@ impl AifmService {
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
         match self.store.mark_persistent_workspace_running(
             self.installation_id,
-            self.tenant_id,
+            effective_tenant,
             workspace_id,
             &endpoint,
             &identity.credential_id,
@@ -1689,29 +1756,34 @@ impl AifmService {
         if workspace_id.is_nil() || req.data_workspace_id.is_some_and(|id| id.is_nil()) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
         }
+        let effective_tenant = self.resolve_effective_tenant(identity, None)?;
         if let Some(record) = self.store.get_persistent_workspace(
             self.installation_id,
-            self.tenant_id,
+            effective_tenant,
             workspace_id,
         )? {
             self.verify_data_workspace_scope(record.data_workspace_id, req.data_workspace_id)?;
         }
         let reason = req.reason.as_deref().unwrap_or("operator_pause");
-        self.pause_persistent_workspace_internal(workspace_id, &identity.credential_id, reason)
+        self.pause_persistent_workspace_internal(
+            effective_tenant,
+            workspace_id,
+            &identity.credential_id,
+            reason,
+        )
     }
 
     fn pause_persistent_workspace_internal(
         &self,
+        tenant_id: Uuid,
         workspace_id: Uuid,
         actor_id: &str,
         reason: &str,
     ) -> std::result::Result<PersistentWorkspaceRecordV1, AifmServiceError> {
         let _pause = WorkspaceTransition::reserve(&self.workspace_transitions, workspace_id)?;
-        let Some(record) = self.store.get_persistent_workspace(
-            self.installation_id,
-            self.tenant_id,
-            workspace_id,
-        )?
+        let Some(record) =
+            self.store
+                .get_persistent_workspace(self.installation_id, tenant_id, workspace_id)?
         else {
             return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
         };
@@ -1730,7 +1802,7 @@ impl AifmService {
         )?;
         let (updated, _) = self.store.mark_persistent_workspace_paused(
             self.installation_id,
-            self.tenant_id,
+            tenant_id,
             workspace_id,
             actor_id,
             reason,
@@ -1771,9 +1843,10 @@ impl AifmService {
         if workspace_id.is_nil() || requested_data_workspace_id.is_some_and(|id| id.is_nil()) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
         }
+        let effective_tenant = self.resolve_effective_tenant(identity, None)?;
         let Some(record) = self.store.get_persistent_workspace(
             self.installation_id,
-            self.tenant_id,
+            effective_tenant,
             workspace_id,
         )?
         else {
@@ -1811,7 +1884,7 @@ impl AifmService {
             .store
             .record_persistent_workspace_checkpoint(
                 self.installation_id,
-                self.tenant_id,
+                effective_tenant,
                 workspace_id,
                 checkpoint_id,
                 &sha256,
@@ -1853,15 +1926,16 @@ impl AifmService {
         if !(MIN_UI_TICKET_TTL_SECS..=MAX_UI_TICKET_TTL_SECS).contains(&ttl) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
         }
-        let tenant_str = self.tenant_id.to_string();
-        if self.store.is_tenant_revoked(self.tenant_id)?
+        let effective_tenant = self.resolve_effective_tenant(identity, None)?;
+        let tenant_str = effective_tenant.to_string();
+        if self.store.is_tenant_revoked(effective_tenant)?
             || kill_switch.is_tenant_revoked(&tenant_str).is_some()
         {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         let Some(record) = self.store.get_persistent_workspace(
             self.installation_id,
-            self.tenant_id,
+            effective_tenant,
             workspace_id,
         )?
         else {
@@ -1875,7 +1949,7 @@ impl AifmService {
         if let Some(dws_id) = record.data_workspace_id
             && (self
                 .store
-                .is_data_workspace_revoked(self.tenant_id, dws_id)?
+                .is_data_workspace_revoked(effective_tenant, dws_id)?
                 || kill_switch
                     .is_data_workspace_revoked(&tenant_str, dws_id)
                     .is_some())
@@ -1899,7 +1973,7 @@ impl AifmService {
         self.store
             .issue_persistent_workspace_ui_ticket(
                 self.installation_id,
-                self.tenant_id,
+                effective_tenant,
                 workspace_id,
                 &req.owner_principal_id,
                 req.owner_display_name.as_deref(),
@@ -1935,18 +2009,31 @@ impl AifmService {
         expected_data_workspace_id: Option<Uuid>,
         kill_switch: &KillSwitchCoordinator,
     ) -> std::result::Result<(String, VerifiedUiProxySessionV1), UiProxyAccessError> {
-        let tenant_str = self.tenant_id.to_string();
-        if kill_switch.is_tenant_revoked(&tenant_str).is_some()
-            || kill_switch.is_egress_revoked(&tenant_str, &workspace_id.to_string(), "", None)
+        if let Some(ws_tenant) = self
+            .store
+            .persistent_workspace_tenant(self.installation_id, workspace_id)
+            .map_err(|_| UiProxyAccessError::Unavailable("query_workspace_failed"))?
         {
-            return Err(UiProxyAccessError::Forbidden("kill_switch_revoked"));
-        }
-        if let Some(dws_id) = expected_data_workspace_id
-            && kill_switch
-                .is_data_workspace_revoked(&tenant_str, dws_id)
-                .is_some()
-        {
-            return Err(UiProxyAccessError::Forbidden("data_workspace_revoked"));
+            if !self.is_allowed_tenant(ws_tenant) {
+                return Err(UiProxyAccessError::Forbidden("tenant_not_allowed"));
+            }
+            let tenant_str = ws_tenant.to_string();
+            if self
+                .store
+                .is_tenant_revoked(ws_tenant)
+                .map_err(|_| UiProxyAccessError::Unavailable("query_revoked_tenant_failed"))?
+                || kill_switch.is_tenant_revoked(&tenant_str).is_some()
+                || kill_switch.is_egress_revoked(&tenant_str, &workspace_id.to_string(), "", None)
+            {
+                return Err(UiProxyAccessError::Forbidden("kill_switch_revoked"));
+            }
+            if let Some(dws_id) = expected_data_workspace_id
+                && kill_switch
+                    .is_data_workspace_revoked(&tenant_str, dws_id)
+                    .is_some()
+            {
+                return Err(UiProxyAccessError::Forbidden("data_workspace_revoked"));
+            }
         }
         let now = self.clock.now_unix();
         let (raw_session, session) = self.store.exchange_persistent_workspace_ui_ticket(
@@ -1956,9 +2043,10 @@ impl AifmService {
             DEFAULT_UI_SESSION_TTL_SECS,
             now,
         )?;
+        let session_tenant_str = session.tenant_id.to_string();
         if let Some(dws_id) = session.data_workspace_id
             && kill_switch
-                .is_data_workspace_revoked(&tenant_str, dws_id)
+                .is_data_workspace_revoked(&session_tenant_str, dws_id)
                 .is_some()
         {
             return Err(UiProxyAccessError::Forbidden("data_workspace_revoked"));
@@ -1979,6 +2067,9 @@ impl AifmService {
             raw_session_token,
             now,
         )?;
+        if !self.is_allowed_tenant(session.tenant_id) {
+            return Err(UiProxyAccessError::Forbidden("tenant_not_allowed"));
+        }
         let tenant_str = session.tenant_id.to_string();
         if kill_switch.is_tenant_revoked(&tenant_str).is_some()
             || kill_switch.is_egress_revoked(&tenant_str, &workspace_id.to_string(), "", None)
@@ -2022,15 +2113,17 @@ impl AifmService {
         if workspace_id.is_nil() || req.data_workspace_id.is_some_and(|id| id.is_nil()) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
         }
+        let effective_tenant = self.resolve_effective_tenant(identity, None)?;
         if let Some(record) = self.store.get_persistent_workspace(
             self.installation_id,
-            self.tenant_id,
+            effective_tenant,
             workspace_id,
         )? {
             self.verify_data_workspace_scope(record.data_workspace_id, req.data_workspace_id)?;
         }
         let reason = req.reason.as_deref().unwrap_or("operator_kill_switch");
         self.kill_persistent_workspace_internal(
+            effective_tenant,
             workspace_id,
             &identity.credential_id,
             reason,
@@ -2041,17 +2134,16 @@ impl AifmService {
 
     fn kill_persistent_workspace_internal(
         &self,
+        tenant_id: Uuid,
         workspace_id: Uuid,
         actor_id: &str,
         reason: &str,
         remove_volume: bool,
         kill_switch: &KillSwitchCoordinator,
     ) -> std::result::Result<PersistentWorkspaceDeleteResponseV1, AifmServiceError> {
-        let Some(record) = self.store.get_persistent_workspace(
-            self.installation_id,
-            self.tenant_id,
-            workspace_id,
-        )?
+        let Some(record) =
+            self.store
+                .get_persistent_workspace(self.installation_id, tenant_id, workspace_id)?
         else {
             return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
         };
@@ -2060,7 +2152,7 @@ impl AifmService {
         let _ = kill_switch.activate(KillSwitchRecord {
             revocation_id: format!("pw_kill_{}", Uuid::new_v4().simple()),
             scope: KillSwitchScope::WorkerEgress {
-                tenant_id: self.tenant_id.to_string(),
+                tenant_id: tenant_id.to_string(),
                 session_id: workspace_id.to_string(),
                 worker_id: record.workload_name.clone(),
             },
@@ -2073,7 +2165,7 @@ impl AifmService {
         //    BEFORE awaiting backend destruction, without falsely marking `Killed` yet.
         let revoked_pre = self.store.revoke_persistent_workspace_ui_access(
             self.installation_id,
-            self.tenant_id,
+            tenant_id,
             workspace_id,
             actor_id,
             reason,
@@ -2096,7 +2188,7 @@ impl AifmService {
         // 4. Only AFTER backend confirms workload destruction, persist durable `Killed` state.
         let (updated, revoked_post) = self.store.kill_persistent_workspace(
             self.installation_id,
-            self.tenant_id,
+            tenant_id,
             workspace_id,
             actor_id,
             reason,
@@ -2137,7 +2229,7 @@ impl AifmService {
         owner_filter: Option<&str>,
         data_workspace_filter: Option<Uuid>,
     ) -> std::result::Result<PersistentWorkspaceListResponseV1, AifmServiceError> {
-        if tenant_id != self.tenant_id {
+        if !self.is_allowed_tenant(tenant_id) {
             return Ok(PersistentWorkspaceListResponseV1 {
                 schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
                 items: Vec::new(),
@@ -2145,7 +2237,7 @@ impl AifmService {
         }
         let items = self.store.list_persistent_workspaces(
             self.installation_id,
-            self.tenant_id,
+            tenant_id,
             owner_filter,
             data_workspace_filter,
         )?;
@@ -2163,13 +2255,13 @@ impl AifmService {
         required_owner: Option<&str>,
         reason: &str,
     ) -> std::result::Result<PersistentWorkspaceRecordV1, AifmServiceError> {
-        if tenant_id != self.tenant_id {
+        if !self.is_allowed_tenant(tenant_id) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         if let Some(owner) = required_owner {
             let Some(record) = self.store.get_persistent_workspace(
                 self.installation_id,
-                self.tenant_id,
+                tenant_id,
                 workspace_id,
             )?
             else {
@@ -2179,7 +2271,7 @@ impl AifmService {
                 return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
             }
         }
-        self.pause_persistent_workspace_internal(workspace_id, actor_id, reason)
+        self.pause_persistent_workspace_internal(tenant_id, workspace_id, actor_id, reason)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2193,13 +2285,13 @@ impl AifmService {
         remove_volume: bool,
         kill_switch: &KillSwitchCoordinator,
     ) -> std::result::Result<PersistentWorkspaceDeleteResponseV1, AifmServiceError> {
-        if tenant_id != self.tenant_id {
+        if !self.is_allowed_tenant(tenant_id) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         if let Some(owner) = required_owner {
             let Some(record) = self.store.get_persistent_workspace(
                 self.installation_id,
-                self.tenant_id,
+                tenant_id,
                 workspace_id,
             )?
             else {
@@ -2210,6 +2302,7 @@ impl AifmService {
             }
         }
         self.kill_persistent_workspace_internal(
+            tenant_id,
             workspace_id,
             actor_id,
             reason,
@@ -2306,10 +2399,11 @@ impl AifmService {
         if data_workspace_filter.is_some_and(|id| id.is_nil()) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
         }
+        let effective_tenant = self.resolve_effective_tenant(identity, None)?;
         let now = self.clock.now_unix();
         let rows = self.store.list_mission_operations_for_tenant(
             self.installation_id,
-            self.tenant_id,
+            effective_tenant,
             data_workspace_filter,
             limit,
         )?;
@@ -2332,7 +2426,7 @@ impl AifmService {
         tenant_id: Uuid,
         data_workspace_filter: Option<Uuid>,
     ) -> std::result::Result<EphemeralSandboxListResponseV1, AifmServiceError> {
-        if tenant_id != self.tenant_id {
+        if !self.is_allowed_tenant(tenant_id) {
             return Ok(EphemeralSandboxListResponseV1 {
                 schema_version: EPHEMERAL_SANDBOX_LIST_V1.to_owned(),
                 enabled: false,
@@ -2345,7 +2439,7 @@ impl AifmService {
         }
         let initial_rows = self.store.list_mission_operations_for_tenant(
             self.installation_id,
-            self.tenant_id,
+            tenant_id,
             data_workspace_filter,
             100,
         )?;
@@ -2355,7 +2449,7 @@ impl AifmService {
         let synthetic_reader = AifmMachineIdentity {
             credential_id: "human_dashboard:reconcile".to_owned(),
             principal_id: Uuid::new_v4(),
-            tenant_id: self.tenant_id,
+            tenant_id,
             installation_id: self.installation_id,
             role: AifmMachineRole::Read,
             mtls_allowed_identities: Vec::new(),
@@ -2375,7 +2469,7 @@ impl AifmService {
         let rows = if reconciled_any {
             self.store.list_mission_operations_for_tenant(
                 self.installation_id,
-                self.tenant_id,
+                tenant_id,
                 data_workspace_filter,
                 100,
             )?
@@ -2415,12 +2509,12 @@ impl AifmService {
         reason: &str,
         kill_switch: &KillSwitchCoordinator,
     ) -> std::result::Result<EphemeralSandboxViewV1, AifmServiceError> {
-        if tenant_id != self.tenant_id {
+        if !self.is_allowed_tenant(tenant_id) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         let Some(row) = self.store.get_mission_operation_for_tenant(
             self.installation_id,
-            self.tenant_id,
+            tenant_id,
             operation_id,
         )?
         else {
@@ -2437,7 +2531,7 @@ impl AifmService {
         let _ = kill_switch.activate(KillSwitchRecord {
             revocation_id: format!("eph_kill_{}", Uuid::new_v4().simple()),
             scope: KillSwitchScope::Mission {
-                tenant_id: self.tenant_id.to_string(),
+                tenant_id: tenant_id.to_string(),
                 mission_id: row.mission_id,
             },
             reason: reason_final.clone(),
@@ -2448,7 +2542,7 @@ impl AifmService {
             let synthetic_identity = AifmMachineIdentity {
                 credential_id: format!("human_dashboard:{actor_id}"),
                 principal_id: Uuid::new_v4(),
-                tenant_id: self.tenant_id,
+                tenant_id,
                 installation_id: self.installation_id,
                 role: AifmMachineRole::MissionOperator,
                 mtls_allowed_identities: Vec::new(),
@@ -2477,13 +2571,51 @@ impl AifmService {
         }
         let refreshed = self
             .store
-            .get_mission_operation_for_tenant(self.installation_id, self.tenant_id, operation_id)?
+            .get_mission_operation_for_tenant(self.installation_id, tenant_id, operation_id)?
             .unwrap_or(row);
         Ok(self.ephemeral_sandbox_view_from_row(&refreshed))
     }
 
     pub fn tenant_id(&self) -> Uuid {
         self.tenant_id
+    }
+
+    pub fn allowed_tenant_ids(&self) -> &[Uuid] {
+        &self.allowed_tenant_ids
+    }
+
+    pub fn is_allowed_tenant(&self, tenant_id: Uuid) -> bool {
+        !tenant_id.is_nil()
+            && (tenant_id == self.tenant_id || self.allowed_tenant_ids.contains(&tenant_id))
+    }
+
+    pub fn resolve_effective_tenant(
+        &self,
+        identity: &AifmMachineIdentity,
+        requested: Option<Uuid>,
+    ) -> std::result::Result<Uuid, AifmServiceError> {
+        let target = requested.unwrap_or(identity.tenant_id);
+        if !self.is_allowed_tenant(target) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if identity.tenant_id != self.tenant_id && target != identity.tenant_id {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        Ok(target)
+    }
+
+    fn served_tenants(&self) -> impl Iterator<Item = Uuid> + '_ {
+        std::iter::once(self.tenant_id).chain(self.allowed_tenant_ids.iter().copied())
+    }
+
+    fn require_primary_tenant(
+        &self,
+        identity: &AifmMachineIdentity,
+    ) -> std::result::Result<(), AifmServiceError> {
+        if identity.tenant_id != self.tenant_id {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        Ok(())
     }
 
     pub fn installation_id(&self) -> Uuid {
@@ -2578,7 +2710,7 @@ impl AifmService {
     ) -> std::result::Result<(), AifmServiceError> {
         if identity.installation_id != path_installation_id
             || path_installation_id != self.installation_id
-            || identity.tenant_id != self.tenant_id
+            || !self.is_allowed_tenant(identity.tenant_id)
         {
             self.record_auth_refusal(
                 "auth.refused.forbidden",
@@ -2665,6 +2797,7 @@ impl AifmService {
         req: PutPolicyRevisionRequestV1,
     ) -> std::result::Result<(StatusCode, PolicyRevisionObservationV1), AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
+        self.require_primary_tenant(identity)?;
         if !identity.role.can_write_policy() {
             self.record_auth_refusal(
                 "auth.refused.forbidden",
@@ -2740,6 +2873,7 @@ impl AifmService {
         path_revision: u64,
     ) -> std::result::Result<PolicyRevisionObservationV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
+        self.require_primary_tenant(identity)?;
         if !identity.role.can_read_policy_admin() {
             self.record_auth_refusal(
                 "auth.refused.forbidden",
@@ -2765,6 +2899,7 @@ impl AifmService {
         req: PolicyActivationRequestV1,
     ) -> std::result::Result<(StatusCode, PolicyActivationObservationV1), AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
+        self.require_primary_tenant(identity)?;
         if !identity.role.can_write_policy() {
             self.record_auth_refusal(
                 "auth.refused.forbidden",
@@ -2836,6 +2971,7 @@ impl AifmService {
         operation_id: Uuid,
     ) -> std::result::Result<PolicyActivationObservationV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
+        self.require_primary_tenant(identity)?;
         if !identity.role.can_read_policy_admin() {
             self.record_auth_refusal(
                 "auth.refused.forbidden",
@@ -2876,9 +3012,7 @@ impl AifmService {
         if self.require_data_workspace() && req.mission.data_workspace_id.is_none() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
         }
-        if req.mission.tenant_id != identity.tenant_id
-            || req.mission.installation_id != identity.installation_id
-        {
+        if req.mission.installation_id != identity.installation_id {
             let _ = self.store.record_refusal(
                 self.installation_id,
                 self.tenant_id,
@@ -2892,6 +3026,24 @@ impl AifmService {
             );
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
+        let effective_tenant =
+            match self.resolve_effective_tenant(identity, Some(req.mission.tenant_id)) {
+                Ok(tenant) => tenant,
+                Err(err) => {
+                    let _ = self.store.record_refusal(
+                        self.installation_id,
+                        self.tenant_id,
+                        &identity.credential_id,
+                        "mission.refused.scope_mismatch",
+                        &json!({
+                            "operation_id": req.operation_id,
+                            "mission_id": req.mission.mission_id,
+                        }),
+                        self.clock.now_unix(),
+                    );
+                    return Err(err);
+                }
+            };
 
         let request_sha256 = canonical_json_sha256(&req)
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
@@ -2900,7 +3052,7 @@ impl AifmService {
         // reconciles an existing Job OR re-emits CREATE if K8s confirms 404.
         if let Some(existing) =
             self.store
-                .get_operation(self.installation_id, self.tenant_id, req.operation_id)?
+                .get_operation(self.installation_id, effective_tenant, req.operation_id)?
         {
             if existing.request_sha256 != request_sha256 {
                 return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
@@ -2914,7 +3066,7 @@ impl AifmService {
         if now >= req.mission.expires_at {
             let _ = self.store.record_refusal(
                 self.installation_id,
-                self.tenant_id,
+                effective_tenant,
                 &identity.credential_id,
                 "mission.refused.expired",
                 &json!({
@@ -2930,7 +3082,7 @@ impl AifmService {
         let Some(profile) = MissionResourceProfileV1::from_profile_name(&req.profile) else {
             let _ = self.store.record_refusal(
                 self.installation_id,
-                self.tenant_id,
+                effective_tenant,
                 &identity.credential_id,
                 "mission.refused.unknown_profile",
                 &json!({
@@ -2945,7 +3097,7 @@ impl AifmService {
         let Some(image_ref) = self.allowed_images.get(&req.mission.image_digest).cloned() else {
             let _ = self.store.record_refusal(
                 self.installation_id,
-                self.tenant_id,
+                effective_tenant,
                 &identity.credential_id,
                 "mission.refused.unapproved_image",
                 &json!({
@@ -2964,7 +3116,7 @@ impl AifmService {
         {
             let _ = self.store.record_refusal(
                 self.installation_id,
-                self.tenant_id,
+                effective_tenant,
                 &identity.credential_id,
                 "mission.refused.policy_divergent",
                 &json!({
@@ -2981,7 +3133,7 @@ impl AifmService {
         {
             let _ = self.store.record_refusal(
                 self.installation_id,
-                self.tenant_id,
+                effective_tenant,
                 &identity.credential_id,
                 "mission.refused.policy_mismatch",
                 &json!({
@@ -2997,7 +3149,13 @@ impl AifmService {
         // Verify sandbox qualification (RuntimeClass gVisor + deny-all egress NetworkPolicy for J05)
         // BEFORE reserving/launching.
         let verified_rc = self
-            .verify_sandbox_for_mission(profile, req.operation_id, &req.profile, identity)
+            .verify_sandbox_for_mission(
+                effective_tenant,
+                profile,
+                req.operation_id,
+                &req.profile,
+                identity,
+            )
             .await?;
 
         // Re-check expiry after async qualification verification.
@@ -3005,7 +3163,7 @@ impl AifmService {
         if now_after_rc >= req.mission.expires_at {
             let _ = self.store.record_refusal(
                 self.installation_id,
-                self.tenant_id,
+                effective_tenant,
                 &identity.credential_id,
                 "mission.refused.expired_after_preflight",
                 &json!({ "operation_id": req.operation_id }),
@@ -3024,7 +3182,7 @@ impl AifmService {
         let dws_limit = self.max_active_missions_for_data_workspace(req.mission.data_workspace_id);
         let reserved = match self.store.reserve_mission_operation(
             self.installation_id,
-            self.tenant_id,
+            effective_tenant,
             &identity.credential_id,
             &req,
             &request_sha256,
@@ -3050,6 +3208,7 @@ impl AifmService {
 
     async fn verify_sandbox_for_mission(
         &self,
+        tenant_id: Uuid,
         profile: MissionResourceProfileV1,
         operation_id: Uuid,
         profile_name: &str,
@@ -3058,7 +3217,7 @@ impl AifmService {
         if profile.requires_worker_mtls_identity() && self.worker_mtls_secret_name.is_none() {
             let _ = self.store.record_refusal(
                 self.installation_id,
-                self.tenant_id,
+                tenant_id,
                 &identity.credential_id,
                 "mission.refused.sandbox_not_qualified",
                 &json!({
@@ -3076,7 +3235,7 @@ impl AifmService {
         {
             let _ = self.store.record_refusal(
                 self.installation_id,
-                self.tenant_id,
+                tenant_id,
                 &identity.credential_id,
                 "mission.refused.sandbox_not_qualified",
                 &json!({
@@ -3092,7 +3251,7 @@ impl AifmService {
         if profile.is_worker_v2() && self.worker_c12_origin().is_none() {
             let _ = self.store.record_refusal(
                 self.installation_id,
-                self.tenant_id,
+                tenant_id,
                 &identity.credential_id,
                 "mission.refused.sandbox_not_qualified",
                 &json!({
@@ -3109,7 +3268,7 @@ impl AifmService {
         {
             let _ = self.store.record_refusal(
                 self.installation_id,
-                self.tenant_id,
+                tenant_id,
                 &identity.credential_id,
                 "mission.refused.sandbox_not_qualified",
                 &json!({
@@ -3133,7 +3292,7 @@ impl AifmService {
                     KubernetesJobError::SandboxNotQualified(_) => {
                         let _ = self.store.record_refusal(
                             self.installation_id,
-                            self.tenant_id,
+                            tenant_id,
                             &identity.credential_id,
                             "mission.refused.sandbox_not_qualified",
                             &json!({
@@ -3169,11 +3328,11 @@ impl AifmService {
         // - Ok(None) (404): Job was never created -> re-emit create_job (guarded by
         //   atomic `begin_job_create_dispatch`).
         let replay_scope_revoked = existing.revoked_at.is_some()
-            || self.store.is_tenant_revoked(self.tenant_id)?
+            || self.store.is_tenant_revoked(existing.tenant_id)?
             || self.store.is_mission_revoked(existing.mission_id)?
             || existing.data_workspace_id.is_some_and(|dws_id| {
                 self.store
-                    .is_data_workspace_revoked(self.tenant_id, dws_id)
+                    .is_data_workspace_revoked(existing.tenant_id, dws_id)
                     .unwrap_or(true)
             });
         if existing.job_uid.is_none()
@@ -3193,7 +3352,7 @@ impl AifmService {
                 let with_job = self.store.record_job_created(
                     existing.operation_id,
                     self.installation_id,
-                    self.tenant_id,
+                    existing.tenant_id,
                     &identity.credential_id,
                     &job.job_uid,
                     &job.resource_version,
@@ -3255,6 +3414,7 @@ impl AifmService {
             }
             let verified_rc = self
                 .verify_sandbox_for_mission(
+                    existing.tenant_id,
                     profile,
                     existing.operation_id,
                     &existing.request.profile,
@@ -3362,7 +3522,7 @@ impl AifmService {
             operation_id: reserved.operation_id,
             generation: reserved.request.mission.generation,
             installation_id: self.installation_id,
-            tenant_id: self.tenant_id,
+            tenant_id: reserved.tenant_id,
             image: image_ref,
             service_account_name: self.worker_service_account.clone(),
             profile,
@@ -3385,7 +3545,7 @@ impl AifmService {
         let in_flight = match self.store.begin_job_create_dispatch(
             reserved.operation_id,
             self.installation_id,
-            self.tenant_id,
+            reserved.tenant_id,
             &identity.credential_id,
             self.clock.now_unix(),
         )? {
@@ -3400,7 +3560,7 @@ impl AifmService {
                 let mut with_job = self.store.record_job_created(
                     in_flight.operation_id,
                     self.installation_id,
-                    self.tenant_id,
+                    in_flight.tenant_id,
                     &identity.credential_id,
                     &observed_job.job_uid,
                     &observed_job.resource_version,
@@ -3418,10 +3578,10 @@ impl AifmService {
                     || with_job.last_request_action == "suspend_for_approval"
                     || with_job.terminal
                     || self.store.is_mission_revoked(with_job.mission_id)?
-                    || self.store.is_tenant_revoked(self.tenant_id)?
+                    || self.store.is_tenant_revoked(with_job.tenant_id)?
                     || with_job.data_workspace_id.is_some_and(|dws_id| {
                         self.store
-                            .is_data_workspace_revoked(self.tenant_id, dws_id)
+                            .is_data_workspace_revoked(with_job.tenant_id, dws_id)
                             .unwrap_or(true)
                     });
                 if raced_revoked {
@@ -3435,7 +3595,7 @@ impl AifmService {
                             .mark_delete_accepted(
                                 with_job.operation_id,
                                 self.installation_id,
-                                self.tenant_id,
+                                with_job.tenant_id,
                                 &identity.credential_id,
                                 self.clock.now_unix(),
                             )
@@ -3464,6 +3624,7 @@ impl AifmService {
                 Ok((StatusCode::ACCEPTED, reconciled))
             }
             Err(KubernetesJobError::AlreadyExists) => {
+                let row_tenant_id = in_flight.tenant_id;
                 let reconciled = self
                     .reconcile(
                         in_flight,
@@ -3474,7 +3635,7 @@ impl AifmService {
                     .await?;
                 if let Some(mut current) = self.store.get_operation(
                     self.installation_id,
-                    self.tenant_id,
+                    row_tenant_id,
                     reserved.operation_id,
                 )? {
                     let raced_revoked = current.cancel_requested
@@ -3482,10 +3643,10 @@ impl AifmService {
                         || current.revoked_at.is_some()
                         || current.terminal
                         || self.store.is_mission_revoked(current.mission_id)?
-                        || self.store.is_tenant_revoked(self.tenant_id)?
+                        || self.store.is_tenant_revoked(current.tenant_id)?
                         || current.data_workspace_id.is_some_and(|dws_id| {
                             self.store
-                                .is_data_workspace_revoked(self.tenant_id, dws_id)
+                                .is_data_workspace_revoked(current.tenant_id, dws_id)
                                 .unwrap_or(true)
                         });
                     if raced_revoked && let Some(job_uid) = current.job_uid.clone() {
@@ -3499,7 +3660,7 @@ impl AifmService {
                                 .mark_delete_accepted(
                                     current.operation_id,
                                     self.installation_id,
-                                    self.tenant_id,
+                                    current.tenant_id,
                                     &identity.credential_id,
                                     self.clock.now_unix(),
                                 )
@@ -3561,7 +3722,7 @@ impl AifmService {
                 let _ = self.store.mark_job_create_phase(
                     in_flight.operation_id,
                     self.installation_id,
-                    self.tenant_id,
+                    in_flight.tenant_id,
                     MissionCreatePhaseV1::ApiRejectedTransient,
                     self.clock.now_unix(),
                 );
@@ -3586,7 +3747,7 @@ impl AifmService {
         self.store.mark_job_create_phase(
             row.operation_id,
             self.installation_id,
-            self.tenant_id,
+            row.tenant_id,
             MissionCreatePhaseV1::RejectedBeforeCreate,
             now,
         )?;
@@ -3594,7 +3755,7 @@ impl AifmService {
             .apply_reconciled_observation(ReconciledMissionUpdate {
                 operation_id: row.operation_id,
                 installation_id: self.installation_id,
-                tenant_id: self.tenant_id,
+                tenant_id: row.tenant_id,
                 actor_id: actor_id.to_owned(),
                 now_unix: now,
                 state: MissionOperationStateV1::Failed,
@@ -3643,9 +3804,10 @@ impl AifmService {
         if operation_id.is_nil() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
         }
+        let effective_tenant = self.resolve_effective_tenant(identity, None)?;
         let row = self
             .store
-            .get_operation(self.installation_id, self.tenant_id, operation_id)?
+            .get_operation(self.installation_id, effective_tenant, operation_id)?
             .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::NotFound))?;
         self.reconcile_operation_row(row, &identity.credential_id, true)
             .await
@@ -3671,9 +3833,10 @@ impl AifmService {
         if mission_id.is_nil() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
         }
+        let effective_tenant = self.resolve_effective_tenant(identity, None)?;
         let row = self
             .store
-            .get_operation_by_mission(self.installation_id, self.tenant_id, mission_id)?
+            .get_operation_by_mission(self.installation_id, effective_tenant, mission_id)?
             .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::NotFound))?;
         let mut obs = self
             .reconcile_operation_row(row, &identity.credential_id, true)
@@ -3752,9 +3915,10 @@ impl AifmService {
         }
         req.validate(expected_schema, operation_id)
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+        let effective_tenant = self.resolve_effective_tenant(identity, None)?;
         if let Some(existing) =
             self.store
-                .get_operation(self.installation_id, self.tenant_id, operation_id)?
+                .get_operation(self.installation_id, effective_tenant, operation_id)?
         {
             self.verify_data_workspace_scope(existing.data_workspace_id, req.data_workspace_id)?;
         }
@@ -3764,7 +3928,7 @@ impl AifmService {
         let now = self.clock.now_unix();
         let (replayed, mut row) = match self.store.record_mission_mutation(
             self.installation_id,
-            self.tenant_id,
+            effective_tenant,
             &identity.credential_id,
             operation_id,
             action,
@@ -3790,7 +3954,7 @@ impl AifmService {
                     row = self.store.record_job_created(
                         row.operation_id,
                         self.installation_id,
-                        self.tenant_id,
+                        effective_tenant,
                         &identity.credential_id,
                         &job.job_uid,
                         &job.resource_version,
@@ -3816,7 +3980,7 @@ impl AifmService {
                     self.store.mark_delete_accepted(
                         operation_id,
                         self.installation_id,
-                        self.tenant_id,
+                        effective_tenant,
                         &identity.credential_id,
                         self.clock.now_unix(),
                     )?;
@@ -3848,7 +4012,7 @@ impl AifmService {
                         self.store.mark_delete_accepted(
                             operation_id,
                             self.installation_id,
-                            self.tenant_id,
+                            effective_tenant,
                             &identity.credential_id,
                             confirm_now,
                         )?;
@@ -3857,7 +4021,7 @@ impl AifmService {
                                 ReconciledMissionUpdate {
                                     operation_id: row.operation_id,
                                     installation_id: self.installation_id,
-                                    tenant_id: self.tenant_id,
+                                    tenant_id: effective_tenant,
                                     actor_id: identity.credential_id.clone(),
                                     now_unix: confirm_now,
                                     state: MissionOperationStateV1::Removed,
@@ -3896,7 +4060,7 @@ impl AifmService {
                     } else {
                         let _ = self.store.record_refusal(
                             self.installation_id,
-                            self.tenant_id,
+                            effective_tenant,
                             &identity.credential_id,
                             "mission.delete.uid_conflict",
                             &json!({
@@ -3919,7 +4083,7 @@ impl AifmService {
             self.store.mark_delete_accepted(
                 operation_id,
                 self.installation_id,
-                self.tenant_id,
+                effective_tenant,
                 &identity.credential_id,
                 self.clock.now_unix(),
             )?;
@@ -4166,13 +4330,14 @@ impl AifmService {
         }
         req.validate(suspended_operation_id)
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+        let effective_tenant = self.resolve_effective_tenant(identity, None)?;
         let resume_request_sha256 = canonical_json_sha256(&req)
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
 
         // Fast idempotent replay check on `resume_operation_id`.
         if let Some(existing_op2) = self.store.get_operation(
             self.installation_id,
-            self.tenant_id,
+            effective_tenant,
             req.resume_operation_id,
         )? {
             if existing_op2.resumed_from_operation_id != Some(suspended_operation_id)
@@ -4187,13 +4352,17 @@ impl AifmService {
 
         let op1 = self
             .store
-            .get_operation(self.installation_id, self.tenant_id, suspended_operation_id)?
+            .get_operation(
+                self.installation_id,
+                effective_tenant,
+                suspended_operation_id,
+            )?
             .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::NotFound))?;
         self.verify_data_workspace_scope(op1.data_workspace_id, req.data_workspace_id)?;
         if let Some(dws_id) = op1.data_workspace_id
             && self
                 .store
-                .is_data_workspace_revoked(self.tenant_id, dws_id)?
+                .is_data_workspace_revoked(effective_tenant, dws_id)?
         {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
@@ -4245,6 +4414,7 @@ impl AifmService {
 
         let verified_rc = self
             .verify_sandbox_for_mission(
+                effective_tenant,
                 profile,
                 req.resume_operation_id,
                 &op1.request.profile,
@@ -4267,7 +4437,7 @@ impl AifmService {
         let dws_limit = self.max_active_missions_for_data_workspace(op1.data_workspace_id);
         let reserved_op2 = match self.store.reserve_mission_resume(
             self.installation_id,
-            self.tenant_id,
+            effective_tenant,
             &identity.credential_id,
             suspended_operation_id,
             &req,
@@ -4310,9 +4480,20 @@ impl AifmService {
         &self,
         operation_id: Uuid,
     ) -> Option<(Uuid, Option<String>, bool)> {
+        self.lookup_operation_kill_switch_target_for_tenant(operation_id, self.tenant_id)
+    }
+
+    pub fn lookup_operation_kill_switch_target_for_tenant(
+        &self,
+        operation_id: Uuid,
+        tenant_id: Uuid,
+    ) -> Option<(Uuid, Option<String>, bool)> {
+        if !self.is_allowed_tenant(tenant_id) {
+            return None;
+        }
         let row = self
             .store
-            .get_operation(self.installation_id, self.tenant_id, operation_id)
+            .get_operation(self.installation_id, tenant_id, operation_id)
             .ok()??;
         let pod_uid = row
             .approval_checkpoint
@@ -4331,28 +4512,43 @@ impl AifmService {
     /// immediate destruction even for revocations triggered outside HTTP MissionOperator.
     pub fn on_kill_switch_record(&self, record: &KillSwitchRecord) {
         let now_unix = self.clock.now_unix();
-        let my_tenant = self.tenant_id.to_string();
+        let target_tenant = |raw: &str| {
+            Uuid::parse_str(raw)
+                .ok()
+                .filter(|id| self.is_allowed_tenant(*id))
+        };
         if let KillSwitchScope::Tenant { tenant_id } = &record.scope
-            && *tenant_id == my_tenant
+            && let Some(tenant) = target_tenant(tenant_id)
         {
             let _ = self
                 .store
-                .revoke_all_tenant_workspace_ui_sessions(self.tenant_id, now_unix);
-            let _ = self.workspace_ui_revocations.send((Uuid::nil(), u64::MAX));
+                .revoke_all_tenant_workspace_ui_sessions(tenant, now_unix);
+            // Broadcast strictly per workspace owned by `tenant` (never `Uuid::nil()` wildcard,
+            // which would terminate sibling tenants' live UI proxy streams).
+            if let Ok(workspaces) =
+                self.store
+                    .list_persistent_workspaces(self.installation_id, tenant, None, None)
+            {
+                for ws in workspaces {
+                    let _ = self
+                        .workspace_ui_revocations
+                        .send((ws.workspace_id, u64::MAX));
+                }
+            }
         } else if let KillSwitchScope::DataWorkspace {
             tenant_id,
             data_workspace_id,
         } = &record.scope
-            && *tenant_id == my_tenant
+            && let Some(tenant) = target_tenant(tenant_id)
         {
             let _ = self.store.revoke_data_workspace_ui_sessions_only(
-                self.tenant_id,
+                tenant,
                 *data_workspace_id,
                 now_unix,
             );
             if let Ok(workspaces) = self.store.list_persistent_workspaces(
                 self.installation_id,
-                self.tenant_id,
+                tenant,
                 None,
                 Some(*data_workspace_id),
             ) {
@@ -4367,37 +4563,45 @@ impl AifmService {
             return;
         };
         let now_ms = now_unix.saturating_mul(1_000).max(1);
-        let res = match &record.scope {
-            KillSwitchScope::Tenant { tenant_id } if *tenant_id == my_tenant => {
-                wp.terminate_pods_for_tenant(self.tenant_id, now_ms)
-            }
+        let (tenant, res) = match &record.scope {
+            KillSwitchScope::Tenant { tenant_id } => match target_tenant(tenant_id) {
+                Some(t) => (t, wp.terminate_pods_for_tenant(t, now_ms)),
+                None => return,
+            },
             KillSwitchScope::Mission {
                 tenant_id,
                 mission_id,
-            } if *tenant_id == my_tenant => {
-                wp.terminate_pods_for_mission(self.tenant_id, *mission_id, now_ms)
-            }
+            } => match target_tenant(tenant_id) {
+                Some(t) => (t, wp.terminate_pods_for_mission(t, *mission_id, now_ms)),
+                None => return,
+            },
             KillSwitchScope::WorkerEgress {
                 tenant_id,
                 worker_id,
                 ..
-            } if *tenant_id == my_tenant && !worker_id.is_empty() => wp
-                .terminate_pod_by_uid(self.tenant_id, worker_id, now_ms)
-                .map(|_| Vec::new()),
+            } if !worker_id.is_empty() => match target_tenant(tenant_id) {
+                Some(t) => (
+                    t,
+                    wp.terminate_pod_by_uid(t, worker_id, now_ms)
+                        .map(|_| Vec::new()),
+                ),
+                None => return,
+            },
             _ => return,
         };
         if let Err(err) = res {
+            let tenant_str = tenant.to_string();
             crate::observability::gateway_warn_with(
                 &format!(
                     "warm-pool pod termination failed on live kill-switch callback for tenant={} revocation_id={}",
-                    self.tenant_id, record.revocation_id
+                    tenant, record.revocation_id
                 ),
-                Some(&my_tenant),
+                Some(&tenant_str),
                 record.scope.data_workspace_id(),
             );
             let _ = self.store.record_refusal(
                 self.installation_id,
-                self.tenant_id,
+                tenant,
                 &record.actor_id,
                 "warm_pool.termination_failed",
                 &json!({
@@ -4418,28 +4622,49 @@ impl AifmService {
         actor_id: &str,
         reason: &str,
     ) -> std::result::Result<KillSwitchMissionReport, AifmServiceError> {
+        self.kill_switch_revoke_mission_for_tenant(
+            self.tenant_id,
+            mission_id,
+            revocation_id,
+            actor_id,
+            reason,
+        )
+        .await
+    }
+
+    pub async fn kill_switch_revoke_mission_for_tenant(
+        &self,
+        tenant_id: Uuid,
+        mission_id: Uuid,
+        revocation_id: &str,
+        actor_id: &str,
+        reason: &str,
+    ) -> std::result::Result<KillSwitchMissionReport, AifmServiceError> {
+        if !self.is_allowed_tenant(tenant_id) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
         let now = self.clock.now_unix();
         let mut warm_pool_term_failed = false;
         if let Some(wp) = self.warm_pool.get()
             && let Err(err) = wp.terminate_pods_for_mission(
-                self.tenant_id,
+                tenant_id,
                 mission_id,
                 now.saturating_mul(1_000).max(1),
             )
         {
             warm_pool_term_failed = true;
-            let tenant_str = self.tenant_id.to_string();
+            let tenant_str = tenant_id.to_string();
             crate::observability::gateway_warn_with(
                 &format!(
                     "warm-pool pod termination failed during mission kill-switch for tenant={} mission_id={} revocation_id={}",
-                    self.tenant_id, mission_id, revocation_id
+                    tenant_id, mission_id, revocation_id
                 ),
                 Some(&tenant_str),
                 None,
             );
             let _ = self.store.record_refusal(
                 self.installation_id,
-                self.tenant_id,
+                tenant_id,
                 actor_id,
                 "warm_pool.termination_failed",
                 &json!({
@@ -4452,7 +4677,7 @@ impl AifmService {
         }
         let affected = self.store.record_kill_switch_revocation_for_mission(
             self.installation_id,
-            self.tenant_id,
+            tenant_id,
             mission_id,
             revocation_id,
             actor_id,
@@ -4477,25 +4702,44 @@ impl AifmService {
         actor_id: &str,
         reason: &str,
     ) -> std::result::Result<KillSwitchMissionReport, AifmServiceError> {
+        self.kill_switch_revoke_all_active_for_tenant(
+            self.tenant_id,
+            revocation_id,
+            actor_id,
+            reason,
+        )
+        .await
+    }
+
+    pub async fn kill_switch_revoke_all_active_for_tenant(
+        &self,
+        tenant_id: Uuid,
+        revocation_id: &str,
+        actor_id: &str,
+        reason: &str,
+    ) -> std::result::Result<KillSwitchMissionReport, AifmServiceError> {
+        if !self.is_allowed_tenant(tenant_id) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
         let now = self.clock.now_unix();
         let mut warm_pool_term_failed = false;
         if let Some(wp) = self.warm_pool.get()
             && let Err(err) =
-                wp.terminate_pods_for_tenant(self.tenant_id, now.saturating_mul(1_000).max(1))
+                wp.terminate_pods_for_tenant(tenant_id, now.saturating_mul(1_000).max(1))
         {
             warm_pool_term_failed = true;
-            let tenant_str = self.tenant_id.to_string();
+            let tenant_str = tenant_id.to_string();
             crate::observability::gateway_warn_with(
                 &format!(
                     "warm-pool pod termination failed during tenant kill-switch for tenant={} revocation_id={}",
-                    self.tenant_id, revocation_id
+                    tenant_id, revocation_id
                 ),
                 Some(&tenant_str),
                 None,
             );
             let _ = self.store.record_refusal(
                 self.installation_id,
-                self.tenant_id,
+                tenant_id,
                 actor_id,
                 "warm_pool.termination_failed",
                 &json!({
@@ -4507,7 +4751,7 @@ impl AifmService {
         }
         let affected = self.store.record_kill_switch_revocation_all_active(
             self.installation_id,
-            self.tenant_id,
+            tenant_id,
             revocation_id,
             actor_id,
             reason,
@@ -4540,6 +4784,32 @@ impl AifmService {
         remove_volumes: bool,
         kill_switch: &KillSwitchCoordinator,
     ) -> std::result::Result<DataWorkspaceKillSwitchResponseV1, AifmServiceError> {
+        self.kill_switch_revoke_data_workspace_for_tenant(
+            self.tenant_id,
+            data_workspace_id,
+            revocation_id,
+            actor_id,
+            reason,
+            remove_volumes,
+            kill_switch,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn kill_switch_revoke_data_workspace_for_tenant(
+        &self,
+        tenant_id: Uuid,
+        data_workspace_id: Uuid,
+        revocation_id: &str,
+        actor_id: &str,
+        reason: &str,
+        remove_volumes: bool,
+        kill_switch: &KillSwitchCoordinator,
+    ) -> std::result::Result<DataWorkspaceKillSwitchResponseV1, AifmServiceError> {
+        if !self.is_allowed_tenant(tenant_id) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
         if data_workspace_id.is_nil() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
         }
@@ -4551,7 +4821,7 @@ impl AifmService {
             .store
             .record_kill_switch_revocation_for_data_workspace(
                 self.installation_id,
-                self.tenant_id,
+                tenant_id,
                 data_workspace_id,
                 revocation_id,
                 actor_id,
@@ -4564,7 +4834,7 @@ impl AifmService {
         let _ = kill_switch.activate(KillSwitchRecord {
             revocation_id: revocation_id.to_owned(),
             scope: KillSwitchScope::DataWorkspace {
-                tenant_id: self.tenant_id.to_string(),
+                tenant_id: tenant_id.to_string(),
                 data_workspace_id,
             },
             reason: reason.to_owned(),
@@ -4585,9 +4855,9 @@ impl AifmService {
         mission_ids.dedup();
         if let Some(wp) = self.warm_pool.get() {
             let now_ms = now.saturating_mul(1_000).max(1);
-            let _ = wp.terminate_pods_for_data_workspace(self.tenant_id, data_workspace_id, now_ms);
+            let _ = wp.terminate_pods_for_data_workspace(tenant_id, data_workspace_id, now_ms);
             for mid in &mission_ids {
-                let _ = wp.terminate_pods_for_mission(self.tenant_id, *mid, now_ms);
+                let _ = wp.terminate_pods_for_mission(tenant_id, *mid, now_ms);
             }
         }
         let mission_report = self
@@ -4600,6 +4870,7 @@ impl AifmService {
         let mut cleanup_confirmed = mission_report.cleanup_confirmed;
         for pw in affected_pws {
             match self.kill_persistent_workspace_internal(
+                tenant_id,
                 pw.workspace_id,
                 actor_id,
                 reason,
@@ -4618,7 +4889,7 @@ impl AifmService {
 
         Ok(DataWorkspaceKillSwitchResponseV1 {
             schema_version: DATA_WORKSPACE_KILL_SWITCH_V1.to_owned(),
-            tenant_id: self.tenant_id,
+            tenant_id,
             data_workspace_id,
             revocation_id: revocation_id.to_owned(),
             revoked_mission_ids: mission_report.revoked_mission_ids,
@@ -4638,9 +4909,30 @@ impl AifmService {
         actor_id: &str,
         reason: &str,
     ) -> std::result::Result<KillSwitchMissionReport, AifmServiceError> {
+        self.kill_switch_revoke_by_identifier_for_tenant(
+            self.tenant_id,
+            identifier,
+            revocation_id,
+            actor_id,
+            reason,
+        )
+        .await
+    }
+
+    pub async fn kill_switch_revoke_by_identifier_for_tenant(
+        &self,
+        tenant_id: Uuid,
+        identifier: &str,
+        revocation_id: &str,
+        actor_id: &str,
+        reason: &str,
+    ) -> std::result::Result<KillSwitchMissionReport, AifmServiceError> {
+        if !self.is_allowed_tenant(tenant_id) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
         let mission_ids = self.store.find_mission_ids_for_identifier(
             self.installation_id,
-            self.tenant_id,
+            tenant_id,
             identifier,
         )?;
         let mut report = KillSwitchMissionReport {
@@ -4649,7 +4941,13 @@ impl AifmService {
         };
         for mid in mission_ids {
             let sub = self
-                .kill_switch_revoke_mission(mid, revocation_id, actor_id, reason)
+                .kill_switch_revoke_mission_for_tenant(
+                    tenant_id,
+                    mid,
+                    revocation_id,
+                    actor_id,
+                    reason,
+                )
                 .await?;
             report.revoked_mission_ids.extend(sub.revoked_mission_ids);
             report
@@ -4670,9 +4968,13 @@ impl AifmService {
         actor_id: &str,
     ) -> std::result::Result<KillSwitchMissionReport, AifmServiceError> {
         let _ = self.store.sweep_expired_ui_access(self.clock.now_unix());
-        let pending = self
-            .store
-            .list_pending_kill_switch_operations(self.installation_id, self.tenant_id)?;
+        let mut pending = Vec::new();
+        for tenant in self.served_tenants() {
+            pending.extend(
+                self.store
+                    .list_pending_kill_switch_operations(self.installation_id, tenant)?,
+            );
+        }
         if pending.is_empty() {
             return Ok(KillSwitchMissionReport {
                 cleanup_confirmed: true,
@@ -4711,7 +5013,7 @@ impl AifmService {
                     .try_abort_unsent_operation_on_kill_switch(
                         row.operation_id,
                         self.installation_id,
-                        self.tenant_id,
+                        row.tenant_id,
                         actor_id,
                         self.clock.now_unix(),
                     )?
@@ -4728,7 +5030,7 @@ impl AifmService {
                         row = self.store.record_job_created(
                             row.operation_id,
                             self.installation_id,
-                            self.tenant_id,
+                            row.tenant_id,
                             actor_id,
                             &job.job_uid,
                             &job.resource_version,
@@ -4757,7 +5059,7 @@ impl AifmService {
                         let accepted = self.store.mark_delete_accepted(
                             row.operation_id,
                             self.installation_id,
-                            self.tenant_id,
+                            row.tenant_id,
                             actor_id,
                             self.clock.now_unix(),
                         )?;
@@ -4790,7 +5092,7 @@ impl AifmService {
                             let accepted = self.store.mark_delete_accepted(
                                 row.operation_id,
                                 self.installation_id,
-                                self.tenant_id,
+                                row.tenant_id,
                                 actor_id,
                                 self.clock.now_unix(),
                             )?;
@@ -4809,7 +5111,7 @@ impl AifmService {
                 let accepted = self.store.mark_delete_accepted(
                     row.operation_id,
                     self.installation_id,
-                    self.tenant_id,
+                    row.tenant_id,
                     actor_id,
                     self.clock.now_unix(),
                 )?;
@@ -4848,11 +5150,12 @@ impl AifmService {
         if !identity.role.can_read_mission() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
+        let effective_tenant = self.resolve_effective_tenant(identity, None)?;
         let wp = self
             .warm_pool
             .get()
             .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::NotFound))?;
-        wp.status_snapshot(self.tenant_id)
+        wp.status_snapshot(effective_tenant)
             .map_err(map_warm_pool_error)
     }
 
@@ -4864,6 +5167,7 @@ impl AifmService {
         candidate: VirginPodCandidateV1,
     ) -> std::result::Result<PodUidV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
+        self.require_primary_tenant(identity)?;
         if !identity.role.can_operate_mission() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
@@ -4900,18 +5204,16 @@ impl AifmService {
         if !identity.role.can_operate_mission() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
-        if binding.tenant_id != self.tenant_id {
-            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
-        }
+        let effective_tenant = self.resolve_effective_tenant(identity, Some(binding.tenant_id))?;
         if self.require_data_workspace() && binding.data_workspace_id.is_none() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
         }
-        let tenant_str = self.tenant_id.to_string();
-        if self.store.is_tenant_revoked(self.tenant_id)?
+        let tenant_str = effective_tenant.to_string();
+        if self.store.is_tenant_revoked(effective_tenant)?
             || self.store.is_mission_revoked(binding.mission_id)?
             || binding.data_workspace_id.is_some_and(|dws_id| {
                 self.store
-                    .is_data_workspace_revoked(self.tenant_id, dws_id)
+                    .is_data_workspace_revoked(effective_tenant, dws_id)
                     .unwrap_or(true)
                     || kill_switch
                         .is_data_workspace_revoked(&tenant_str, dws_id)
@@ -4950,18 +5252,20 @@ impl AifmService {
             .warm_pool
             .get()
             .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::NotFound))?;
+        let effective_tenant = self.resolve_effective_tenant(identity, None)?;
         let pod_uid = PodUidV1::parse(pod_uid_raw).map_err(map_warm_pool_error)?;
-        // Enforce tenant ownership before terminating a bound/terminated pod.
+        // Enforce tenant ownership before terminating a bound/terminated pod (and keep unbound
+        // virgin pool pods restricted to the primary tenant).
         if let Some(state) = wp.pod_state(&pod_uid).map_err(map_warm_pool_error)? {
             let foreign_tenant = match &state {
                 crate::aifm::warm_pool::WarmPodStateV1::Bound { binding, .. } => {
-                    binding.tenant_id != self.tenant_id
+                    binding.tenant_id != effective_tenant
                 }
                 crate::aifm::warm_pool::WarmPodStateV1::Terminated {
                     binding: Some(binding),
                     ..
-                } => binding.tenant_id != self.tenant_id,
-                _ => false,
+                } => binding.tenant_id != effective_tenant,
+                _ => effective_tenant != self.tenant_id,
             };
             if foreign_tenant {
                 return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
@@ -4985,11 +5289,14 @@ impl AifmService {
         actor_id: &str,
         permit: &DurableConnectPermitV1,
     ) -> std::result::Result<DurableConnectPermitV1, AifmServiceError> {
+        if !self.is_allowed_tenant(permit.tenant_id) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
         let now_unix = self.clock.now_unix();
         self.store
             .record_browser_egress_permit(
                 self.installation_id,
-                self.tenant_id,
+                permit.tenant_id,
                 actor_id,
                 permit,
                 now_unix,
@@ -5003,11 +5310,23 @@ impl AifmService {
         actor_id: &str,
         permit_id: &str,
     ) -> std::result::Result<bool, AifmServiceError> {
+        self.revoke_browser_egress_permit_for_tenant(self.tenant_id, actor_id, permit_id)
+    }
+
+    pub fn revoke_browser_egress_permit_for_tenant(
+        &self,
+        tenant_id: Uuid,
+        actor_id: &str,
+        permit_id: &str,
+    ) -> std::result::Result<bool, AifmServiceError> {
+        if !self.is_allowed_tenant(tenant_id) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
         let now_unix = self.clock.now_unix();
         self.store
             .revoke_browser_egress_permit(
                 self.installation_id,
-                self.tenant_id,
+                tenant_id,
                 actor_id,
                 permit_id,
                 now_unix,
@@ -5088,11 +5407,12 @@ impl AifmService {
             ),
             None => None,
         };
-        let tenant_str = self.tenant_id.to_string();
+        let effective_tenant = self.resolve_effective_tenant(identity, None)?;
+        let tenant_str = effective_tenant.to_string();
         let attempt_str = req.attempt_id.to_string();
         let Some(binding) = self.store.active_mission_operation_binding_with_profile(
             self.installation_id,
-            self.tenant_id,
+            effective_tenant,
             req.mission_id,
             req.attempt_id,
             now_unix,
@@ -5106,7 +5426,7 @@ impl AifmService {
         }
         let auth_op_str = binding.operation_id.to_string();
         let auth_pod_str = binding.pod_uid.as_deref().unwrap_or("");
-        if self.store.is_tenant_revoked(self.tenant_id)?
+        if self.store.is_tenant_revoked(effective_tenant)?
             || self.store.is_mission_revoked(req.mission_id)?
             || kill_switch.is_tenant_revoked(&tenant_str).is_some()
             || kill_switch
@@ -5123,7 +5443,7 @@ impl AifmService {
         }
         let permit = DurableConnectPermitV1 {
             permit_id,
-            tenant_id: self.tenant_id,
+            tenant_id: effective_tenant,
             mission_id: req.mission_id,
             attempt_id: req.attempt_id,
             mission_kind: req.mission_kind,
@@ -5141,7 +5461,7 @@ impl AifmService {
             .store
             .record_browser_egress_permit_checked(
                 self.installation_id,
-                self.tenant_id,
+                effective_tenant,
                 &identity.credential_id,
                 &permit,
                 now_unix,
@@ -5169,8 +5489,9 @@ impl AifmService {
         }
         let parsed = crate::egress::ids::IdV1::parse(permit_id)
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+        let effective_tenant = self.resolve_effective_tenant(identity, None)?;
         self.store
-            .get_browser_egress_permit(self.installation_id, self.tenant_id, parsed.as_str())?
+            .get_browser_egress_permit(self.installation_id, effective_tenant, parsed.as_str())?
             .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::NotFound))
     }
 
@@ -5207,9 +5528,10 @@ impl AifmService {
             Some(n) => n,
             None => 500,
         };
+        let effective_tenant = self.resolve_effective_tenant(identity, None)?;
         let (items, next_cursor) = self.store.list_browser_egress_permits_paginated(
             self.installation_id,
-            self.tenant_id,
+            effective_tenant,
             mission_id,
             before_audit_seq,
             page_limit,
@@ -5236,11 +5558,12 @@ impl AifmService {
             limit,
         )?;
         if let Some(dws_id) = data_workspace_id {
+            let effective_tenant = self.resolve_effective_tenant(identity, None)?;
             let allowed_missions: std::collections::HashSet<Uuid> = self
                 .store
                 .list_mission_operations_for_tenant(
                     self.installation_id,
-                    self.tenant_id,
+                    effective_tenant,
                     Some(dws_id),
                     500,
                 )?
@@ -5266,8 +5589,12 @@ impl AifmService {
         }
         let parsed = crate::egress::ids::IdV1::parse(permit_id)
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
-        let newly_revoked =
-            self.revoke_browser_egress_permit(&identity.credential_id, parsed.as_str())?;
+        let effective_tenant = self.resolve_effective_tenant(identity, None)?;
+        let newly_revoked = self.revoke_browser_egress_permit_for_tenant(
+            effective_tenant,
+            &identity.credential_id,
+            parsed.as_str(),
+        )?;
         Ok(BrowserEgressPermitRevokeResponseV1 {
             permit_id: parsed.as_str().to_owned(),
             revoked: true,
@@ -5291,9 +5618,8 @@ impl AifmService {
         if !identity.role.can_evaluate_egress() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
-        if req.profile.tenant_id != self.tenant_id {
-            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
-        }
+        let effective_tenant =
+            self.resolve_effective_tenant(identity, Some(req.profile.tenant_id))?;
         // AUD-GUARD-005 (A18): Server-owned egress policy & C12 endpoint are mandatory (fail-closed).
         let policy = self
             .egress_policy
@@ -5318,11 +5644,11 @@ impl AifmService {
         }
         let now_unix = self.clock.now_unix();
         let now_ms = now_unix.saturating_mul(1_000).max(1);
-        let tenant_str = self.tenant_id.to_string();
+        let tenant_str = effective_tenant.to_string();
         let attempt_str = req.profile.attempt_id.to_string();
         let active_binding = self.store.active_mission_operation_binding_with_profile(
             self.installation_id,
-            self.tenant_id,
+            effective_tenant,
             req.profile.mission_id,
             req.profile.attempt_id,
             now_unix,
@@ -5373,7 +5699,7 @@ impl AifmService {
         let caller_worker_str = req.pod_uid.as_deref().unwrap_or("");
         // Fail closed immediately if tenant, mission, attempt, operation, or worker egress is revoked or inactive.
         let decision = if active_binding.is_none()
-            || self.store.is_tenant_revoked(self.tenant_id)?
+            || self.store.is_tenant_revoked(effective_tenant)?
             || self.store.is_mission_revoked(req.profile.mission_id)?
             || kill_switch.is_tenant_revoked(&tenant_str).is_some()
             || kill_switch
@@ -5397,7 +5723,7 @@ impl AifmService {
                 deny_reason: Some(BrowserEgressDenyReasonV1::PermitRevoked),
                 pinned_resolved_ips: Vec::new(),
                 audit_record: crate::egress::browser_profile::BrowserEgressAuditRecordV1 {
-                    tenant_id: self.tenant_id,
+                    tenant_id: effective_tenant,
                     mission_id: req.profile.mission_id,
                     attempt_id: req.profile.attempt_id,
                     mission_kind: req.profile.mission_kind,
@@ -5415,7 +5741,7 @@ impl AifmService {
             // permits in the HTTP body can never authorize egress.
             let verified_permits = self.store.verify_browser_egress_permits(
                 self.installation_id,
-                self.tenant_id,
+                effective_tenant,
                 req.profile.mission_id,
                 req.profile.attempt_id,
                 req.profile.mission_kind,
@@ -5453,7 +5779,7 @@ impl AifmService {
         // Audit-before-effect invariant: durable audit commit MUST succeed before returning.
         self.store.record_egress_evaluation(
             self.installation_id,
-            self.tenant_id,
+            effective_tenant,
             &identity.credential_id,
             "egress.browser.evaluated",
             &decision,
@@ -5499,6 +5825,23 @@ impl AifmService {
         req: MediatedConnectRequestV1,
         kill_switch: &KillSwitchCoordinator,
     ) -> std::result::Result<MediatedConnectDecisionV1, AifmServiceError> {
+        self.evaluate_mediated_connect_scoped(
+            identity,
+            path_installation_id,
+            None,
+            req,
+            kill_switch,
+        )
+    }
+
+    pub fn evaluate_mediated_connect_scoped(
+        &self,
+        identity: &AifmMachineIdentity,
+        path_installation_id: Uuid,
+        requested_tenant: Option<Uuid>,
+        req: MediatedConnectRequestV1,
+        kill_switch: &KillSwitchCoordinator,
+    ) -> std::result::Result<MediatedConnectDecisionV1, AifmServiceError> {
         self.verify_installation_scope(identity, path_installation_id)?;
         if !identity.role.can_evaluate_egress() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
@@ -5517,20 +5860,35 @@ impl AifmService {
             .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
         let now_unix = self.clock.now_unix();
         let now_ms = now_unix.saturating_mul(1_000).max(1);
-        let binding = self
-            .store
-            .active_worker_v2_web_by_pod_uid(
-                self.installation_id,
-                self.tenant_id,
-                pod_uid,
-                now_unix,
-            )?
-            .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::Forbidden))?;
-        let tenant_str = self.tenant_id.to_string();
+        let (effective_tenant, binding) = if requested_tenant.is_some()
+            || identity.tenant_id != self.tenant_id
+        {
+            let tenant = self.resolve_effective_tenant(identity, requested_tenant)?;
+            let binding = self
+                .store
+                .active_worker_v2_web_by_pod_uid(self.installation_id, tenant, pod_uid, now_unix)?
+                .ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::Forbidden))?;
+            (tenant, binding)
+        } else {
+            let mut found = None;
+            for tenant in self.served_tenants() {
+                if let Some(binding) = self.store.active_worker_v2_web_by_pod_uid(
+                    self.installation_id,
+                    tenant,
+                    pod_uid,
+                    now_unix,
+                )? {
+                    found = Some((tenant, binding));
+                    break;
+                }
+            }
+            found.ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::Forbidden))?
+        };
+        let tenant_str = effective_tenant.to_string();
         let op_str = binding.operation_id.to_string();
         let attempt_str = binding.attempt_id.to_string();
 
-        let (decision, permit_expires_at_ms) = if self.store.is_tenant_revoked(self.tenant_id)?
+        let (decision, permit_expires_at_ms) = if self.store.is_tenant_revoked(effective_tenant)?
             || self.store.is_mission_revoked(binding.mission_id)?
             || kill_switch.is_tenant_revoked(&tenant_str).is_some()
             || kill_switch
@@ -5545,7 +5903,7 @@ impl AifmService {
                     deny_reason: Some(BrowserEgressDenyReasonV1::PermitRevoked),
                     pinned_resolved_ips: Vec::new(),
                     audit_record: crate::egress::browser_profile::BrowserEgressAuditRecordV1 {
-                        tenant_id: self.tenant_id,
+                        tenant_id: effective_tenant,
                         mission_id: binding.mission_id,
                         attempt_id: binding.attempt_id,
                         mission_kind: crate::egress::EgressMissionKindV1::WebResearch,
@@ -5562,14 +5920,14 @@ impl AifmService {
         } else {
             let permits = self.store.list_active_browser_egress_permits_for_attempt(
                 self.installation_id,
-                self.tenant_id,
+                effective_tenant,
                 binding.mission_id,
                 binding.attempt_id,
                 now_ms,
             )?;
             let profile = crate::egress::BrowserEgressProfileV1 {
                 schema_version: crate::egress::BROWSER_EGRESS_PROFILE_SCHEMA_V1.to_owned(),
-                tenant_id: self.tenant_id,
+                tenant_id: effective_tenant,
                 mission_id: binding.mission_id,
                 attempt_id: binding.attempt_id,
                 mission_kind: crate::egress::EgressMissionKindV1::WebResearch,
@@ -5592,7 +5950,7 @@ impl AifmService {
 
         self.store.record_egress_evaluation(
             self.installation_id,
-            self.tenant_id,
+            effective_tenant,
             &identity.credential_id,
             "egress.browser.evaluated",
             &decision,
@@ -5628,9 +5986,8 @@ impl AifmService {
         if !identity.role.can_operate_mission() {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
-        if req.profile.tenant_id != self.tenant_id {
-            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
-        }
+        let effective_tenant =
+            self.resolve_effective_tenant(identity, Some(req.profile.tenant_id))?;
         // AUD-GUARD-005 (A18): Server-side C12 endpoint truth is mandatory (fail-closed if unconfigured);
         // caller-supplied profile endpoint/CA pin/private CIDRs MUST match server truth verbatim.
         let policy = self
@@ -5645,11 +6002,11 @@ impl AifmService {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         let now_unix = self.clock.now_unix();
-        let tenant_str = self.tenant_id.to_string();
+        let tenant_str = effective_tenant.to_string();
         let attempt_str = req.profile.attempt_id.to_string();
         let active_binding = self.store.active_mission_operation_binding(
             self.installation_id,
-            self.tenant_id,
+            effective_tenant,
             req.profile.mission_id,
             req.profile.attempt_id,
             now_unix,
@@ -5677,7 +6034,7 @@ impl AifmService {
             .unwrap_or_default();
         let caller_worker_str = req.pod_uid.as_deref().unwrap_or("");
         let decision = if active_binding.is_none()
-            || self.store.is_tenant_revoked(self.tenant_id)?
+            || self.store.is_tenant_revoked(effective_tenant)?
             || self.store.is_mission_revoked(req.profile.mission_id)?
             || kill_switch.is_tenant_revoked(&tenant_str).is_some()
             || kill_switch
@@ -5701,7 +6058,7 @@ impl AifmService {
                 deny_reason: Some(BrowserEgressDenyReasonV1::PermitRevoked),
                 pinned_resolved_ips: Vec::new(),
                 audit_record: crate::egress::browser_profile::BrowserEgressAuditRecordV1 {
-                    tenant_id: self.tenant_id,
+                    tenant_id: effective_tenant,
                     mission_id: req.profile.mission_id,
                     attempt_id: req.profile.attempt_id,
                     mission_kind: req.profile.mission_kind,
@@ -5727,7 +6084,7 @@ impl AifmService {
         // Audit-before-effect invariant: durable audit commit MUST succeed before returning.
         self.store.record_egress_evaluation(
             self.installation_id,
-            self.tenant_id,
+            effective_tenant,
             &identity.credential_id,
             "egress.c12.evaluated",
             &decision,
@@ -5807,7 +6164,7 @@ impl AifmService {
             row = self.store.record_job_created(
                 row.operation_id,
                 self.installation_id,
-                self.tenant_id,
+                row.tenant_id,
                 actor_id,
                 &job.job_uid,
                 &job.resource_version,
@@ -5832,7 +6189,7 @@ impl AifmService {
                     .apply_reconciled_observation(ReconciledMissionUpdate {
                         operation_id: row.operation_id,
                         installation_id: self.installation_id,
-                        tenant_id: self.tenant_id,
+                        tenant_id: row.tenant_id,
                         actor_id: actor_id.to_owned(),
                         now_unix: now,
                         state: MissionOperationStateV1::Removed,
@@ -5871,7 +6228,7 @@ impl AifmService {
                     .apply_reconciled_observation(ReconciledMissionUpdate {
                         operation_id: row.operation_id,
                         installation_id: self.installation_id,
-                        tenant_id: self.tenant_id,
+                        tenant_id: row.tenant_id,
                         actor_id: actor_id.to_owned(),
                         now_unix: now,
                         state: MissionOperationStateV1::Cancelled,
@@ -5945,7 +6302,7 @@ impl AifmService {
             let confirmed = self.store.confirm_suspended_for_approval(
                 row.operation_id,
                 self.installation_id,
-                self.tenant_id,
+                row.tenant_id,
                 actor_id,
                 now,
             )?;
@@ -5959,7 +6316,7 @@ impl AifmService {
                 .apply_reconciled_observation(ReconciledMissionUpdate {
                     operation_id: row.operation_id,
                     installation_id: self.installation_id,
-                    tenant_id: self.tenant_id,
+                    tenant_id: row.tenant_id,
                     actor_id: actor_id.to_owned(),
                     now_unix: now,
                     state: MissionOperationStateV1::Removed,
@@ -6054,7 +6411,7 @@ impl AifmService {
                     self.backend.namespace(),
                     pod.service_account
                 ),
-                tenant_id: self.tenant_id,
+                tenant_id: row.tenant_id,
                 installation_id: self.installation_id,
                 instance_id: pod.pod_uid.clone(),
             };
@@ -6225,7 +6582,7 @@ impl AifmService {
                 let _ = self.store.mark_delete_accepted(
                     row.operation_id,
                     self.installation_id,
-                    self.tenant_id,
+                    row.tenant_id,
                     actor_id,
                     now,
                 );
@@ -6259,7 +6616,7 @@ impl AifmService {
             .apply_reconciled_observation(ReconciledMissionUpdate {
                 operation_id: row.operation_id,
                 installation_id: self.installation_id,
-                tenant_id: self.tenant_id,
+                tenant_id: row.tenant_id,
                 actor_id: actor_id.to_owned(),
                 now_unix: now,
                 state: next_state,

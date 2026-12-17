@@ -171,7 +171,7 @@ Le proxy UI signe l’identité d’un atelier lié avec `aiguard.ui_proxy.ident
   - `profile` : strictement l'un des 6 profils canoniques (`"j05"`, `"readiness-probe"`, `"bootstrap-abc-v1"`, `"worker-v2"`, `"worker-v2-j05"`, `"worker-v2-web"`)
   - `source_commit` : SHA Git 40 caractères hexadécimaux minuscules
 - **Chaîne d'admission fail-closed (avant tout CREATE Kubernetes)** :
-  1. Vérifie que `mission.tenant_id` et `mission.installation_id` concordent avec le credential authentifié (`403 FORBIDDEN` + refus audité sinon).
+  1. Vérifie que `mission.installation_id` concorde avec le credential authentifié et que `mission.tenant_id` est autorisé (`mission.tenant_id == cred.tenant_id`, ou membre d'`allowed_tenant_ids` lorsque l'appel utilise le credential du tenant primaire ; si l'en-tête `x-aiguard-tenant-id` est fourni, il doit concorder avec `mission.tenant_id` ; `403 FORBIDDEN` + refus audité sinon).
   2. Contrôle le rejeu idempotent sur `operation_id` par SHA-256 JSON canonique : rejeu identique -> réconciliation et `200 OK` sans créer de second Job ; contenu divergent -> `409 CONFLICT`.
   3. Vérifie `now < mission.expires_at` (`403 FORBIDDEN` si expirée).
   4. Vérifie que `profile` est l'un des 6 profils canoniques (`400 INVALID_REQUEST` sinon) et que `mission.image_digest` figure dans `kubernetes.allowed_images` (`403 FORBIDDEN` sinon).
@@ -295,7 +295,8 @@ Le Mode 2 s'active exclusivement par `--aifm-config <path>`, désignant un **fic
 | Clé | Type et bornes | Description |
 |---|---|---|
 | `schema_version` | chaîne (exacte) | Doit valoir `"ai-guard.aifm-config.v1"` |
-| `tenant_id` | UUID canonique non nul | Unique tenant servi par cette instance gateway Mode 2 |
+| `tenant_id` | UUID canonique non nul | Tenant primaire servi par cette instance gateway Mode 2 (ancré dans `aifm_meta.tenant_id` ; cible par défaut lorsqu'une requête omet `tenant_id`) |
+| `allowed_tenant_ids` | tableau optionnel d'UUID (`0..=64`, défaut `[]`) | Liste blanche optionnelle d'UUID canoniques non nuls de tenants supplémentaires servis par cette installation (refuse `Uuid::nil()`, les doublons et `> 64` entrées ; le `tenant_id` primaire peut y figurer une fois). Chaque ressource, quota, volume, révocation, session UI proxy et entrée d'audit reste strictement isolé sous son tenant effectif ; le credential machine du tenant primaire peut cibler un tenant secondaire autorisé via `tenant_id` dans le corps ou l'en-tête optionnel `x-aiguard-tenant-id`, tandis qu'un credential secondaire reste strictement épinglé à son propre `tenant_id` et ne peut pas modifier la politique d'installation ni appeler `suspend-for-approval` (gel `ASTRA-009/010`). |
 | `installation_id` | UUID canonique non nul | Unique installation servie par cette instance gateway Mode 2 |
 | `state_dir` | chemin | Répertoire privé `0700` contenant la base compagnon `aifm_control.sqlite` (`0600`) |
 | `max_active_missions` | entier `1..=1000` | Plafond de missions actives simultanées appliqué atomiquement avant CREATE Kubernetes |
@@ -310,7 +311,7 @@ Le Mode 2 s'active exclusivement par `--aifm-config <path>`, désignant un **fic
 |---|---|---|
 | `credential_id` | chaîne (`1..=128`, `[A-Za-z0-9._-]`, unique) | Identifiant stable d'audit du credential |
 | `principal_id` | UUID canonique non nul | Principal machine (pour `policy_admin`, doit égaler `administrator_id` dans les mutations de politique) |
-| `tenant_id` | UUID canonique non nul | **Doit égaler `tenant_id` de premier niveau** (refusé au démarrage sinon) |
+| `tenant_id` | UUID canonique non nul | **Doit appartenir à `{tenant_id} ∪ allowed_tenant_ids`** (refusé au démarrage sinon) |
 | `installation_id` | UUID canonique non nul | **Doit égaler `installation_id` de premier niveau** (refusé au démarrage sinon) |
 | `role` | `"read"` \| `"policy_admin"` \| `"mission_operator"` | Rôle RBAC machine fermé |
 | `token_file` | chemin (fichier régulier privé `0600`) | Secret Bearer lu strictement depuis un fichier (`16..=4096` octets ASCII imprimables, distincts entre entrées). **Un `token` inline n'est jamais accepté dans les fichiers de configuration.** |

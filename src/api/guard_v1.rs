@@ -3734,7 +3734,10 @@ async fn activate_kill_switch_from_revocation(
     let Some(aifm) = state.aifm.as_ref() else {
         return;
     };
-    if aifm.tenant_id().to_string() != tenant_id {
+    let Ok(tenant_uuid) = uuid::Uuid::parse_str(tenant_id) else {
+        return;
+    };
+    if !aifm.is_allowed_tenant(tenant_uuid) {
         return;
     }
 
@@ -3746,7 +3749,13 @@ async fn activate_kill_switch_from_revocation(
                 .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
             {
                 match aifm
-                    .kill_switch_revoke_mission(mid, &row.revocation_id, &row.actor_id, &row.reason)
+                    .kill_switch_revoke_mission_for_tenant(
+                        tenant_uuid,
+                        mid,
+                        &row.revocation_id,
+                        &row.actor_id,
+                        &row.reason,
+                    )
                     .await
                 {
                     Ok(rep) => Some(rep),
@@ -3776,7 +3785,8 @@ async fn activate_kill_switch_from_revocation(
                 .filter(|id| !id.is_nil())
             {
                 match aifm
-                    .kill_switch_revoke_data_workspace(
+                    .kill_switch_revoke_data_workspace_for_tenant(
+                        tenant_uuid,
                         dws_id,
                         &row.revocation_id,
                         &row.actor_id,
@@ -3810,7 +3820,12 @@ async fn activate_kill_switch_from_revocation(
             }
         }
         "tenant" => match aifm
-            .kill_switch_revoke_all_active(&row.revocation_id, &row.actor_id, &row.reason)
+            .kill_switch_revoke_all_active_for_tenant(
+                tenant_uuid,
+                &row.revocation_id,
+                &row.actor_id,
+                &row.reason,
+            )
             .await
         {
             Ok(rep) => Some(rep),
@@ -3841,7 +3856,8 @@ async fn activate_kill_switch_from_revocation(
                     revoked_at_ms: row.revoked_at_ms,
                 });
                 match aifm
-                    .kill_switch_revoke_by_identifier(
+                    .kill_switch_revoke_by_identifier_for_tenant(
+                        tenant_uuid,
                         raw_id,
                         &row.revocation_id,
                         &row.actor_id,
