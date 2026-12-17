@@ -171,7 +171,7 @@ The UI proxy signs a linked workspace identity with `aiguard.ui_proxy.identity.v
   - `profile`: strictly one of the 6 canonical profiles (`"j05"`, `"readiness-probe"`, `"bootstrap-abc-v1"`, `"worker-v2"`, `"worker-v2-j05"`, `"worker-v2-web"`)
   - `source_commit`: 40 lowercase hex Git commit SHA
 - **Fail-closed admission chain (before any Kubernetes CREATE)**:
-  1. Verifies `mission.tenant_id` and `mission.installation_id` match the authenticated credential (`403 FORBIDDEN` + audited refusal on mismatch).
+  1. Verifies `mission.installation_id` matches the authenticated credential and `mission.tenant_id` is authorized (`mission.tenant_id == cred.tenant_id`, or `mission.tenant_id` is in `allowed_tenant_ids` when authenticated with the primary-tenant credential; if `x-aiguard-tenant-id` is also sent, it must match `mission.tenant_id`; `403 FORBIDDEN` + audited refusal on mismatch).
   2. Checks idempotent replay of `operation_id` by canonical JSON SHA-256: exact match reconciles and returns `200 OK` without creating a second Job; divergent payload returns `409 CONFLICT`.
   3. Verifies `now < mission.expires_at` (`403 FORBIDDEN` if expired).
   4. Validates `profile` is one of the 6 canonical profiles (`400 INVALID_REQUEST` otherwise) and verifies `mission.image_digest` is present in `kubernetes.allowed_images` (`403 FORBIDDEN` otherwise).
@@ -295,7 +295,8 @@ Mode 2 is enabled exclusively by passing `--aifm-config <path>`, pointing to a *
 | Key | Type & bounds | Description |
 |---|---|---|
 | `schema_version` | string (exact) | Must equal `"ai-guard.aifm-config.v1"` |
-| `tenant_id` | canonical non-nil UUID | Single tenant served by this Mode 2 gateway instance |
+| `tenant_id` | canonical non-nil UUID | Primary tenant served by this Mode 2 gateway instance (anchored in `aifm_meta.tenant_id`; default target when a request omits `tenant_id`) |
+| `allowed_tenant_ids` | optional UUID array (`0..=64`, default `[]`) | Optional allowlist of additional canonical non-nil tenant UUIDs served by this installation (rejects `Uuid::nil()`, duplicates, and `> 64` entries; primary `tenant_id` may appear once). Each resource, quota, volume, revocation, UI proxy session, and audit row is strictly isolated under its effective tenant; the primary-tenant machine credential may select a secondary allowed tenant via the body `tenant_id` or optional `x-aiguard-tenant-id` header, while secondary-tenant credentials remain strictly pinned to their own `tenant_id` and cannot mutate installation-wide policy or `suspend-for-approval` (`ASTRA-009/010` freeze). |
 | `installation_id` | canonical non-nil UUID | Single installation served by this Mode 2 gateway instance |
 | `state_dir` | path | Private `0700` directory holding the companion store `aifm_control.sqlite` (`0600`) |
 | `max_active_missions` | integer `1..=1000` | Concurrent active mission quota enforced atomically before Kubernetes CREATE |
@@ -310,7 +311,7 @@ Mode 2 is enabled exclusively by passing `--aifm-config <path>`, pointing to a *
 |---|---|---|
 | `credential_id` | string (`1..=128`, `[A-Za-z0-9._-]`, unique) | Stable audit identifier for the credential |
 | `principal_id` | canonical non-nil UUID | Machine principal UUID (for `policy_admin`, must equal `administrator_id` in policy mutation requests) |
-| `tenant_id` | canonical non-nil UUID | **Must equal top-level `tenant_id`** (refused at startup on mismatch) |
+| `tenant_id` | canonical non-nil UUID | **Must belong to `{tenant_id} ∪ allowed_tenant_ids`** (refused at startup on mismatch) |
 | `installation_id` | canonical non-nil UUID | **Must equal top-level `installation_id`** (refused at startup on mismatch) |
 | `role` | `"read"` \| `"policy_admin"` \| `"mission_operator"` | Closed machine RBAC role |
 | `token_file` | path (private `0600` regular file) | Strictly file-backed bearer secret (`16..=4096` printable ASCII bytes, distinct across entries). **Inline `token` is never accepted in configuration files.** |

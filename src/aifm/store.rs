@@ -3231,6 +3231,29 @@ impl AifmStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| AifmStoreError::Unavailable("begin kill-switch tx failed".into()))?;
 
+        let foreign_owner: bool = tx
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM mission_operations
+                    WHERE mission_id = ?1 AND (installation_id != ?2 OR tenant_id != ?3)
+                 ) OR EXISTS(
+                    SELECT 1 FROM revoked_missions
+                    WHERE mission_id = ?1 AND (installation_id != ?2 OR tenant_id != ?3)
+                 )",
+                params![
+                    mission_id.to_string(),
+                    installation_id.to_string(),
+                    tenant_id.to_string(),
+                ],
+                |row| row.get(0),
+            )
+            .map_err(|_| {
+                AifmStoreError::Unavailable("check mission tenant ownership failed".into())
+            })?;
+        if foreign_owner {
+            return Ok(Vec::new());
+        }
+
         let safe_reason = self.redactor.text(reason);
         let safe_actor = self.redactor.text(actor_id);
         let safe_rev_id = self.redactor.text(revocation_id);
@@ -3303,8 +3326,14 @@ impl AifmStore {
              SET active = 0,
                  revoked_at = COALESCE(revoked_at, ?1),
                  revocation_reason = COALESCE(revocation_reason, ?2)
-             WHERE mission_id = ?3 AND active = 1",
-            params![now_unix, safe_reason, mission_id.to_string()],
+             WHERE mission_id = ?3 AND installation_id = ?4 AND tenant_id = ?5 AND active = 1",
+            params![
+                now_unix,
+                safe_reason,
+                mission_id.to_string(),
+                installation_id.to_string(),
+                tenant_id.to_string(),
+            ],
         )
         .map_err(|_| {
             AifmStoreError::Unavailable("revoke admissions on kill-switch failed".into())
@@ -5681,6 +5710,18 @@ impl AifmStore {
                 "persistent workspace already exists".into(),
             ));
         }
+        let tenant_revoked: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM revoked_tenants WHERE tenant_id = ?1)",
+                params![record.tenant_id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|_| AifmStoreError::Unavailable("query revoked_tenants failed".into()))?;
+        if tenant_revoked {
+            return Err(AifmStoreError::Conflict(
+                "tenant has been revoked by kill-switch".into(),
+            ));
+        }
         if let Some(dws_id) = record.data_workspace_id {
             let dws_revoked: bool = tx
                 .query_row(
@@ -6455,6 +6496,16 @@ impl AifmStore {
         ) {
             return Err(UiProxyAccessError::Forbidden("ticket_binding_invalid"));
         }
+        let tenant_revoked: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM revoked_tenants WHERE tenant_id = ?1)",
+                params![tenant_id.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(|_| UiProxyAccessError::Unavailable("query_revoked_tenant_failed"))?;
+        if tenant_revoked {
+            return Err(UiProxyAccessError::Forbidden("kill_switch_revoked"));
+        }
         if let Some(dws_id) = record.data_workspace_id {
             let dws_revoked: bool = tx
                 .query_row(
@@ -6663,6 +6714,16 @@ impl AifmStore {
         };
         if record.data_workspace_id != session_dws_id {
             return Err(UiProxyAccessError::Forbidden("data_workspace_mismatch"));
+        }
+        let tenant_revoked: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM revoked_tenants WHERE tenant_id = ?1)",
+                params![tenant_id.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(|_| UiProxyAccessError::Unavailable("query_revoked_tenant_failed"))?;
+        if tenant_revoked {
+            return Err(UiProxyAccessError::Forbidden("kill_switch_revoked"));
         }
         if let Some(dws_id) = record.data_workspace_id {
             let dws_revoked: bool = conn
@@ -7012,6 +7073,32 @@ impl AifmStore {
             .map_err(|_| AifmStoreError::Unavailable("commit workspace kill failed".into()))?;
         self.last_audit_seq.store(seq, Ordering::Release);
         Ok((record, revoked_sessions))
+    }
+
+    pub fn persistent_workspace_tenant(
+        &self,
+        installation_id: Uuid,
+        workspace_id: Uuid,
+    ) -> Result<Option<Uuid>, AifmStoreError> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT tenant_id FROM persistent_workspaces
+                 WHERE installation_id = ?1 AND workspace_id = ?2",
+                params![installation_id.to_string(), workspace_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| {
+                AifmStoreError::Unavailable("query persistent workspace tenant failed".into())
+            })?;
+        raw.as_deref()
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| AifmStoreError::Unavailable("corrupt persistent workspace tenant".into()))
     }
 
     pub fn revoke_all_tenant_workspace_ui_sessions(
