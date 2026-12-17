@@ -42,6 +42,7 @@ Le total des décisions utilise la télémétrie de la période choisie ou le jo
 - Les mentions comme « hier » reprennent la date locale de l’infobulle.
 - Les compteurs suivent la langue choisie, y compris au singulier pour « 1 session » et « 1 agent ».
 - La répartition locale du Journal compte les 25 lignes affichées les plus récentes au maximum, y compris les décisions sans avis. Les exports CSV et Markdown incluent toutes les lignes chargées qui passent les filtres.
+- Le rapport Markdown indique les filtres actifs d’espace, de décision et de recherche dans la langue choisie. Les décisions reprennent le libellé des lignes exportées.
 - Un point de latence représente une mesure, y compris à zéro. La courbe s’interrompt lorsque la mesure manque.
 </details>
 

@@ -277,6 +277,7 @@ export function JournalView({
     toast.success(locale === "fr" ? "Export CSV propre téléchargé." : "Clean CSV export downloaded.");
   };
 
+  const workspaceCaption = locale === "fr" ? "Espace" : "Workspace";
   const handleExportMarkdown = () => {
     const dateStamp = new Date().toISOString().slice(0, 10);
     const activeWorkspaceLabel =
@@ -284,9 +285,9 @@ export function JournalView({
         ? workspaceOptions.find((opt) => opt.id === workspaceFilter)?.label ?? ""
         : "";
     const filterParts = [
-      activeWorkspaceLabel ? `workspace: ${activeWorkspaceLabel}` : "",
-      decisionFilter !== "all" ? `${t("decisionLabel")}: ${decisionFilter}` : "",
-      search.trim() ? `recherche: ${search.trim()}` : "",
+      activeWorkspaceLabel ? `${workspaceCaption}: ${activeWorkspaceLabel}` : "",
+      decisionFilter !== "all" ? `${t("decisionLabel")}: ${decisionText(decisionFilter === "none" ? null : decisionFilter)}` : "",
+      search.trim() ? `${locale === "fr" ? "Recherche" : "Search"}: ${search.trim()}` : "",
     ].filter(Boolean);
     const md = formatAuditEventsMarkdown(filtered, {
       locale,
@@ -521,7 +522,7 @@ export function JournalView({
           data-testid="journal-workspace-filter-bar"
         >
           <span className="text-xs font-medium text-[var(--ink-secondary)]">
-            {locale === "fr" ? "Workspace :" : "Workspace:"}
+            {workspaceCaption}{locale === "fr" ? " :" : ":"}
           </span>
           <button
             type="button"
