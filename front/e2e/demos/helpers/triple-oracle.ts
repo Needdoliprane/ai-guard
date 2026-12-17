@@ -39,6 +39,8 @@ export interface VideoProbeRecord {
   codec_name: string;
   pix_fmt: string;
   r_frame_rate: string;
+  audio_codec: string;
+  audio_sample_rate: number;
   duration_sec: number;
   size_bytes: number;
   pass: boolean;

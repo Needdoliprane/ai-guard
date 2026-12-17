@@ -48,10 +48,13 @@ function mountUsageView(initialProps, locale = "fr") {
     if (!(k in slots)) slots[k] = { current: initial };
     return slots[k];
   }
-  function useCallback(fn) {
+  function useCallback(fn, deps) {
     const k = cursorIdx++;
-    slots[k] = fn;
-    return fn;
+    const prev = slots[k];
+    if (!prev || depsChanged(prev.deps, deps)) {
+      slots[k] = { fn, deps };
+    }
+    return slots[k].fn;
   }
   function useMemo(fn) {
     const k = cursorIdx++;
@@ -249,10 +252,12 @@ test("PREC-024: pagination supports 1/10/25/50 sizes, 49/50/51 and 103 rows, lea
       const nextBtn = nodes.find((n) => n.props["data-testid"] === "usage-page-next");
       assert.ok(nextBtn, "Next button must be rendered");
       if (total <= 50) {
-        assert.equal(nextBtn.props.disabled, true);
+        assert.equal(Boolean(nextBtn.props["aria-disabled"]), true);
+        assert.equal(nextBtn.props.disabled, undefined);
         assert.equal(extractRowDurations(nodes).length, total);
       } else {
-        assert.equal(nextBtn.props.disabled, false);
+        assert.equal(Boolean(nextBtn.props["aria-disabled"]), false);
+        assert.equal(nextBtn.props.disabled, undefined);
         assert.equal(extractRowDurations(nodes).length, 50);
         nextBtn.props.onClick();
         await setImmediate();
@@ -377,7 +382,7 @@ test("PREC-024: pagination supports 1/10/25/50 sizes, 49/50/51 and 103 rows, lea
       extractRowNumbers(nodes).map((s) => s.replace(/^.*#/, "#")),
       ["#101", "#102", "#103"],
     );
-    assert.equal(nextBtn().props.disabled, true, "Next must be disabled on last page");
+    assert.equal(Boolean(nextBtn().props["aria-disabled"]), true, "Next must be aria-disabled on last page");
 
     // Leave UsageView (unmount) and return (remount with navigation owner state) -> MUST restore page 3 (101..103)!
     mounted.unmount();
@@ -390,16 +395,17 @@ test("PREC-024: pagination supports 1/10/25/50 sizes, 49/50/51 and 103 rows, lea
     nodes = mounted.render({ navigation: navState });
     assert.equal(navState.cursors.length, 3);
     assert.deepEqual(extractRowDurations(nodes), [101, 102, 103]);
-    assert.equal(firstBtn().props.disabled, false);
-    assert.equal(prevBtn().props.disabled, false);
-    assert.equal(nextBtn().props.disabled, true);
+    assert.equal(Boolean(firstBtn().props["aria-disabled"]), false);
+    assert.equal(Boolean(prevBtn().props["aria-disabled"]), false);
+    assert.equal(Boolean(nextBtn().props["aria-disabled"]), true);
 
     // Late/superseded response: trigger First page (deferred), then before it settles trigger Previous page
     const slowFirst = {};
     deferredNext = slowFirst;
     firstBtn().props.onClick();
     nodes = mounted.render({ navigation: navState });
-    assert.equal(prevBtn().props.disabled, true, "controls must be disabled while busy");
+    assert.equal(Boolean(prevBtn().props["aria-disabled"]), true, "controls must be aria-disabled while busy");
+    assert.equal(prevBtn().props.disabled, undefined, "controls must stay focusable (no HTML disabled)");
     // Now trigger a refresh/new navigation by resolving slowFirst AFTER a newer load via refreshSignal
     mounted.render({ navigation: navState, refreshSignal: 1 });
     await setImmediate();

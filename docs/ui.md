@@ -283,6 +283,8 @@ Le détail Workers affiche l’autorité du lancement et celle liée à la derni
 
 Les états chargement, vide, erreur, lecture périmée et flux déconnecté sont distincts. Chaque lecture réussie porte sa date ; une erreur ultérieure conserve les dernières données avec leur avertissement et propose « Réessayer ». Un 401/403 ferme la session et efface les collections. Les vues se chargent à leur ouverture, puis sont relues toutes les 30 secondes lorsqu’elles sont ouvertes. Les événements `control.worker.*`, `worker.*`, `quota.*` et `allocation.*` invalident les données ; leur rafraîchissement est regroupé sur une seconde avec une seule requête en vol par ressource. Aucun appel de registre n’est envoyé pour chaque événement d’une rafale. Une reconnexion invalide également les données.
 
+Dans la vue des allocations, la conservation de la dernière page non vide est limitée à un délai de lecture reconnu sur la même page, si la lecture du quota réussit ou dépasse elle aussi son délai. Les autres erreurs et le départ de la vue retirent les lignes. Le quota et la liste portent leurs propres dates de lecture.
+
 ## Agents, provenance et couverture
 
 Le tableau d’agents présente l’état, le fournisseur, le modèle, la provenance et la compatibilité reçus. La hiérarchie n’utilise que `parent_id` et les identifiants explicites. Elle ne déduit aucun parent à partir du nom, du modèle, du projet ou de la session. Un parent absent ou cyclique est signalé et l’agent reste visible. L’affichage imbriqué est limité à 30 niveaux ; le tableau reste disponible.
