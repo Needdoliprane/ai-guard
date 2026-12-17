@@ -1,0 +1,180 @@
+{
+  "timestamp_utc": "2026-12-17T09:46:07Z",
+  "image": {
+    "tag": "sha-67caaafc3b0b",
+    "index_digest": "sha256:8e727660ff2be3cc39bc56fc9e506ad9527542e83bacd0f8296dfb3943488beb",
+    "amd64_manifest_digest": "sha256:557876869343a71dd37a56d12973a71536fce92ce790d088ca64b695c17e40ed",
+    "attestation_digest": "sha256:6e4c824da1efb1f3fa30cf5cdfecf557f0cbab11147f8916a089e2bb28aea0a6",
+    "ghcr_equals_dockerhub_equals_harbor_dev": true,
+    "publish_run_id": 50009741256,
+    "publish_run_conclusion": "success",
+    "verified_before_tag": true,
+    "docker_scout": {
+      "pre_publish_local": "0C 0H 0M 0L (112 packages)",
+      "ghcr_pre_replication": "0C 0H 0M 0L (80 packages)",
+      "dockerhub_post_push": "0C 0H 0M 0L (80 packages)"
+    }
+  },
+  "cluster_image_ids": {
+    "dev": [
+      "registry.k8s.home.arpa/dev/ai-guard-control@sha256:8e727660ff2be3cc39bc56fc9e506ad9527542e83bacd0f8296dfb3943488beb"
+    ],
+    "qa": [
+      "docker.io/dolicorp/ai-guard-control@sha256:8e727660ff2be3cc39bc56fc9e506ad9527542e83bacd0f8296dfb3943488beb"
+    ]
+  },
+  "pod_counts": {
+    "dev": 3,
+    "qa": 5
+  },
+  "subject_access_reviews": {
+    "dev": {
+      "get_runtimeclasses_gvisor": {
+        "allowed": true,
+        "expected": true,
+        "pass": true
+      },
+      "get_ns_kube_system": {
+        "allowed": true,
+        "expected": true,
+        "pass": true
+      },
+      "get_ns_ai_guard_airgap": {
+        "allowed": true,
+        "expected": true,
+        "pass": true
+      },
+      "create_jobs_airgap": {
+        "allowed": true,
+        "expected": true,
+        "pass": true
+      },
+      "get_ns_ai_guard_stack1": {
+        "allowed": false,
+        "expected": false,
+        "pass": true
+      },
+      "list_secrets_airgap": {
+        "allowed": false,
+        "expected": false,
+        "pass": true
+      },
+      "create_tokenreviews": {
+        "allowed": false,
+        "expected": false,
+        "pass": true
+      },
+      "create_jobs_stack1": {
+        "allowed": false,
+        "expected": false,
+        "pass": true
+      }
+    },
+    "qa": {
+      "get_runtimeclasses_gvisor": {
+        "allowed": true,
+        "expected": true,
+        "pass": true
+      },
+      "get_ns_kube_system": {
+        "allowed": true,
+        "expected": true,
+        "pass": true
+      },
+      "get_ns_ai_guard_airgap": {
+        "allowed": true,
+        "expected": true,
+        "pass": true
+      },
+      "create_jobs_airgap": {
+        "allowed": true,
+        "expected": true,
+        "pass": true
+      },
+      "get_ns_ai_guard_stack1": {
+        "allowed": false,
+        "expected": false,
+        "pass": true
+      },
+      "list_secrets_airgap": {
+        "allowed": false,
+        "expected": false,
+        "pass": true
+      },
+      "create_tokenreviews": {
+        "allowed": false,
+        "expected": false,
+        "pass": true
+      },
+      "create_jobs_stack1": {
+        "allowed": false,
+        "expected": false,
+        "pass": true
+      }
+    }
+  },
+  "runtime_tls_access_excerpt": {
+    "dev": [
+      {
+        "ts": "2026-12-17T06:39:36+00:00",
+        "level": "info",
+        "service": "local-llm-proxy",
+        "method": "POST",
+        "uri": "/v1/chat/completions",
+        "status": 200,
+        "bytes": 1307,
+        "duration_s": 7.724,
+        "client_dn": "CN=gateway.ai-guard-airgap.svc.cluster.local"
+      },
+      {
+        "ts": "2026-12-17T09:44:01+00:00",
+        "level": "info",
+        "service": "local-llm-proxy",
+        "method": "POST",
+        "uri": "/v1/chat/completions",
+        "status": 200,
+        "bytes": 1268,
+        "duration_s": 7.887,
+        "client_dn": "CN=gateway.ai-guard-airgap.svc.cluster.local"
+      }
+    ],
+    "qa": [
+      {
+        "ts": "2026-12-17T06:38:15+00:00",
+        "level": "info",
+        "service": "local-llm-proxy",
+        "method": "POST",
+        "uri": "/v1/chat/completions",
+        "status": 200,
+        "bytes": 1307,
+        "duration_s": 7.821,
+        "client_dn": "CN=gateway.ai-guard-airgap.svc.cluster.local"
+      },
+      {
+        "ts": "2026-12-17T09:45:00+00:00",
+        "level": "info",
+        "service": "local-llm-proxy",
+        "method": "POST",
+        "uri": "/v1/chat/completions",
+        "status": 200,
+        "bytes": 1269,
+        "duration_s": 7.768,
+        "client_dn": "CN=gateway.ai-guard-airgap.svc.cluster.local"
+      }
+    ]
+  },
+  "stack1_ai_guard_image_ids": {
+    "dev": [
+      "registry.k8s.home.arpa/dev/ai-guard-control@sha256:02fab16b46916e420fbf553350809c40e2dc5eb1c16428cf8b9fa59201cf3060"
+    ],
+    "qa": [
+      "docker.io/dolicorp/ai-guard-control@sha256:02fab16b46916e420fbf553350809c40e2dc5eb1c16428cf8b9fa59201cf3060"
+    ]
+  },
+  "unleash_airgap_pod_count": {
+    "dev": 1,
+    "qa": 0
+  },
+  "sar_total": "16/16 PASS",
+  "verdict": "PASS"
+}

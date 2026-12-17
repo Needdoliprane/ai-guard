@@ -1,0 +1,10 @@
+{
+  "contract": "ovpt.airgap-llm.v1",
+  "mode": "static-manifests",
+  "passed": true,
+  "checked_files": 2,
+  "checked_documents": 54,
+  "findings": [],
+  "egress_probes": [],
+  "c14_health_summary": null
+}
