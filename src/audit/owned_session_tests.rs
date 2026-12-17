@@ -1784,3 +1784,88 @@ fn owned_store15_session_message_masking_and_capacity() {
     assert_eq!(head(&retained.store), before_overflow);
     assert_eq!(table_count(&retained.store, "session_messages"), 32);
 }
+
+/// CLD-007: an approval decision for an evaluation of a data workspace the
+/// caller is not authorized for is refused as unknown and never audited.
+#[test]
+fn approval_decision_refuses_unauthorized_data_workspace() {
+    use crate::audit::guard_v1::NewGuardEvaluation;
+    use crate::guard_v1::wire::WireGuardDecision;
+    use crate::identity::{ContextModeV1, HumanCapabilityV1, IdentityFailureV1};
+    let harness = NativeHarness::new();
+    let retained = harness.retained(0, "approval-dws-installed.json");
+    let (principal, membership) = provision_membership(
+        &retained,
+        &[
+            HumanCapabilityV1::ApproveLaunch,
+            HumanCapabilityV1::ReadTenantMetadata,
+        ],
+    )
+    .unwrap();
+    let scope = personal_scope(
+        &retained,
+        &principal,
+        &membership,
+        ContextModeV1::Administration,
+    );
+    let (ws_a, ws_b) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    {
+        let epoch = retained.owner.try_write_epoch().unwrap();
+        let access = HumanSourceAccess::write(&epoch, &retained.source).unwrap();
+        retained
+            .store
+            .guard_v1_record_evaluation(
+                Some(&access),
+                NewGuardEvaluation {
+                    request_id: &Uuid::new_v4().to_string(),
+                    evaluation_id: "fake:eval:ws-b",
+                    action_id: "action",
+                    request_hash: &format!("sha256:{}", "0".repeat(64)),
+                    decision: WireGuardDecision::RequireApproval,
+                    reason_code: "APPROVAL_REQUIRED",
+                    reason_message: "fake",
+                    policy_version: "1",
+                    expires_at_ms: Some(now_ms + 300_000),
+                    reasons: vec![],
+                    subject_keys: &["agent:fake".to_owned()],
+                    approval_context_hash: None,
+                    consumed_approval_evaluation_id: None,
+                    require_local_human_approval: true,
+                    intent_digest: &format!("sha256:{}", "1".repeat(64)),
+                    target_scope: "project:fake",
+                    project_id: Some("fake"),
+                    agent_id: Some("fake"),
+                    data_workspace_id: Some(&ws_b),
+                    data_workspace_slug: None,
+                    observed_at_ms: now_ms,
+                    duration_us: Some(1),
+                },
+                |_| Ok("{}".to_owned()),
+                || Ok(()),
+            )
+            .unwrap();
+    }
+    let decide = |allowed: &str| {
+        let epoch = retained.owner.try_write_epoch().unwrap();
+        let access = HumanSourceAccess::write(&epoch, &retained.source).unwrap();
+        retained.store.guard_v1_record_human_approval_decision(
+            Some(&access),
+            &scope,
+            |id, _| id == Some(allowed),
+            "fake:eval:ws-b",
+            &Uuid::new_v4().to_string(),
+            "approve",
+            None,
+            "Operator",
+            now_ms,
+            || Ok(()),
+        )
+    };
+    let refused = decide(&ws_a).expect_err("workspace B is outside the caller's scope");
+    assert_eq!(
+        refused.downcast_ref::<IdentityFailureV1>(),
+        Some(&IdentityFailureV1::NotFound)
+    );
+    decide(&ws_b).expect("authorized workspace keeps working");
+}
