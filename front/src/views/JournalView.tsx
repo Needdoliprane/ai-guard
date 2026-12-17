@@ -85,6 +85,7 @@ export function JournalView({
   const trendRegionRef = useRef<HTMLDivElement>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const olderPending = useRef(false);
   const streamAbortRef = useRef<AbortController | null>(null);
   const trendAbortRef = useRef<AbortController | null>(null);
 
@@ -120,6 +121,8 @@ export function JournalView({
     streamAbortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    olderPending.current = false;
+    setLoadingOlder(false);
     setLoading(true);
     setError(null);
 
@@ -179,10 +182,13 @@ export function JournalView({
   }, [context.id, refreshSignal]);
 
   const loadOlder = async () => {
-    if (!nextCursor || loadingOlder) return;
+    const signal = abortRef.current?.signal;
+    if (!signal || signal.aborted || !nextCursor || olderPending.current) return;
+    olderPending.current = true;
     setLoadingOlder(true);
     try {
-      const page = await api.recentEvents({ view: "metadata", cursor: nextCursor, limit: 100 });
+      const page = await api.recentEvents({ view: "metadata", cursor: nextCursor, limit: 100 }, signal);
+      if (signal.aborted) return;
       setEvents((prev) => {
         const seen = new Set(prev.map((e) => e.metadata.id));
         return [...prev, ...page.items.filter((e) => !seen.has(e.metadata.id))].slice(0, 1000);
@@ -191,11 +197,14 @@ export function JournalView({
       if (!page.next_cursor && button && button.ownerDocument.activeElement === button) shownCount.current?.focus();
       setNextCursor(page.next_cursor);
     } catch (err) {
-      if (!(err instanceof HumanSuperseded)) {
+      if (!signal.aborted && !(err instanceof HumanSuperseded)) {
         toast.error(err instanceof Error ? err.message : t("unavailable"));
       }
     } finally {
-      setLoadingOlder(false);
+      if (!signal.aborted) {
+        olderPending.current = false;
+        setLoadingOlder(false);
+      }
     }
   };
 

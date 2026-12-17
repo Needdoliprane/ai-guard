@@ -10,8 +10,8 @@ export function view(path, name, props) {
   const { outputText } = ts.transpileModule(readFileSync(file, "utf8"), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
   });
-  const slots = [], effects = [];
-  let i, mounted = false;
+  const slots = [], effects = [], cleanups = [];
+  let i, mounted = false, signal = props.refreshSignal;
   function useState(initial) {
     const key = i++;
     if (!(key in slots)) slots[key] = initial;
@@ -39,11 +39,19 @@ export function view(path, name, props) {
     collect(node.props.children, all);
   }
   return () => {
+    if (signal !== props.refreshSignal) {
+      for (const cleanup of cleanups.splice(0)) cleanup();
+      signal = props.refreshSignal;
+      mounted = false;
+    }
     i = 0;
     const elements = [];
     collect(component[name](props), elements);
     mounted = true;
-    for (const effect of effects.splice(0)) effect();
+    for (const effect of effects.splice(0)) {
+      const cleanup = effect();
+      if (typeof cleanup === "function") cleanups.push(cleanup);
+    }
     return elements;
   };
 }
