@@ -33,6 +33,7 @@ Le total des décisions utilise la télémétrie de la période choisie ou le jo
 - Si la liste du Journal est indisponible, choisissez **Réessayer**. La sélection vide est annoncée uniquement après une lecture réussie.
 - Les barres du Journal incluent les événements sans décision dans « Sans avis ».
 - Le Journal indique combien de lignes chargées correspondent aux filtres. Vous pouvez choisir **Charger plus ancien** même sans résultat. Les exports CSV et Markdown suivent l’ordre des lignes affichées.
+- Si aucune ligne chargée ne correspond à l’espace sélectionné après actualisation, choisissez **Tous** pour retirer ce filtre. La recherche et le filtre de décision restent en place.
 - Si le chargement des allocations échoue dans **Quotas & consommation**, choisissez **Réessayer**. Une liste vide signifie que la lecture a réussi.
 - Si la relecture des allocations dépasse le délai, la dernière page non vide réapparaît avec sa date et un avertissement, sauf si le quota a échoué pour une autre raison. Choisissez **Réessayer** pour actualiser la page. Quitter la vue efface les lignes.
 - Choisissez 1, 10, 25 ou 50 allocations par page. Changer la taille ramène à la première page. En rouvrant la vue, vous retrouvez la dernière page lue dans ce contexte.

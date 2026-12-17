@@ -78,6 +78,7 @@ export function JournalView({
   const [search, setSearch] = useState("");
   const [decisionFilter, setDecisionFilter] = useState<"all" | "allow" | "deny" | "review" | "none">("all");
   const [workspaceFilter, setWorkspaceFilter] = useState<string>("all");
+  const allWorkspaces = useRef<HTMLButtonElement>(null);
   const [selectedEvent, setSelectedEvent] = useState<{ event: HumanEvent; index: number } | null>(null);
 
   const [trendWindow, setTrendWindow] = useState<TrendWindow>("1h");
@@ -220,6 +221,9 @@ export function JournalView({
     () => collectDataWorkspaceOptions(events.map((e) => e.metadata), locale),
     [events, locale],
   );
+
+  const missingWorkspace = !loading && !error && workspaceFilter !== "all" &&
+    !workspaceOptions.some((option) => option.id === workspaceFilter);
 
   const filtered = useMemo(() => {
     const term = search.trim().toLowerCase();
@@ -511,7 +515,7 @@ export function JournalView({
         </div>
       )}
 
-      {workspaceOptions.length > 0 ? (
+      {workspaceOptions.length > 0 || missingWorkspace ? (
         <div
           className="flex flex-wrap items-center gap-1.5"
           data-testid="journal-workspace-filter-bar"
@@ -523,7 +527,12 @@ export function JournalView({
             type="button"
             aria-pressed={workspaceFilter === "all"}
             data-testid="journal-ws-filter-all"
-            onClick={() => setWorkspaceFilter("all")}
+            ref={allWorkspaces}
+            onClick={() => {
+              const button = allWorkspaces.current;
+              if (!workspaceOptions.length && button && button.ownerDocument.activeElement === button) shownCount.current?.focus();
+              setWorkspaceFilter("all");
+            }}
             className={cn(
               "min-h-7 rounded-full border px-3 py-1 text-xs font-medium cursor-pointer transition-colors tabular-nums",
               workspaceFilter === "all"
@@ -533,6 +542,11 @@ export function JournalView({
           >
             {locale === "fr" ? `Tous (${events.length})` : `All (${events.length})`}
           </button>
+          {missingWorkspace && (
+            <span role="status" className="text-xs text-[var(--ink-secondary)]">
+              {locale === "fr" ? "Aucune ligne chargée pour cet espace." : "No loaded rows for this workspace."}
+            </span>
+          )}
           {workspaceOptions.map((opt) => (
             <button
               key={opt.id}

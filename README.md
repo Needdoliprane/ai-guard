@@ -33,6 +33,7 @@ The decision total uses telemetry for the selected period or a complete activity
 - If the Activity Log list is unavailable, choose **Retry**. The empty selection message appears only after a successful read.
 - The Activity Log bars include events with no recorded outcome under “Unspecified”.
 - The Activity Log counts matching rows among the events already loaded. Choose **Load older** even when a filter currently matches no rows. CSV and Markdown include the matching rows in table order.
+- If a workspace filter has no matches after a refresh, choose **All** to clear that filter. The search text and decision filter stay in place.
 - If the list in **Quotas & Usage** fails to load, choose **Retry**. An empty list means the read succeeded.
 - When a refresh times out, the last nonempty page keeps its read time and shows a warning if the quota was read or also timed out. A different quota error clears the rows. Choose **Retry** to update the page. Leaving this view clears the rows.
 - Choose 1, 10, 25 or 50 allocations per page. Changing the size returns to the first page. Reopening this view reloads the last page you reached in this context.
