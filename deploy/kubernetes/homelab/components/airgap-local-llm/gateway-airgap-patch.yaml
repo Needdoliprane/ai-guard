@@ -50,7 +50,7 @@ spec:
             - "--ai-assistant-model"
             - "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB"
             - "--ai-assistant-timeout-seconds"
-            - "8"
+            - "12"
             - "--ai-assistant-disable-thinking"
             - "--human-source-mode"
             - "owned_sources"

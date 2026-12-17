@@ -1444,11 +1444,11 @@ fn m56_ai_assistant_client_tls_fail_closed_and_proposal_structure() {
         api_key: Some("placeholder-key".into()),
         allow_local_http: false,
         trust: JevTrust::default(),
-        timeout_seconds: 10,
+        timeout_seconds: 13,
     };
     assert!(
         AiAssistantClient::new(bad_timeout).is_err(),
-        "Timeout outside 1..=8s bound MUST fail closed"
+        "Timeout outside 1..=12s bound MUST fail closed"
     );
 
     let empty_model = AiAssistantConfig {

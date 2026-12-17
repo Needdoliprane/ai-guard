@@ -1049,4 +1049,10 @@ fn mandate_88_airgap_stack2_overlays_are_isolated_mtls_and_zero_internet() {
     ));
     assert!(cert.contains("gateway-mtls.ai-guard-airgap.svc.cluster.local"));
     assert!(!cert.contains("gateway-mtls.ai-guard.svc"));
+
+    // Cluster-read RBAC must stay scoped to kube-system + ai-guard-airgap (never Stack 1 ai-guard).
+    let rbac = strip_comments(&manifest("components/airgap-local-llm/rbac.yaml"));
+    assert!(rbac.contains("name: ai-guard-airgap-gateway-cluster-read"));
+    assert!(rbac.contains("resourceNames: [\"kube-system\", \"ai-guard-airgap\"]"));
+    assert!(!rbac.contains("\"secrets\""));
 }
