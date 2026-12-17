@@ -39,6 +39,7 @@ Le total des décisions utilise la télémétrie de la période choisie ou le jo
 - Si le chargement des allocations échoue dans **Quotas & consommation**, choisissez **Réessayer**. Une liste vide signifie que la lecture a réussi.
 - Si la lecture du quota ou des allocations échoue sans message, la vue indique **Indisponible** et propose **Réessayer**.
 - Le quota et la page d’allocations affichent chacun la date de leur dernière lecture confirmée, y compris lorsque la page est vide.
+- Réessayer une lecture alors qu’un rechargement du quota ou des allocations est déjà en cours ignore le clic en double et laisse la lecture aboutir.
 - Si la relecture des allocations dépasse le délai, la dernière page non vide réapparaît avec sa date et un avertissement, sauf si le quota a échoué pour une autre raison. Choisissez **Réessayer** pour actualiser la page. Quitter la vue efface les lignes.
 - Choisissez 1, 10, 25 ou 50 allocations par page. Changer la taille ramène à la première page. En rouvrant la vue, vous retrouvez la dernière page lue dans ce contexte.
 - Les durées conservent les fractions de seconde. Les petites réservations apparaissent en Mio ou en octets. Les allocations positives sous 0,1 Gio·s affichent « < 0,1 Gio·s ».

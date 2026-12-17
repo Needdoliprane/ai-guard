@@ -39,6 +39,7 @@ The decision total uses telemetry for the selected period or a complete activity
 - If the list in **Quotas & Usage** fails to load, choose **Retry**. An empty list means the read succeeded.
 - If a quota or allocation read fails without a message, the view shows **Unavailable** and offers **Retry**.
 - The quota and the allocation page each display their own last confirmed read time, even when the page is empty.
+- Retrying a failed read while a quota or allocation reload is already running ignores the duplicate click and leaves the ongoing read running.
 - When a refresh times out, the last nonempty page keeps its read time and shows a warning if the quota was read or also timed out. A different quota error clears the rows. Choose **Retry** to update the page. Leaving this view clears the rows.
 - Choose 1, 10, 25 or 50 allocations per page. Changing the size returns to the first page. Reopening this view reloads the last page you reached in this context.
 - Durations retain fractional seconds. Small reservations use MiB or bytes. Positive allocations under 0.1 GiB·s display as “< 0.1 GiB·s”.
