@@ -1149,6 +1149,50 @@
       "api_route": "POST /api/v1/egress/policies/revoke",
       "f5_persistence": "Audited revocation persisted across F5; absent for standard personal user",
       "spec": "e2e/18-egress-7-views-live-and-rbac.spec.ts"
+    },
+    {
+      "id": "usage.quota_read_at",
+      "view": "UsageView",
+      "label": "Horodatage distinct de lecture des quotas (RES-012)",
+      "selector": "[data-testid=\"quota-read-at\"]",
+      "modes": ["local_compose", "enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard"],
+      "api_route": "GET /api/v1/human/admin/quota",
+      "f5_persistence": "Distinct <time> timestamp preserved on timeout-only refresh; cleared fail-closed on other errors",
+      "spec": "e2e/19-res011-012-usage-pagination-and-timestamps.spec.ts"
+    },
+    {
+      "id": "usage.allocation_read_at",
+      "view": "UsageView",
+      "label": "Horodatage distinct de lecture des allocations (RES-012)",
+      "selector": "[data-testid=\"allocation-read-at\"]",
+      "modes": ["local_compose", "enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard"],
+      "api_route": "GET /api/v1/human/admin/usage",
+      "f5_persistence": "Retained with stale warning ONLY on same-position timeout refresh; cleared fail-closed otherwise",
+      "spec": "e2e/19-res011-012-usage-pagination-and-timestamps.spec.ts"
+    },
+    {
+      "id": "usage.pagination_nav",
+      "view": "UsageView",
+      "label": "Navigation paginée Quotas & consommation (1/10/25/50, aria-disabled, conservation aller-retour · RES-011)",
+      "selector": "[data-testid=\"usage-pagination-nav\"]",
+      "modes": ["local_compose", "enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard"],
+      "api_route": "GET /api/v1/human/admin/usage?limit=...&cursor=...",
+      "f5_persistence": "Page size & cursor stack preserved across view leave/return; reset on F5 or context change",
+      "spec": "e2e/19-res011-012-usage-pagination-and-timestamps.spec.ts"
+    },
+    {
+      "id": "usage.retry_focus_recovery",
+      "view": "UsageView",
+      "label": "Bouton Réessayer monté pendant chargement avec transfert de focus vers la pagination (RES-012)",
+      "selector": "[data-testid=\"usage-allocations-retry\"]",
+      "modes": ["local_compose", "enterprise", "kubernetes"],
+      "roles": ["admin-ai-guard"],
+      "api_route": "GET /api/v1/human/admin/usage & /quota",
+      "f5_persistence": "Keeps keyboard focus on Retry during loading (aria-busy, no HTML disabled) and moves focus to pagination nav on recovery (verified without route mocking in React resilience unit suite)",
+      "spec": "tests/usage-refresh-resilience.test.mjs"
     }
   ]
 }

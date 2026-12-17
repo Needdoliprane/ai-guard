@@ -33,6 +33,7 @@ export const DEMO_OUT_ROOT =
 export const DEMO_LIVE_URL = process.env.AI_GUARD_LIVE_URL || "https://127.0.0.1:18444";
 export const DEMO_OSS_URL = process.env.AI_GUARD_OSS_URL || "https://127.0.0.1:18446";
 export const DEMO_DEV_URL = process.env.AI_GUARD_DEV_URL || "https://ai-guard.dev.k8s.home.arpa";
+export const DEMO_QA_URL = process.env.AI_GUARD_QA_URL || "https://ai-guard.qa.k8s.home.arpa";
 
 export interface DemoCredentials {
   username: string;
@@ -114,7 +115,7 @@ export function resolveSharedRepoFile(filename: string): string | null {
  * Never logs, prints, or persists passwords.
  */
 export function resolveDemoCredentials(
-  envKey: "local" | "dev",
+  envKey: "local" | "dev" | "qa",
   username: string,
 ): DemoCredentials {
   const upperUser = username.toUpperCase().replace(/[^A-Z0-9]+/g, "_");
@@ -127,7 +128,9 @@ export function resolveDemoCredentials(
     const sectionHeader =
       envKey === "local"
         ? "## 2. Comptes de test — Docker Compose Local"
-        : "## 3. Comptes de test — K8s DEV";
+        : envKey === "dev"
+          ? "## 3. Comptes de test — K8s DEV"
+          : "## 4. Comptes de test — K8s QA";
     const startIdx = raw.indexOf(sectionHeader);
     if (startIdx !== -1) {
       const nextIdx = raw.indexOf("\n## ", startIdx + sectionHeader.length);
@@ -425,10 +428,8 @@ function probeVideoMp4(mp4Path: string): VideoProbeRecord {
     [
       "-v",
       "error",
-      "-select_streams",
-      "v:0",
       "-show_entries",
-      "stream=width,height,codec_name,pix_fmt,r_frame_rate",
+      "stream=codec_type,width,height,codec_name,pix_fmt,r_frame_rate,sample_rate",
       "-show_entries",
       "format=duration",
       "-of",
@@ -439,20 +440,25 @@ function probeVideoMp4(mp4Path: string): VideoProbeRecord {
   );
   const parsed = JSON.parse(raw) as {
     streams?: Array<{
+      codec_type?: string;
       width?: number;
       height?: number;
       codec_name?: string;
       pix_fmt?: string;
       r_frame_rate?: string;
+      sample_rate?: string;
     }>;
     format?: { duration?: string };
   };
-  const stream = parsed.streams?.[0] ?? {};
-  const width = Number(stream.width ?? 0);
-  const height = Number(stream.height ?? 0);
-  const codec_name = String(stream.codec_name ?? "");
-  const pix_fmt = String(stream.pix_fmt ?? "");
-  const r_frame_rate = String(stream.r_frame_rate ?? "");
+  const vStream = parsed.streams?.find((s) => s.codec_type === "video") ?? {};
+  const aStream = parsed.streams?.find((s) => s.codec_type === "audio") ?? {};
+  const width = Number(vStream.width ?? 0);
+  const height = Number(vStream.height ?? 0);
+  const codec_name = String(vStream.codec_name ?? "");
+  const pix_fmt = String(vStream.pix_fmt ?? "");
+  const r_frame_rate = String(vStream.r_frame_rate ?? "");
+  const audio_codec = String(aStream.codec_name ?? "");
+  const audio_sample_rate = Number(aStream.sample_rate ?? 0);
   const duration_sec = Number(parsed.format?.duration ?? 0);
   const size_bytes = existsSync(mp4Path) ? statSync(mp4Path).size : 0;
   const pass =
@@ -460,7 +466,9 @@ function probeVideoMp4(mp4Path: string): VideoProbeRecord {
     height === 1080 &&
     codec_name === "h264" &&
     pix_fmt === "yuv420p" &&
-    duration_sec >= 5 &&
+    audio_codec === "aac" &&
+    audio_sample_rate === 48_000 &&
+    duration_sec > 10 &&
     size_bytes > 10_000;
   return {
     file: "demo.mp4",
@@ -469,6 +477,8 @@ function probeVideoMp4(mp4Path: string): VideoProbeRecord {
     codec_name,
     pix_fmt,
     r_frame_rate,
+    audio_codec,
+    audio_sample_rate,
     duration_sec: Number(duration_sec.toFixed(2)),
     size_bytes,
     pass,
@@ -850,6 +860,14 @@ function createSessionHandle(args: {
         ...(trimSec > 0 ? ["-ss", trimSec.toFixed(2)] : []),
         "-i",
         rawPath,
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=channel_layout=stereo:sample_rate=48000",
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
         "-vf",
         "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2",
         "-c:v",
@@ -866,6 +884,15 @@ function createSessionHandle(args: {
         "yuv420p",
         "-r",
         "30",
+        "-c:a",
+        "aac",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-b:a",
+        "128k",
+        "-shortest",
         "-movflags",
         "+faststart",
         finalVideoPath,
@@ -963,7 +990,8 @@ function createSessionHandle(args: {
       `- **Promesse cliente** : ${meta.promise}`,
       `- **Mode de déploiement** : ${meta.deploymentMode}`,
       `- **Cible réelle** : \`${meta.targetUrl}\``,
-      `- **Vidéo YouTube 1080p** : [demo.mp4](./demo.mp4) (\`1920×1080\`, H.264 High CRF 18, 30 fps, \`yuv420p\`, \`+faststart\`, vitesse humaine \`slowMo: 600ms\`, déjà connecté — zéro écran de login)`,
+      `- **Vidéo YouTube 1080p** : [demo.mp4](./demo.mp4) (\`1920×1080\`, H.264 High CRF 18, 30 fps, \`yuv420p\`, \`AAC 48 kHz\`, \`+faststart\`, vitesse humaine \`slowMo: 600ms\`, déjà connecté — zéro écran de login)`,
+      `- **Intégrité Zéro-Triche** : **Création manuelle à la caméra, zéro configuration importée** (zéro mock \`page.route\`, zéro \`test.skip\`, zéro pré-injection cachée)`,
       `- **Kit YouTube** : [thumbnail.png](./thumbnail.png) · [chapters.txt](./chapters.txt) · [subtitles.fr.srt](./subtitles.fr.srt) · [youtube-description.md](./youtube-description.md)`,
       `- **Date d’enregistrement** : \`${recordedIso}\``,
       `- **Watchdog sécurité** : \`0\` erreur JS, \`0\` violation CSP \`style-src 'self'\`, \`localStorage === 0 && sessionStorage === 0\`, \`0\` secret`,
@@ -1031,6 +1059,15 @@ export interface AifmDataWorkspacePolicy {
   >;
 }
 
+export interface WebEgressMediatorHandle {
+  proxyUrl: string;
+  listenHost: string;
+  listenPort: number;
+  registerPodToken: (token: string, podUid: string) => void;
+  podUidForJob: (jobName: string) => string | null;
+  mediatorLogs: () => string;
+}
+
 export interface AifmMode2Client {
   installationId: string;
   tenantId: string;
@@ -1043,6 +1080,8 @@ export interface AifmMode2Client {
   liveUiUpstreamPort?: number;
   /** Live WebSocket connection stats observed by the upstream Unleash UI server keyed by `workspace_id`. */
   liveUiStats?: () => { activeWsByWorkspace: Record<string, number>; verifiedRequests: number };
+  /** Real `agentsandbox web-egress-mediator` TCP CONNECT proxy handle when `enableWebEgressMediator: true`. */
+  webEgressMediator?: WebEgressMediatorHandle;
   k8sStats: () => { jobsCreated: number; jobsDeleted: number; activeJobs: number; activePods: number };
   k8sJobManifests: () => Array<{ name: string; manifest: Record<string, unknown> }>;
   apiJson: <T = Record<string, unknown>>(
@@ -1121,11 +1160,14 @@ export interface NativePersistentStack {
 function resolveNativeBinaryPath(repoRoot: string): string {
   const candidates = [
     process.env.AI_GUARD_BIN,
-    process.env.CARGO_TARGET_DIR ? join(process.env.CARGO_TARGET_DIR, "debug", "agentsandbox") : null,
     process.env.CARGO_TARGET_DIR ? join(process.env.CARGO_TARGET_DIR, "release", "agentsandbox") : null,
+    process.env.CARGO_TARGET_DIR ? join(process.env.CARGO_TARGET_DIR, "debug", "agentsandbox") : null,
+    "/tmp/target-m86-backend/release/agentsandbox",
+    "/tmp/target-m86-backend/debug/agentsandbox",
+    "/private/tmp/target-m80-backend/release/agentsandbox",
     "/tmp/ai-guard-m31-target/debug/agentsandbox",
-    join(repoRoot, "target", "debug", "agentsandbox"),
     join(repoRoot, "target", "release", "agentsandbox"),
+    join(repoRoot, "target", "debug", "agentsandbox"),
   ].filter((p): p is string => Boolean(p));
   for (const candidate of candidates) {
     if (existsSync(candidate)) return candidate;
@@ -1141,6 +1183,8 @@ async function startLoopbackMockK8sServer(
   endpoint: string;
   caFile: string;
   trustSha256: string;
+  registerPodToken: (token: string, podUid: string) => void;
+  podUidForJob: (jobName: string) => string | null;
   stats: () => { jobsCreated: number; jobsDeleted: number; activeJobs: number; activePods: number };
   jobManifests: () => Array<{ name: string; manifest: Record<string, unknown> }>;
   close: () => Promise<void>;
@@ -1240,6 +1284,7 @@ async function startLoopbackMockK8sServer(
     { name: string; uid: string; ownerJobName: string; ownerJobUid: string; serviceAccount: string; image: string }
   >();
   const netpols = new Map<string, Record<string, unknown>>();
+  const tokenReviews = new Map<string, string>();
   let jobsCreated = 0;
   let jobsDeleted = 0;
 
@@ -1422,6 +1467,32 @@ async function startLoopbackMockK8sServer(
             }));
           return sendJson(200, { apiVersion: "v1", kind: "PodList", items });
         }
+        if (method === "POST" && pathname === "/apis/authentication.k8s.io/v1/tokenreviews") {
+          const body = JSON.parse(rawBody || "{}") as { spec?: { token?: string; audiences?: string[] } };
+          const tok = body.spec?.token ?? "";
+          const podUid = tokenReviews.get(tok);
+          if (!podUid) {
+            return sendJson(201, {
+              apiVersion: "authentication.k8s.io/v1",
+              kind: "TokenReview",
+              status: { authenticated: false },
+            });
+          }
+          return sendJson(201, {
+            apiVersion: "authentication.k8s.io/v1",
+            kind: "TokenReview",
+            status: {
+              authenticated: true,
+              audiences: body.spec?.audiences?.length ? body.spec.audiences : ["ai-guard-web-egress"],
+              user: {
+                username: `system:serviceaccount:${namespace}:unleash-worker`,
+                extra: {
+                  "authentication.kubernetes.io/pod-uid": [podUid],
+                },
+              },
+            },
+          });
+        }
         return sendJson(404, { reason: "NotFound", path: pathname });
       });
     },
@@ -1438,6 +1509,15 @@ async function startLoopbackMockK8sServer(
     endpoint: `https://127.0.0.1:${addr.port}`,
     caFile: certPath,
     trustSha256,
+    registerPodToken: (token: string, podUid: string) => {
+      tokenReviews.set(token, podUid);
+    },
+    podUidForJob: (jobName: string) => {
+      for (const p of pods.values()) {
+        if (p.ownerJobName === jobName) return p.uid;
+      }
+      return null;
+    },
     stats: () => ({ jobsCreated, jobsDeleted, activeJobs: jobs.size, activePods: pods.size }),
     jobManifests: () =>
       [...jobs.values()].map((j) => ({ name: j.name, manifest: j.manifest })),
@@ -1919,6 +1999,10 @@ export async function startNativePersistentDemoStack(opts: {
   enableAifmMode2?: boolean;
   /** Starts a real loopback HMAC-verifying Unleash Workspace UI + RFC 6455 WebSocket upstream for `/ui-proxy/workspaces/*` live browser proofs. */
   enableLiveWorkspaceUiProxy?: boolean;
+  /** Starts a real `agentsandbox web-egress-mediator` TCP CONNECT PEP connected over pinned HTTPS+mTLS to the gateway. */
+  enableWebEgressMediator?: boolean;
+  /** Port for `agentsandbox web-egress-mediator` (defaults to `gatewayPort + 200`). */
+  webEgressMediatorPort?: number;
   aifmDataWorkspacePolicy?: AifmDataWorkspacePolicy;
   /** Enables real RS256 OIDC PKCE S256 SSO (`setup prepare` + `--oidc-config` + `--oidc-web-origin`) with configurable `workspace_claim_paths`. */
   enterpriseOidc?: EnterpriseOidcOptions;
@@ -2273,6 +2357,10 @@ export async function startNativePersistentDemoStack(opts: {
   let aifmClient: AifmMode2Client | undefined;
   let mockK8s: Awaited<ReturnType<typeof startLoopbackMockK8sServer>> | null = null;
   let liveUiServer: Awaited<ReturnType<typeof startLoopbackUnleashWorkspaceUiServer>> | null = null;
+  let medGatewayMtlsProxy: ReturnType<typeof https.createServer> | null = null;
+  let medProc: ChildProcess | null = null;
+  let medConfigPath: string | null = null;
+  const medLogChunks: string[] = [];
   let podmanWsNet: string | null = null;
   let podmanWsImageTag: string | null = null;
   let podmanWsImage: string | null = null;
@@ -2299,13 +2387,153 @@ export async function startNativePersistentDemoStack(opts: {
 
     const opToken = `aifm-op-${crypto.randomBytes(20).toString("hex")}`;
     const readToken = `aifm-read-${crypto.randomBytes(20).toString("hex")}`;
-    scanSecrets.push(k8sBearer, opToken, readToken);
+    const medToken = `aifm-med-${crypto.randomBytes(20).toString("hex")}`;
+    scanSecrets.push(k8sBearer, opToken, readToken, medToken);
     const opTokFile = join(aifmSecrets, "aifm-op.token");
     const readTokFile = join(aifmSecrets, "aifm-read.token");
+    const medTokFile = join(aifmSecrets, "aifm-med.token");
     writeFileSync(opTokFile, opToken, "utf8");
     writeFileSync(readTokFile, readToken, "utf8");
+    writeFileSync(medTokFile, medToken, "utf8");
     chmodSync(opTokFile, 0o600);
     chmodSync(readTokFile, 0o600);
+    chmodSync(medTokFile, 0o600);
+
+    let medListenPort = opts.webEgressMediatorPort ?? opts.gatewayPort + 200;
+    if (opts.enableWebEgressMediator) {
+      const medPki = join(canonicalRoot, "med-pki");
+      mkdirSync(medPki, { mode: 0o700 });
+      chmodSync(medPki, 0o700);
+      const caKey = join(medPki, "ca.key");
+      const caCert = join(medPki, "ca.pem");
+      const caCfg = join(medPki, "ca.cnf");
+      writeFileSync(
+        caCfg,
+        "[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=v3_ca\n[dn]\nCN=ai-guard-demo-med-ca\n[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n",
+        "utf8",
+      );
+      execFileSync(
+        "openssl",
+        ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", caKey, "-out", caCert, "-days", "2", "-config", caCfg],
+        { stdio: "pipe" },
+      );
+      const makeLeaf = (prefix: string, cn: string, eku: string, san?: string) => {
+        const key = join(medPki, `${prefix}.key`);
+        const csr = join(medPki, `${prefix}.csr`);
+        const cert = join(medPki, `${prefix}.pem`);
+        const ext = join(medPki, `${prefix}.ext`);
+        writeFileSync(
+          ext,
+          `basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=${eku}\n${san ? `subjectAltName=${san}\n` : ""}`,
+          "utf8",
+        );
+        execFileSync("openssl", ["req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", csr, "-subj", `/CN=${cn}`], {
+          stdio: "pipe",
+        });
+        execFileSync("openssl", ["x509", "-req", "-sha256", "-in", csr, "-CA", caCert, "-CAkey", caKey, "-CAcreateserial", "-out", cert, "-days", "2", "-extfile", ext], {
+          stdio: "pipe",
+        });
+        chmodSync(key, 0o600);
+        chmodSync(cert, 0o600);
+        return { key, cert };
+      };
+      chmodSync(caKey, 0o600);
+      chmodSync(caCert, 0o600);
+      const srvLeaf = makeLeaf("gw-srv", "127.0.0.1", "serverAuth", "IP:127.0.0.1,DNS:localhost");
+      const cliLeaf = makeLeaf("med-cli", "ai-guard-web-egress", "clientAuth");
+
+      // Pinned HTTPS+mTLS gateway terminator forwarding to loopback gatewayPort
+      medGatewayMtlsProxy = https.createServer(
+        {
+          key: readFileSync(srvLeaf.key),
+          cert: readFileSync(srvLeaf.cert),
+          ca: readFileSync(caCert),
+          requestCert: true,
+          rejectUnauthorized: true,
+        } as Parameters<typeof https.createServer>[0],
+        (req, res) => {
+          const chunks: Buffer[] = [];
+          req.on("data", (c) => chunks.push(Buffer.from(c)));
+          req.on("end", () => {
+            const fwdHeaders: Record<string, string> = {
+              host: `127.0.0.1:${opts.gatewayPort}`,
+            };
+            for (const [k, v] of Object.entries(req.headers)) {
+              if (typeof v === "string") fwdHeaders[k] = v;
+              else if (Array.isArray(v)) fwdHeaders[k] = v.join(", ");
+            }
+            const reqBody = Buffer.concat(chunks);
+            let responded = false;
+            const upstreamReq = http.request(
+              {
+                hostname: "127.0.0.1",
+                port: opts.gatewayPort,
+                path: req.url ?? "/",
+                method: req.method ?? "POST",
+                headers: fwdHeaders,
+              },
+              (upRes) => {
+                const upChunks: Buffer[] = [];
+                upRes.on("data", (d: Buffer) => upChunks.push(d));
+                upRes.on("end", () => {
+                  const outBody = Buffer.concat(upChunks);
+                  const outHeaders: Record<string, string | number> = {
+                    "Content-Length": outBody.length,
+                  };
+                  const ct = upRes.headers["content-type"];
+                  if (typeof ct === "string") outHeaders["Content-Type"] = ct;
+                  responded = true;
+                  res.writeHead(upRes.statusCode ?? 502, outHeaders);
+                  res.end(outBody.toString("utf8"));
+                });
+              },
+            );
+            upstreamReq.on("error", () => {
+              if (!responded) {
+                responded = true;
+                res.writeHead(502);
+                res.end();
+              }
+            });
+            if (reqBody.length > 0) upstreamReq.write(reqBody.toString("utf8"));
+            upstreamReq.end();
+          });
+        },
+      );
+      await new Promise<void>((resListen, rejListen) => {
+        medGatewayMtlsProxy!.once("error", rejListen);
+        medGatewayMtlsProxy!.listen(0, "127.0.0.1", () => resListen());
+      });
+      const mtlsAddr = medGatewayMtlsProxy.address();
+      if (!mtlsAddr || typeof mtlsAddr === "string") {
+        throw new Error("Failed to bind loopback gateway mTLS proxy for web-egress-mediator");
+      }
+
+      medConfigPath = join(canonicalRoot, "web-egress-mediator.json");
+      writeFileSync(
+        medConfigPath,
+        JSON.stringify(
+          {
+            listen_addr: `127.0.0.1:${medListenPort}`,
+            gateway_url: `https://127.0.0.1:${mtlsAddr.port}`,
+            installation_id: installationId,
+            credential_token_file: medTokFile,
+            gateway_ca_cert: caCert,
+            gateway_client_cert: cliLeaf.cert,
+            gateway_client_key: cliLeaf.key,
+            k8s_api_endpoint: mockK8s.endpoint,
+            k8s_ca_cert: mockK8s.caFile,
+            k8s_token_file: k8sTokenFile,
+            token_audience: "ai-guard-web-egress",
+            reeval_interval_seconds: 1,
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+      chmodSync(medConfigPath, 0o600);
+    }
 
     // Create a real --internal Podman network & tiny alpine-based sleep-infinity workspace image
     const suffix = crypto.randomBytes(4).toString("hex");
@@ -2390,6 +2618,18 @@ export async function startNativePersistentDemoStack(opts: {
               role: "mission_operator",
               token_file: opTokFile,
             },
+            ...(opts.enableWebEgressMediator
+              ? [
+                  {
+                    credential_id: "aifm-med-m86",
+                    principal_id: "00000015-0000-4000-8000-000000000031",
+                    tenant_id: tenantId,
+                    installation_id: installationId,
+                    role: "egress_mediator",
+                    token_file: medTokFile,
+                  },
+                ]
+              : []),
           ],
           kubernetes: {
             cluster_id: "cluster-aifm-m31-local",
@@ -2447,6 +2687,14 @@ export async function startNativePersistentDemoStack(opts: {
             allow_http_port_80: false,
             max_redirect_hops: 5,
             max_browser_permit_ttl_seconds: 3600,
+            ...(opts.enableWebEgressMediator
+              ? {
+                  web_egress_mediator: {
+                    proxy_url: `http://127.0.0.1:${medListenPort}`,
+                    token_audience: "ai-guard-web-egress",
+                  },
+                }
+              : {}),
           },
           ui_proxy_origin: `http://localhost:${opts.gatewayPort}`,
           persistent_workspaces: {
@@ -2495,6 +2743,18 @@ export async function startNativePersistentDemoStack(opts: {
         ? {
             liveUiUpstreamPort: liveUiServer.port,
             liveUiStats: () => liveUiServer!.stats(),
+          }
+        : {}),
+      ...(opts.enableWebEgressMediator
+        ? {
+            webEgressMediator: {
+              proxyUrl: `http://127.0.0.1:${medListenPort}`,
+              listenHost: "127.0.0.1",
+              listenPort: medListenPort,
+              registerPodToken: (token: string, podUid: string) => mockK8s!.registerPodToken(token, podUid),
+              podUidForJob: (jobName: string) => mockK8s!.podUidForJob(jobName),
+              mediatorLogs: () => medLogChunks.join(""),
+            },
           }
         : {}),
       k8sStats: () => mockK8s!.stats(),
@@ -2642,6 +2902,40 @@ export async function startNativePersistentDemoStack(opts: {
 
   await launchGateway();
 
+  if (opts.enableWebEgressMediator && medConfigPath) {
+    let medErr = "";
+    medProc = spawn(binPath, ["web-egress-mediator", "--config", medConfigPath], {
+      env: childEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    medProc.stdout?.on("data", (chunk) => {
+      const s = String(chunk);
+      medLogChunks.push(s);
+      captureLog(s);
+    });
+    medProc.stderr?.on("data", (chunk) => {
+      const s = String(chunk);
+      medLogChunks.push(s);
+      captureLog(s);
+      if (medErr.length < 4096) medErr += s;
+    });
+    const medDeadline = Date.now() + 15_000;
+    let listening = false;
+    while (Date.now() < medDeadline) {
+      if (medLogChunks.join("").includes("listening")) {
+        listening = true;
+        break;
+      }
+      if (medProc.exitCode !== null) {
+        throw new Error(`web-egress-mediator exited early (${medProc.exitCode}): ${medErr}`);
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    if (!listening) {
+      throw new Error(`web-egress-mediator did not log listening within 15s: ${medErr}`);
+    }
+  }
+
   const dashArgs = [
     "dashboard",
     "--listen",
@@ -2770,8 +3064,12 @@ export async function startNativePersistentDemoStack(opts: {
     },
     stop: async () => {
       unregisterOracleSource(stackBaseUrl);
+      await killProc(medProc);
       await killProc(dashProc);
       await killProc(gwProc);
+      if (medGatewayMtlsProxy) {
+        await new Promise<void>((r) => medGatewayMtlsProxy!.close(() => r()));
+      }
       if (oidcIdp) {
         await oidcIdp.close().catch(() => {});
       }

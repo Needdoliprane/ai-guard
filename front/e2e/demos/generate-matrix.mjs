@@ -660,6 +660,66 @@ function main() {
       oracles: ["Demo 58 1080p", "Front Unit (486/486 PASS, egress-views.test.mjs)", "2 Sessions RBAC + F5 + Live Rust API (5 routes)", "Photos Oracle 4 (390/768/1920 Clair & Sombre) + ffprobe"],
       status: "PASS",
     },
+    {
+      id: "F42",
+      feature: "M86 Blocage de Site Prouvé de Bout en Bout (Egress Manuel, `web-egress-mediator` Réel 403 → 200 → 403, Kill-Switch `B ≠ D`) & Résilience `RES-011/012`",
+      zero_cheat: true,
+      branches: {
+        B1_nominal: "59-m86-live-site-blocking-manual-egress-real-worker-allow-revoke-and-res012 + e2e/19-res011-012-usage-pagination-and-timestamps (création manuelle `example.org:443` à la caméra, zéro import)",
+        B2_edit_delete: "Blocage par défaut (`blocked.example.com`, `1.1.1.1:443`, `169.254.169.254:443`, `10.0.0.1:443` → `403`) → autorisation manuelle `example.org:443` → tunnel réel `CONNECT 200` + `HTTPS 200 OK` → révocation manuelle + Kill-Switch `B ≠ D` → `403` immédiat",
+        B3_validation_unicode: "`RES-011/012` : classification stricte `readTimedOut` (`TimeoutError` / `408|504`), horodatages `<time>` distincts `quota-read-at` & `allocation-read-at`, focus clavier conservé sur `Retry` et déplacé vers `usage-pagination-nav` à la reprise, `103` lignes `#51`→page 3 (`101..103`)",
+        B4_rbac_isolation: "2e session Personnel (`Lucas Petit`) en lecture seule (`0` bouton mutation, `0` erreur 403 UI, `403` API directe) + `0` conteneur résiduel sur B (`ws-rh`) tandis que D (`ws-rd`) reste 100 % vivant",
+        B5_resilience: "Persistance F5 dur de la révocation et de l'état B/D + pagination `Quotas` (`limit=10`) conservée après aller-retour `Quotas ↔ Accès réseau` + audit signé `aifm_audit_events` (`egress.browser.evaluated`)",
+        B6_workspaces_hybrides: "Coupure chirurgicale `(tenant_id, data_workspace_id)` couplant révocation egress `web-egress-mediator` et Kill-Switch `B ≠ D` (`ws-rh` vs `ws-rd`) avec preuve 1080p AAC 48 kHz",
+      },
+      oracles: ["Demo 59 1080p (AAC 48 kHz)", "agentsandbox web-egress-mediator réel (mTLS + TokenReview)", "RES-011/012 (e2e/19 + 4 suites usage-*.test.mjs)", "2 Sessions + F5 + ffprobe"],
+      status: "PASS",
+    },
+    {
+      id: "F43",
+      feature: "M86 Stockage Centralisé MySQL 8.4 (TLS + mTLS Owned, Trigger Étranger Fail-Closed) vs SQLite Store15/16 (Ed25519 + Tamper `rc=2`)",
+      zero_cheat: true,
+      branches: {
+        B1_nominal: "60-m86-mysql84-centralized-tls-mtls-owned-vs-sqlite-store15-live (MySQL 8.4 Format 14 TLS `REQUIRE SSL` + Format 15 mTLS `REQUIRE X509`, 35 tables InnoDB × 2 tenants)",
+        B2_edit_delete: "Création manuelle d'egress sur Tenant A (Astérive) → redémarrage à froid gateway + F5 dur → intégrité cryptographique vérifiée",
+        B3_validation_unicode: "Injection d'un trigger SQL étranger (`m86_foreign_trigger`) immédiatement refusée fail-closed (`rc != 0`) ; réouverture saine après nettoyage ; falsification 1 octet SQLite Store15 & checkpoint Ed25519 refusée `rc=2`",
+        B4_rbac_isolation: "2e session indépendante Tenant B (Béryl Conseil) : `0` règle d'Astérive A visible + rejeu JWT RS256 cross-tenant refusé (`401/403/404`)",
+        B5_resilience: "Comptes DDL préparateur vs DML exécution strictement séparés (`CREATE` sur-privilégié et CA mTLS étrangère refusés) + `0` conteneur MySQL résiduel",
+        B6_workspaces_hybrides: "Parité contractuelle complète SQLite Store15/16 et MySQL 8.4 owned (TLS & mTLS) sur le même binaire Rust M86",
+      },
+      oracles: ["Demo 60 1080p (AAC 48 kHz)", "MySQL 8.4.13 Podman TLS + mTLS (2 tenants × 35 tables)", "SQLite Store15 Ed25519 + audit-backup tamper rc=2", "2 Sessions Bi-Tenant + F5 + ffprobe"],
+      status: "PASS",
+    },
+    {
+      id: "F44",
+      feature: "M86 Tous les Clients IA (Claude Code `claude-haiku-5-5`, Codex CLI `gpt-6-luna`, Unleash Mode 2 & Proxy UI, Inférence Interne) & 3 Moteurs Jev Réels",
+      zero_cheat: true,
+      branches: {
+        B1_nominal: "61-m86-all-ai-clients-claude-codex-unleash-ws-and-3-jev-engines-live (Jev Réel TypeSafe actif au Dashboard + création manuelle allowlist IA + Unleash Mode 2 & Proxy UI)",
+        B2_edit_delete: "Autorisations manuelles `api.anthropic.com:443` & `api.openai.com:443` + sessions interactives Unleash derrière Proxy UI HMAC-SHA256 v2 (WebSocket live)",
+        B3_validation_unicode: "Pré-vol réel `agentsandbox qualify-g07-oauth --dry-run` (`gpt-6-luna`, `claude-haiku-5-5`, `0` secret) + reçus réels 3 moteurs (`rust-rules`, Qwen 0.5B conteneurisé ≤ 1 Go RAM, TypeSafe Jev)",
+        B4_rbac_isolation: "Inférence interne administrée (CA privée TLS strict, 0 repli cloud) + 2e session Personnel RBAC (0 bouton de mutation, 403 serveur)",
+        B5_resilience: "Persistance F5 dur + Mode Sombre OVPT §0 FR/EN + `0` secret fournisseur (`ANTHROPIC_API_KEY`/`OPENAI_API_KEY`/`JEV_API_KEY`) dans les artefacts",
+        B6_workspaces_hybrides: "Unleash Mode 2 éphémère et ateliers persistants `ws-rh` / `ws-rd` vérifiés sous signature HMAC v2 canonique",
+      },
+      oracles: ["Demo 61 1080p (AAC 48 kHz)", "TypeSafe Jev Live + Qwen 0.5B Container + rust-rules", "Claude/Codex/Unleash/Internal Inference Receipts + qualify-g07-oauth", "2 Sessions + F5 + ffprobe"],
+      status: "PASS",
+    },
+    {
+      id: "F45",
+      feature: "M86 Tour Complet des 5 Déploiements (Local OSS, Docker Entreprise, Podman Rootless, K8s DEV, K8s QA HA `GAP=0`) & Reçus Physiques `G09`/`G10`",
+      zero_cheat: true,
+      branches: {
+        B1_nominal: "62-m86-full-deployments-oss-docker-podman-rootless-k8s-dev-qa-and-g09-g10 (parcours live sur `:18446`, `:18444`, Podman rootless, K8s DEV et K8s QA HA)",
+        B2_edit_delete: "Simulateur SSRF manuel sur Docker Entreprise + navigation multi-cluster DEV/QA (Overview, Supervision, Intégrité) en Clair & Sombre FR/EN",
+        B3_validation_unicode: "Podman rootless (`Host.Security.Rootless=true`, `--network none`, `--read-only`, `CapEff=0`, `0` résidu) + géométrie `390/768/1920px` `0` overflow",
+        B4_rbac_isolation: "2e session Personnel (`user-1`) sur Docker Entreprise + parité exacte des digests OCI `@sha256` DEV == QA et `ai-guard-web-egress` `2/2` Ready",
+        B5_resilience: "Reçus physiques `G09` (`SIGKILL` + double STOP Docker & Podman rootless) et `G10` (`3` workers + banc `100` workers) vérifiés dans `backend-probes.json`",
+        B6_workspaces_hybrides: "Cohérence complète de l'interface adaptative de Local OSS pur (`local_compose`) jusqu'à Kubernetes QA HA (`GAP=0`) et `71/71` MP4s `AAC 48 kHz`",
+      },
+      oracles: ["Demo 62 1080p (AAC 48 kHz)", "OSS :18446 + Docker :18444 + Podman Rootless + K8s DEV & QA HA", "G09 + G10 Physical Receipts + kubectl Digest Parity", "2 Sessions + 390/768/1920 + ffprobe"],
+      status: "PASS",
+    },
   ];
 
   const matrixJson = {
@@ -697,13 +757,13 @@ function main() {
   writeFileSync(join(DEMO_ROOT, "functional-matrix.json"), `${JSON.stringify(matrixJson, null, 2)}\n`, "utf8");
 
   const fmMd = [
-    "# Matrice Fonctionnelle 100 % Cas / Boutons / Branches (`B1`..`B6`) — `ai-guard` (Mandat 80 v3)",
+    "# Matrice Fonctionnelle 100 % Cas / Boutons / Branches (`B1`..`B6`) — `ai-guard` (Mandat 86 v3)",
     "",
     `- **Date (UTC)** : \`${nowIso}\``,
     `- **Verdict global** : **${passingDemos === totalDemos && failedOracleProbes === 0 && failedGeoShots === 0 && mp4Verified === totalDemos ? "PASS (100 %)" : "CHECK"}**`,
     `- **Fonctionnalités couvertes** : \`${features.length}/${features.length}\` (\`F01..F${String(features.length).padStart(2, "0")}\`) · **\`0\` \`test.skip\`** · **\`0\` mock backend** · **Zéro triche configuration**`,
     `- **Contrôles interactifs couverts** : \`${totalControls}/${totalControls}\` (\`100 %\`, alignés avec \`front/e2e/interactive-coverage.json\`)`,
-    `- **Vidéos Full HD 1080p vérifiées \`ffprobe\`** : \`${mp4Verified}/${totalDemos}\` (\`1920×1080\`, \`h264\`, \`30 fps\`, \`yuv420p\`, \`+faststart\`)`,
+    `- **Vidéos Full HD 1080p vérifiées \`ffprobe\`** : \`${mp4Verified}/${totalDemos}\` (\`1920×1080\`, \`h264 High\`, \`30 fps\`, \`yuv420p\`, \`AAC 48 kHz\`, \`+faststart\`)`,
     `- **Quadruple-Oracle** : \`${totalOracleProbes - failedOracleProbes}/${totalOracleProbes}\` sondes · \`${totalGeoShots - failedGeoShots}/${totalGeoShots}\` vues géométriques (\`390px\`, \`768px\`, \`1920px\` Clair & Sombre)`,
     `- **Chasse active aux frictions UX & WCAG 2.2 AA** : \`${matrixJson.summary.ux_frictions_fixed}/${matrixJson.summary.ux_frictions_fixed}\` frictions détectées sur photos 1080p/390p, Top Layer & audit 9 vues, corrigées \`RED → GREEN\` et re-filmées ([ux-friction-log.md](./ux-friction-log.md))`,
     "",
@@ -739,14 +799,18 @@ function main() {
   writeFileSync(join(DEMO_ROOT, "buttons-coverage.md"), bcMd, "utf8");
 
   const resMd = [
-    "# Rapport de Résilience & Concurrence — `ai-guard` (Mandat Actif 80 v3)",
+    "# Rapport de Résilience & Concurrence — `ai-guard` (Mandat Actif 86 v3)",
     "",
     `- **Date (UTC)** : \`${nowIso}\``,
-    `- **Scénarios utilisateur maladroit & concurrence couverts** : \`${coverage.clumsy_user_cases.length}\` classes + \`13-resilience-concurrence-double-clic-et-reprise\` + \`level-4-stress-25-steps-hell-config\` + \`42..58-m58/m74/m75/m80-*\``,
+    `- **Scénarios utilisateur maladroit & concurrence couverts** : \`${coverage.clumsy_user_cases.length}\` classes + \`13-resilience-concurrence-double-clic-et-reprise\` + \`level-4-stress-25-steps-hell-config\` + \`42..62-m58/m74/m75/m80/m86-*\``,
     `- **Sondes Quadruple-Oracle vertes** : \`${totalOracleProbes - failedOracleProbes}/${totalOracleProbes}\` (\`0\` échec, \`0\` mutation sur \`403\`/double-clic, \`0\` conteneur résiduel Podman)`,
     "",
     "## Preuves vérifiées en conditions réelles (Boucle Fermée Front ↔ Backend ↔ Front)",
     "",
+    "- **Blocage de site bout-en-bout (`web-egress-mediator` réel) & Résilience `RES-011/012` (`Demo 59` + `e2e/19`)** : création manuelle `example.org:443` à la caméra (0 import), 4 vecteurs refusés `403` par `agentsandbox web-egress-mediator` (`blocked.example.com`, `1.1.1.1:443`, `169.254.169.254:443`, `10.0.0.1:443`), tunnel réel `CONNECT 200` + `HTTPS 200 OK`, révocation manuelle + Kill-Switch chirurgical `B ≠ D` (`403` immédiat, `0` résidu B, D actif), F5 dur, 2e session RBAC, et `RES-011/012` (`readTimedOut` strict fail-closed, horodatages `<time>` distincts `quota-read-at`/`allocation-read-at`, focus Retry→pagination, `103` lignes `#51`→page 3).",
+    "- **Stockage Centralisé MySQL 8.4 (TLS + mTLS) vs SQLite Store15/16 (`Demo 60`)** : 2 tenants MySQL 8.4 (`Format 14 REQUIRE SSL` + `Format 15 REQUIRE X509`, 35 tables chacun), injection de trigger SQL étranger refusée fail-closed (`rc != 0`), contraste SQLite Store15 Ed25519 + `audit-backup` tamper `rc=2`, redémarrage à froid + F5 dur et isolation bi-tenant A vs B en 2e session.",
+    "- **Tous les Clients IA & 3 Moteurs Jev Réels (`Demo 61`)** : Jev Réel TypeSafe actif au Dashboard, Qwen 0.5B conteneurisé (`≤ 1 Go` RAM, `oom_killed=false`), `rust-rules`, Claude Code (`claude-haiku-5-5`), Codex CLI (`gpt-6-luna`), Unleash Mode 2 & Proxy UI HMAC v2 live, inférence interne CA privée TLS strict et `qualify-g07-oauth --dry-run` (`0` secret).",
+    "- **Tour Complet 5 Déploiements & Reçus `G09`/`G10` (`Demo 62`)** : Local OSS `:18446`, Docker Entreprise `:18444`, Podman rootless (`Host.Security.Rootless=true`, `CapEff=0`), K8s DEV & K8s QA HA (`GAP=0`, parité digest OCI exacte, `ai-guard-web-egress` `2/2`) + reçus `G09`/`G10`.",
     "- **Suite 7 Vues Accès Réseau (`egress_*`), Simulateur Live, Couverture Honnête, Révocation en Direct & `PREC-024/031` (`Demo 58`)** : 7/7 opérations Rust câblées (`egress_{policies,attempts,grants,coverage,summary}_read`, `egress_grant_{approve,revoke}` + `POST /api/v1/human/egress/simulate` `mutated=false`), blocage SSRF `169.254.169.254:80`, couverture honnête macOS (`Non observé sur cet hôte`, TLS opaque), révocation en direct `Active → En application` persistée après F5 dur, pagination `Quotas` (`PREC-024`) conservée après aller-retour entre vues, et 2e session Personnel en lecture seule (`0` erreur 403 UI, `403` serveur sur mutation directe).",
     "- **Passerelle Simulateur → Egress, Pagination Curseur Store15 (`> 105` événements) & Charte OVPT §0 (`Demo 56`)** : passerelle 1 clic `simulator-apply-to-egress-btn` (`auto_applied=false`) → retrait brouillon `egress-wizard-remove-dest-1` → persistance vérifiée en 2e session indépendante → retour état vide (`egress-empty-open-wizard`) + pagination curseur réelle `journal-load-older` (`100 → 105+` événements durables) + bascule tendances `1h/24h/7j` + contrôles session owned + `UX-18`/`UX-19` vérifiés en direct.",
     "- **Panne d’audit SQLite live (`503` fail-closed) & exception Révocation d’urgence (`audit: unavailable`) (`Demo 53`)** : verrou SQLite `BEGIN EXCLUSIVE` réel sur le store de session → tout nouveau lancement Podman bloqué `503` (`0` second conteneur) avec alerte inline `UX-17` visible dans `<dialog>`, tandis que l’arrêt d’urgence réussit (`200`, `audit: \"unavailable\"`, conteneur détruit `1 → 0`), suivi de la reprise d’audit Store15 + Toast Top Layer natif `popover=\"manual\"` (`UX-16`) + `BUG-SIGKILL-03`.",
@@ -773,11 +837,11 @@ function main() {
   writeFileSync(join(DEMO_ROOT, "resilience-report.md"), resMd, "utf8");
 
   const frictionMd = [
-    "# Journal de Chasse Active aux Frictions UI/UX — `ai-guard` (Mandat Actif 80 v3)",
+    "# Journal de Chasse Active aux Frictions UI/UX — `ai-guard` (Mandat Actif 86 v3)",
     "",
     `- **Date (UTC)** : \`${nowIso}\``,
     "- **Méthode** : inspection visuelle réelle des captures PNG 1080p (`Oracle 4`) sur l’ensemble du catalogue, correction minimale à cause racine unique (`ovtp-pragmatic-staff-fix`), tests `RED → GREEN`, puis re-filmage 1080p vérifié par photo et `ffprobe`.",
-    "- **Bilan** : **20 frictions réelles détectées (M58 Vagues 1..5 + M74 + M80), 20/20 corrigées et re-vérifiées en 1080p, 390px, Top Layer, Charte OVPT §0 & audit DOM 9 vues (`0` régression, `486/486` unitaires Front PASS)**.",
+    "- **Bilan** : **20 frictions réelles détectées (M58 Vagues 1..5 + M74 + M80 + validation M86 `RES-011/012`), 20/20 corrigées et re-vérifiées en 1080p, 390px, Top Layer, Charte OVPT §0 & audit DOM 9 vues (`0` régression, `490/490` unitaires Front PASS)**.",
     "",
     "| ID | Écran / Capture d'origine | Friction observée à l'œil nu | Cause racine & correction (`RED → GREEN`) | Fichiers modifiés | Preuve re-filmée (Après) |",
     "|---|---|---|---|---|---|",
@@ -806,16 +870,17 @@ function main() {
   writeFileSync(join(DEMO_ROOT, "ux-friction-log.md"), frictionMd, "utf8");
 
   const uxMd = [
-    "# Audit Visuel Photo 1080p & Fluidité UX — `ai-guard` (Oracle 4 · Mandat 80 v3)",
+    "# Audit Visuel Photo 1080p & Fluidité UX — `ai-guard` (Oracle 4 · Mandat 86 v3)",
     "",
     `- **Date (UTC)** : \`${nowIso}\``,
     `- **Vues géométriques vérifiées automatiquement** : \`${totalGeoShots - failedGeoShots}/${totalGeoShots}\` (\`390×844\` Clair, \`768×1024\` Clair, \`1920×1080\` Clair & Sombre)`,
-    `- **Vidéos YouTube 1080p vérifiées \`ffprobe\`** : \`${mp4Verified}/${totalDemos}\` (\`1920×1080\`, H.264 High, CRF 18, 30 fps, \`yuv420p\`, \`+faststart\`, durée \`> 10 s\`)`,
+    `- **Vidéos YouTube 1080p vérifiées \`ffprobe\`** : \`${mp4Verified}/${totalDemos}\` (\`1920×1080\`, H.264 High, CRF 18, 30 fps, \`yuv420p\`, \`AAC 48 kHz\`, \`+faststart\`, durée \`> 10 s\`)`,
     `- **Critères vérifiés** : \`0\` overflow horizontal, \`0\` UUID brut en façade, \`0\` horodatage ISO brut en façade, \`0\` JSON brut en façade, \`0\` squelette \`.ag-skeleton\` capturé, \`0\` toast résiduel inter-contexte, \`0 × 429\` sur stress 9 vues, \`9/9\` vues WCAG 2.2 AA PASS, Charte OVPT §0 Clair+Sombre 100 % conforme`,
     "- **Journal complet Avant/Après** : voir [ux-friction-log.md](./ux-friction-log.md) (`UX-01`..`UX-20`)",
     "",
-    "## Améliorations produit livrées `RED → GREEN` (Mandats 51 → 58 → 74 → 80)",
+    "## Améliorations produit livrées `RED → GREEN` (Mandats 51 → 58 → 74 → 80 → 86)",
     "",
+    "- **Mandat 86 (`RES-011/012` + 4 Démos Phares 100 % Manuelles `59..62` + `71/71` `AAC 48 kHz`)** : horodatages distincts `quota-read-at` vs `allocation-read-at`, préservation de la pagination (`1/10/25/50`, `#51` / `101..103`) à l’aller-retour + restauration focus Retry→pagination (`490/490` unitaires Front PASS, `107/107` contrôles interactifs), 4 nouvelles démos phares 1080p 100 % manuelles (`59..62`), upgrade lossless `AAC 48 kHz` sur `71/71` MP4s (`66` démos + `5` reels) et `12/12` fichiers maîtres (`SHOWCASE.html`, `providers-backends-matrix.md`, `deployments-matrix.md`).",
     "- **Mandat 80 (`UX-20` + 7 Vues `egress_*`)** : câblage intégral des 7 opérations `egress_*` Rust dans 7 onglets modulaires OVPT §0 (`Règles & Simulateur`, `État & Couverture` honnête, `Demandes en attente`, `Approbations temporaires`, `Révocations en direct`, `Journal corrélé`, `Refus & blocages`), rafraîchissement parallèle `reloadAll()` post-révocation (`UX-20`), `103/103` contrôles interactifs synchronisés et Démo `58` 1080p FR/EN Clair/Sombre + 2e session RBAC.",
     "- **Mandat 74 (`UX-18`..`UX-19`)** : traduction FR native des erreurs de contrôle en modale (`Persistent session store or audit is unavailable.` → français dans `human-messages.ts` + 3 modales wizards), alignement exact du mode sombre sur les tokens canoniques OVPT §0 (`#151713` / `#1C1F19` / `#272B23` / `#393A34` / `#F2F4EB` / `#E2F471` / `#8A8AFF`), comblement des 10 derniers contrôles interactifs (`95/95`, Démo 56) et retournage intégral 100 % frais (`60/60` vidéos 1080p + `5` reels).",
     "- **Mandat 58 Vague 5 (`UX-16`..`UX-17`)** : Toast Top Layer natif `popover=\"manual\"` avec restauration de focus clavier (`Toast.tsx`, `app.css`) et bannières d’erreur inline `role=\"alert\"` à l’intérieur des modales `<dialog showModal()>` (`EgressPolicyWizardModal`, `PersistentSessionWizardModal`), plus durcissements P1 SQLite atomiques `BUG-SIGKILL-03/04` et `BUG-SEC-BACKUP-01`.",

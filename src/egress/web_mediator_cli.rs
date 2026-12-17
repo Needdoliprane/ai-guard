@@ -289,6 +289,19 @@ pub fn prepare_from_config(
     })
 }
 
+fn log_listening(bound: SocketAddr) {
+    crate::observability::log_service_event(
+        crate::observability::SERVICE_WEB_EGRESS_MEDIATOR,
+        "info",
+        "service.listening",
+        &[
+            ("component", serde_json::json!("web-egress-mediator")),
+            ("event", serde_json::json!("listening")),
+            ("addr", serde_json::json!(bound.to_string())),
+        ],
+    );
+}
+
 /// Entrypoint for `agentsandbox web-egress-mediator --config <path>`.
 pub async fn run_cli(args: WebEgressMediatorArgs) -> Result<()> {
     let prepared = load_and_prepare(&args.config)?;
@@ -301,9 +314,7 @@ pub async fn run_cli(args: WebEgressMediatorArgs) -> Result<()> {
             )
         })?;
     let bound = listener.local_addr()?;
-    eprintln!(
-        "{{\"component\":\"web-egress-mediator\",\"event\":\"listening\",\"addr\":\"{bound}\"}}"
-    );
+    log_listening(bound);
     serve_listener(listener, prepared.mediator).await
 }
 
@@ -472,6 +483,28 @@ mod tests {
         );
         let prepared = load_and_prepare(&valid_cfg_path).unwrap();
         let listener = TcpListener::bind(prepared.listen_addr).await.unwrap();
-        assert!(listener.local_addr().unwrap().port() > 0);
+        let bound = listener.local_addr().unwrap();
+        assert!(bound.port() > 0);
+
+        // 5. Startup listening log conforms strictly to OVPT NDJSON contract.
+        let capture = crate::observability::LogCaptureGuard::install();
+        log_listening(bound);
+        let lines = capture.snapshot();
+        assert_eq!(lines.len(), 1);
+        let entry: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(entry["level"], "info");
+        assert_eq!(
+            entry["service"],
+            crate::observability::SERVICE_WEB_EGRESS_MEDIATOR
+        );
+        assert_eq!(entry["message"], "service.listening");
+        assert_eq!(entry["component"], "web-egress-mediator");
+        assert_eq!(entry["event"], "listening");
+        assert_eq!(entry["addr"], bound.to_string());
+        let ts = entry["timestamp"].as_str().unwrap();
+        assert!(
+            ts.ends_with('Z') && ts.contains('T'),
+            "RFC 3339 UTC timestamp: {ts}"
+        );
     }
 }
