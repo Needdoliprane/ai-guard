@@ -207,7 +207,7 @@ export function JournalView({
       setNextCursor(page.next_cursor);
     } catch (err) {
       if (!signal.aborted && !(err instanceof HumanSuperseded)) {
-        toast.error(err instanceof Error ? err.message : t("unavailable"));
+        toast.error((err instanceof Error && err.message.trim()) || t("unavailable"));
       }
     } finally {
       if (!signal.aborted) {

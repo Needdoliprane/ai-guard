@@ -4,7 +4,7 @@ import { compileFunction } from "node:vm";
 import ts from "typescript";
 
 // Render one view with its real handlers. Child components are opaque, as in sessions-view.test.mjs.
-export function view(path, name, props) {
+export function view(path, name, props, toast = {}) {
   const file = new URL("../src/" + path + ".tsx", import.meta.url);
   const require = createRequire(file);
   const { outputText } = ts.transpileModule(readFileSync(file, "utf8"), {
@@ -41,7 +41,7 @@ export function view(path, name, props) {
   compileFunction(outputText, ["exports", "require"])(component, spec => {
     if (spec === "react") return hooks;
     if (spec.endsWith("index.tsx")) return { useI18n: () => labels };
-    if (spec.endsWith("Toast.tsx")) return { useToast: () => ({}) };
+    if (spec.endsWith("Toast.tsx")) return { useToast: () => toast };
     if (spec.endsWith("RadixPrimitives.tsx")) return { DropdownMenu: {} };
     if (spec.endsWith(".tsx")) return {};
     return require(spec);

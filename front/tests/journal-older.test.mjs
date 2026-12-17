@@ -41,3 +41,26 @@ test("refreshing the Journal retires a pending older page and keeps the new curs
   await setImmediate();
   assert.ok(older());
 });
+
+test("an older page without an error message remains retryable and announces unavailability", async () => {
+  const calls = [], notices = [];
+  const props = dashboard({
+    journalTrends: async () => ({ buckets: [] }),
+    recentEvents: async ({ cursor }) => {
+      calls.push(cursor);
+      if (calls.length === 2) throw Error("   ");
+      return { items: [], next_cursor: cursor ? null : "older" };
+    },
+  });
+  const render = view("views/JournalView", "JournalView", props, { error: text => notices.push(text) });
+  const older = () => render().find(p => p["data-testid"] === "journal-load-older");
+  render();
+  await setImmediate();
+  older().onClick();
+  await setImmediate();
+  assert.deepEqual(notices, ["unavailable"]);
+  older().onClick();
+  await setImmediate();
+  assert.deepEqual(calls, [undefined, "older", "older"]);
+  assert.equal(older(), undefined);
+});
