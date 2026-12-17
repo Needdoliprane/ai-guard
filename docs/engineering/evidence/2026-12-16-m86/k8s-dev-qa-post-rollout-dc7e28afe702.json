@@ -1,0 +1,60 @@
+{
+  "schema_version": "m86.k8s.post_rollout.v1",
+  "timestamp_utc": "2026-12-17T04:14:24Z",
+  "main_sha": "dc7e28afe702735b4d96c54c4dc42e2c256a363c",
+  "dev_sha": "33d0bbb22929c208365946116f28511b25e484da",
+  "pr_dev": 35,
+  "pr_main": 36,
+  "ci_runs": {
+    "pr35_ci": { "id": 49945867646, "jobs": "9/9", "conclusion": "success" },
+    "dev_ci": { "id": 49956427739, "jobs": "9/9", "conclusion": "success", "note": "rust-check passed on rerun after single pre-existing missed_hooks timing flake in checkpoint_source_tests.rs:70" },
+    "dev_build_context": { "id": 49956427769, "conclusion": "success" },
+    "main_publish_oci": { "id": 49967416565, "jobs": "10/10", "conclusion": "success", "verified_before_tag": true },
+    "main_build_context": { "id": 49967416567, "conclusion": "success" }
+  },
+  "oci_image": {
+    "tag": "sha-dc7e28afe702",
+    "index_digest": "sha256:02fab16b46916e420fbf553350809c40e2dc5eb1c16428cf8b9fa59201cf3060",
+    "amd64_manifest_digest": "sha256:14ede7e781d0031d73f35ea82aef417455efbc44a983ea90d80cdd918151cb10",
+    "attestation_digest": "sha256:939169ece25a224a21ccccba94bb1f75a3a4cde6b34f7e817ae66b7f88437113",
+    "attestations": ["SLSA v1", "SPDX-2.3"],
+    "docker_scout_pre_push_ghcr": "0C 0H 0M 0L",
+    "docker_scout_post_push_dockerhub": "0C 0H 0M 0L",
+    "registries_parity": {
+      "ghcr": "ghcr.io/needdoliprane/ai-guard-control:sha-dc7e28afe702@sha256:02fab16b46916e420fbf553350809c40e2dc5eb1c16428cf8b9fa59201cf3060",
+      "dockerhub": "docker.io/dolicorp/ai-guard-control:sha-dc7e28afe702@sha256:02fab16b46916e420fbf553350809c40e2dc5eb1c16428cf8b9fa59201cf3060",
+      "harbor_dev": "registry.k8s.home.arpa/dev/ai-guard-control:sha-dc7e28afe702@sha256:02fab16b46916e420fbf553350809c40e2dc5eb1c16428cf8b9fa59201cf3060",
+      "exact_index_match": true,
+      "rebuilds": 0
+    }
+  },
+  "clusters": {
+    "dev": {
+      "pods_ready": "4/4",
+      "all_image_id_digest": "sha256:02fab16b46916e420fbf553350809c40e2dc5eb1c16428cf8b9fa59201cf3060",
+      "served_assets": ["assets/index-ByAWs3BA.js", "assets/index-rW2Lb9Uz.css"],
+      "build_revision": "dc7e28afe702735b4d96c54c4dc42e2c256a363c",
+      "unauth_egress_summary_http": 401,
+      "ws_proxy_oidc_status_http": 404,
+      "interconnect_require_worker_v2": "PASS (14/14)",
+      "logs_ns_ai_guard": { "lines": 3000, "json_pct": 100.0, "ts_pct": 100.0, "lvl_pct": 100.0, "svc_pct": 100.0, "req_id_pct": 99.7, "invalid": 0, "leaks": 0 },
+      "live_pods_ndjson": "4/4 pods non_json=0 missing_ovpt_keys=0 (incl. ai-guard-web-egress)",
+      "external_note": "cluster-wide verify-k8s-logs flagged 10 invalid lines solely in ns=ovpt-aifm (outside ai-guard)"
+    },
+    "qa": {
+      "pods_ready": "7/7",
+      "all_image_id_digest": "sha256:02fab16b46916e420fbf553350809c40e2dc5eb1c16428cf8b9fa59201cf3060",
+      "served_assets": ["assets/index-ByAWs3BA.js", "assets/index-rW2Lb9Uz.css"],
+      "build_revision": "dc7e28afe702735b4d96c54c4dc42e2c256a363c",
+      "unauth_egress_summary_http": 401,
+      "ws_proxy_oidc_status_http": 404,
+      "interconnect_require_worker_v2": "PASS (14/14)",
+      "ha_audit_only": { "pass": 24, "exempt": 5, "gap": 0, "total": 29 },
+      "logs_ns_ai_guard": { "lines": 3000, "json_pct": 100.0, "ts_pct": 100.0, "lvl_pct": 100.0, "svc_pct": 100.0, "req_id_pct": 99.7, "invalid": 0, "leaks": 0 },
+      "live_pods_ndjson": "7/7 pods non_json=0 missing_ovpt_keys=0 (incl. ai-guard-web-egress x2)",
+      "external_note": "cluster-wide verify-k8s-logs flagged 3 invalid lines solely in ns=ovpt-aifm (outside ai-guard)"
+    }
+  },
+  "verdict": "PASS",
+  "secrets_leaked": 0
+}

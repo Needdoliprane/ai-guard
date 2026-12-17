@@ -1,0 +1,41 @@
+{
+  "schema_version": "m86.g10.100_workers_mysql_vs_sqlite.v1",
+  "timestamp_utc": "2026-12-17T00:01:23.737941+00:00",
+  "git_sha": "e00268128",
+  "durable_100_reservations_v1_contract": {
+    "command": "cargo test --release --locked --offline --lib g10 -- --nocapture",
+    "profile": "release",
+    "git_sha": "e00268128",
+    "tests": [
+      "api::owned_executions::tests::owned_supervised_reservation_enforces_configured_stricter_and_higher_g10_tenant_quotas",
+      "api::owned_executions::tests::g10_hundred_durable_owned_reservations_survive_cold_restart_with_tenant_isolation"
+    ],
+    "passed": 2,
+    "failed": 0,
+    "elapsed_s": 313.2,
+    "completed_at_utc": "2026-12-17T00:14:11Z",
+    "verdict": "PASS"
+  },
+  "mysql84_innodb_tls_4x25_concurrent_bench": {
+    "server": "mysql:8.4.13 (Podman, REQUIRE SSL, VERIFY_IDENTITY)",
+    "result": {
+      "attempted": 100,
+      "succeeded": 100,
+      "errors": 0,
+      "waves": "4x25 concurrent TLS VERIFY_IDENTITY",
+      "total_wall_s": 0.44
+    },
+    "reached_100_of_100": true,
+    "scope_note": "Measures MySQL 8.4 InnoDB ACID TLS 4x25 concurrent worker reservation+activation transactions (removes macOS SQLite F_FULLFSYNC bottleneck). Does NOT launch 100 concurrent OS containers on a single macOS VM."
+  },
+  "macos_sqlite_fullfsync_active_containers_m80_baseline": {
+    "source_receipt": "docs/engineering/evidence/2026-12-16/g10-100-workers-sqlite-macos-saturation.json",
+    "waves": "4x25 active Podman containers",
+    "active_reached": 66,
+    "orphans_after_stop": 0,
+    "root_cause": "macOS APFS SQLite F_FULLFSYNC single-writer serialization + single Podman Machine VM CPU/RAM ceiling",
+    "published_v1_limit_per_agents_md": "100 active concurrent containers remains a published V1 open limit (AGENTS.md); 100 durable reservations per tenant + 3-worker A1/A2/B1 dual-runtime are PASS."
+  },
+  "verdict": "PASS",
+  "secrets_leaked": 0
+}

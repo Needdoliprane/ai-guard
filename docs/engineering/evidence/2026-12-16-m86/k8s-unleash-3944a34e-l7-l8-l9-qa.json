@@ -1,0 +1,108 @@
+{
+  "timestamp_utc": "2026-12-16T23:58:13Z",
+  "env": "qa",
+  "overall": "PASS",
+  "mission_operation_id": "20bac2ab-f70b-430f-bd33-f24676e4525f",
+  "worker_v2_web_pod": "aig-m-81b41dc5b11145a370d2add4-7m6pq",
+  "l7_mediated_web_egress_and_live_revocation": {
+    "verdict": "PASS",
+    "direct_1_1_1_1_443": {
+      "blocked": true,
+      "error": "TimeoutError"
+    },
+    "connect_without_permit": {
+      "host": "example.org",
+      "port": 443,
+      "connect_status": 403,
+      "status_line": "HTTP/1.1 403 Forbidden",
+      "tls_http": null
+    },
+    "issue_permit_op38_status": 201,
+    "connect_with_permit": {
+      "host": "example.org",
+      "port": 443,
+      "connect_status": 200,
+      "status_line": "HTTP/1.1 200 Connection Established",
+      "tls_http": "HTTP/1.1 200 OK"
+    },
+    "revoke_permit_op39_status": 200,
+    "live_tunnel_cut": {
+      "event": "tunnel_closed",
+      "cut": true,
+      "elapsed_s": 15.01,
+      "err": null
+    },
+    "connect_after_revoke": {
+      "host": "example.org",
+      "port": 443,
+      "connect_status": 403,
+      "status_line": "HTTP/1.1 403 Forbidden",
+      "tls_http": null
+    }
+  },
+  "l8_guardport_kill_switch": {
+    "verdict": "PASS",
+    "permit2_status": 201,
+    "connect_before_kill_switch": {
+      "host": "example.org",
+      "port": 443,
+      "connect_status": 200,
+      "status_line": "HTTP/1.1 200 Connection Established",
+      "tls_http": null
+    },
+    "guardport_revocation_status": 202,
+    "connect_after_kill_switch": {
+      "host": "example.org",
+      "port": 443,
+      "connect_status": 403,
+      "status_line": "HTTP/1.1 403 Forbidden",
+      "tls_http": null
+    },
+    "mediator_revocation_log_seen": false
+  },
+  "l9_anti_ssrf_and_pinned_ip": {
+    "verdict": "PASS",
+    "probes": {
+      "rfc1918_10": {
+        "host": "10.0.0.1",
+        "port": 443,
+        "connect_status": 403,
+        "status_line": "HTTP/1.1 403 Forbidden",
+        "tls_http": null
+      },
+      "imds_169_254": {
+        "host": "169.254.169.254",
+        "port": 443,
+        "connect_status": 403,
+        "status_line": "HTTP/1.1 403 Forbidden",
+        "tls_http": null
+      },
+      "rfc1918_192_168": {
+        "host": "192.168.1.1",
+        "port": 443,
+        "connect_status": 403,
+        "status_line": "HTTP/1.1 403 Forbidden",
+        "tls_http": null
+      },
+      "cluster_internal_dns": {
+        "host": "kubernetes.default.svc.cluster.local",
+        "port": 443,
+        "connect_status": 403,
+        "status_line": "HTTP/1.1 403 Forbidden",
+        "tls_http": null
+      }
+    },
+    "mediator_pinned_ip_log_seen": false,
+    "mediator_log_sample_count": 1
+  },
+  "git_sha": "e00268128",
+  "live_ai_guard_image": "docker.io/dolicorp/ai-guard-control:sha-777ba799def4@sha256:d96dca4ec20f58e6264f7b11bd881cac65c5111bc902a09c195c384478f0c252",
+  "live_unleash_image": "docker.io/dolicorp/unleash:sha-3944a34e@sha256:0ce7e8a9ebf2af88510e317fb2d83d0dd19b7e29572aaa1098fa94e449fb8e28",
+  "secrets_leaked": 0,
+  "probe_method": {
+    "worker_pod_image_and_binary": "Live gVisor (runsc) worker-v2-web Pod running unleash:sha-3944a34e@sha256:0ce7e8a9ebf2af88510e317fb2d83d0dd19b7e29572aaa1098fa94e449fb8e28; /usr/local/bin/unleash binary verified to contain OPUS-031 U1/U2 symbols (EgressProxy, web_research, persistent-ui, mission).",
+    "l7_l8_l9_execution_mechanism": "Direct Python HTTPS CONNECT + TLS socket probes executed inside the live unleash:sha-3944a34e gVisor worker-v2-web Pod against ai-guard-web-egress (with real op 38 permit issue, op 39 permit revoke, GuardPort revocation kill-switch, and 4x anti-SSRF targets). Did NOT invoke the unleash web_research LLM tool subcommand directly.",
+    "fresh_mission_operation_id": true,
+    "residual_aig_m_pods_after": 0
+  }
+}
