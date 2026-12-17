@@ -48,10 +48,8 @@ function ffprobeVideo(videoPath) {
     [
       "-v",
       "error",
-      "-select_streams",
-      "v:0",
       "-show_entries",
-      "stream=width,height,codec_name,pix_fmt,avg_frame_rate,r_frame_rate",
+      "stream=codec_type,width,height,codec_name,pix_fmt,avg_frame_rate,r_frame_rate,sample_rate",
       "-show_entries",
       "format=duration",
       "-of",
@@ -61,23 +59,28 @@ function ffprobeVideo(videoPath) {
     { encoding: "utf8", timeout: 30_000 },
   );
   const parsed = JSON.parse(raw);
-  const s = parsed.streams?.[0] ?? {};
-  const width = Number(s.width ?? 0);
-  const height = Number(s.height ?? 0);
-  const codec = String(s.codec_name ?? "");
-  const pixFmt = String(s.pix_fmt ?? "");
-  const avgFrameRate = String(s.avg_frame_rate ?? s.r_frame_rate ?? "");
+  const v = parsed.streams?.find((s) => s.codec_type === "video") ?? {};
+  const a = parsed.streams?.find((s) => s.codec_type === "audio") ?? {};
+  const width = Number(v.width ?? 0);
+  const height = Number(v.height ?? 0);
+  const codec = String(v.codec_name ?? "");
+  const pixFmt = String(v.pix_fmt ?? "");
+  const avgFrameRate = String(v.avg_frame_rate ?? v.r_frame_rate ?? "");
   const fps = parseFrameRate(avgFrameRate);
+  const audioCodec = String(a.codec_name ?? "");
+  const audioSampleRate = Number(a.sample_rate ?? 0);
   const duration = Number(parsed.format?.duration ?? 0);
   const ok =
     width === 1920 &&
     height === 1080 &&
     codec === "h264" &&
     pixFmt === "yuv420p" &&
+    audioCodec === "aac" &&
+    audioSampleRate === 48_000 &&
     fps >= 29 &&
     fps <= 31 &&
     duration > 10;
-  return { width, height, codec, pixFmt, avgFrameRate, fps, duration, ok };
+  return { width, height, codec, pixFmt, avgFrameRate, fps, audioCodec, audioSampleRate, duration, ok };
 }
 
 function scanResidualWebm(dir) {
@@ -259,7 +262,7 @@ function main() {
     `- **Dernière mise à jour (UTC)** : \`${new Date().toISOString()}\``,
     `- **SHA Git campagne** : ${distinctShas.length > 0 ? distinctShas.map((s) => `\`${s.slice(0, 12)}\``).join(", ") : "`—`"}`,
     `- **Catalogue** : **${levels.length} paliers progressifs** (Niveau 1 → Niveau 4 « Config de l’Enfer ») + **${features.length} démonstrations fonctionnelles** = **${entries.length} vidéos Full HD 1080p** (\`${totalMb} Mio\`, \`${Math.round(totalSec)} s\` cumulées, \`${totalSteps}\` captures PNG)`,
-    "- **Qualité YouTube vérifiée `ffprobe`** : **`1920×1080`**, H.264 High (`CRF 18`, `30 fps`, `yuv420p`, `+faststart`, durée `> 10 s`), vitesse humaine (`slowMo: 600ms`, pauses lisibles, curseur visuel), déjà authentifié (zéro écran de login), `0` erreur JS/CSP, `0` secret",
+    "- **Qualité YouTube vérifiée `ffprobe`** : **`1920×1080`**, H.264 High (`CRF 18`, `30 fps`, `yuv420p`, **`AAC 48 kHz`**, `+faststart`, durée `> 10 s`), vitesse humaine (`slowMo: 600ms`, pauses lisibles, curseur visuel), déjà authentifié (zéro écran de login), `0` erreur JS/CSP, `0` secret",
     "- **Zéro-Triche & Honnêteté** : configurations clés saisies à la main à l'écran et/ou via assistant IA Opt-in (zéro pré-injection cachée, zéro mock backend, zéro vidéo recyclée)",
     "- **Pipeline reproductible en 1 commande** : `cd front && npm run demos:full`",
     ...(existsSync(join(DEMO_ROOT, "00-ai-guard-master-showcase-1080p.mp4"))
@@ -288,9 +291,9 @@ function main() {
         ]
       : []),
     ...(existsSync(join(DEMO_ROOT, "showcase.html"))
-      ? ["- **Portail Studio Cinéma & Preuves Hors-Ligne v12 (Mandat 80)** : [showcase.html](./showcase.html) (lecteur 1080p + sous-titres WebVTT FR/EN, 5 Reels `xfade`, comparateur Avant/Après interactif, Storyboard Filmstrip cliquable, téléchargement preuves, lightbox clavier, vitesse `0.75×..2×`, matrice `F01..F41 × B1..B6` & sondes Quadruple-Oracle)"]
+      ? ["- **Portail Studio Cinéma & Preuves Hors-Ligne v13 (Mandat 86)** : [showcase.html](./showcase.html) ([SHOWCASE.html](./SHOWCASE.html)) — lecteur 1080p + AAC 48 kHz + sous-titres WebVTT FR/EN, 5 Reels `xfade`, comparateur Avant/Après interactif, Storyboard Filmstrip cliquable, téléchargement preuves, lightbox clavier, vitesse `0.75×..2×`, matrice `F01..F45 × B1..B6` & sondes Quadruple-Oracle"]
       : []),
-    "- **9 Fichiers Maîtres & Audits (v3 `B1..B6` + M75/M76/M80)** : [gaps-audit.md](./gaps-audit.md) · [audit-closure-matrix.md](./audit-closure-matrix.md) · [functional-matrix.md](./functional-matrix.md) ([JSON](./functional-matrix.json)) · [buttons-coverage.md](./buttons-coverage.md) · [deployments-matrix.md](./deployments-matrix.md) · [resilience-report.md](./resilience-report.md) · [ux-friction-log.md](./ux-friction-log.md) · [visual-ux-audit.md](./visual-ux-audit.md)",
+    "- **12 Fichiers Maîtres & Audits (v3 `B1..B6` + M75/M80/M86)** : [INDEX.md](./INDEX.md) · [SHOWCASE.html](./SHOWCASE.html) · [gaps-audit.md](./gaps-audit.md) · [audit-closure-matrix.md](./audit-closure-matrix.md) · [deployments-matrix.md](./deployments-matrix.md) · [providers-backends-matrix.md](./providers-backends-matrix.md) · [functional-matrix.md](./functional-matrix.md) ([JSON](./functional-matrix.json)) · [buttons-coverage.md](./buttons-coverage.md) · [resilience-report.md](./resilience-report.md) · [ux-friction-log.md](./ux-friction-log.md) · [visual-ux-audit.md](./visual-ux-audit.md)",
     "",
     "---",
     "",
@@ -318,7 +321,7 @@ function main() {
     "",
     "## Audit Zéro-Secret & `ffprobe` automatisés",
     "",
-    `- **Vidéos vérifiées \`ffprobe\`** : \`${entries.length}/${entries.length}\` conformes (\`1920×1080\`, \`h264\`, \`yuv420p\`, \`30 fps\`, \`+faststart\`, durée \`> 10 s\`, \`0\` \`.webm\`, \`0\` dossier horodaté)`,
+    `- **Vidéos vérifiées \`ffprobe\`** : \`${entries.length}/${entries.length}\` conformes (\`1920×1080\`, \`h264\`, \`yuv420p\`, \`30 fps\`, \`AAC 48 kHz\`, \`+faststart\`, durée \`> 10 s\`, \`0\` \`.webm\`, \`0\` dossier horodaté)`,
     `- **Documents vérifiés Zéro-Secret** : \`${entries.length}\` lots complets (\`summary.md\`, \`backend-probes.json\`, \`chapters.txt\`, \`subtitles.fr.srt\`, \`subtitles.en.srt\`, \`youtube-description.md\`) + \`INDEX.md\` + \`gaps-audit.md\` + matrices`,
     "- **Résultat** : **PASS (`0` clé API, `0` mot de passe, `0` clé privée)**",
     "",
@@ -342,6 +345,7 @@ function main() {
     "audit-closure-matrix.md",
     "buttons-coverage.md",
     "deployments-matrix.md",
+    "providers-backends-matrix.md",
     "visual-ux-audit.md",
     "ux-friction-log.md",
     "resilience-report.md",

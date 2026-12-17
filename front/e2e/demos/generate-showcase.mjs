@@ -44,10 +44,8 @@ function ffprobe(videoPath) {
     [
       "-v",
       "error",
-      "-select_streams",
-      "v:0",
       "-show_entries",
-      "stream=width,height,codec_name,pix_fmt",
+      "stream=codec_type,width,height,codec_name,pix_fmt,sample_rate",
       "-show_entries",
       "format=duration",
       "-of",
@@ -57,12 +55,15 @@ function ffprobe(videoPath) {
     { encoding: "utf8", timeout: 30_000 },
   );
   const p = JSON.parse(raw);
-  const s = p.streams?.[0] ?? {};
+  const v = p.streams?.find((s) => s.codec_type === "video") ?? {};
+  const a = p.streams?.find((s) => s.codec_type === "audio") ?? {};
   return {
-    width: Number(s.width ?? 0),
-    height: Number(s.height ?? 0),
-    codec: String(s.codec_name ?? ""),
-    pixFmt: String(s.pix_fmt ?? ""),
+    width: Number(v.width ?? 0),
+    height: Number(v.height ?? 0),
+    codec: String(v.codec_name ?? ""),
+    pixFmt: String(v.pix_fmt ?? ""),
+    audioCodec: String(a.codec_name ?? ""),
+    audioSampleRate: Number(a.sample_rate ?? 0),
     duration: Number(p.format?.duration ?? 0),
   };
 }
@@ -264,15 +265,22 @@ function buildCinemaReel(demos, opts) {
         }
       }
 
+      const audioInputIdx = clipPaths.length;
       execFileSync(
         ffmpeg,
         [
           "-y",
           ...inputs,
+          "-f",
+          "lavfi",
+          "-i",
+          "anullsrc=channel_layout=stereo:sample_rate=48000",
           "-filter_complex",
           filters.join(";"),
           "-map",
           "[vout]",
+          "-map",
+          `${audioInputIdx}:a:0`,
           "-c:v",
           "libx264",
           "-profile:v",
@@ -287,9 +295,17 @@ function buildCinemaReel(demos, opts) {
           "yuv420p",
           "-r",
           "30",
+          "-c:a",
+          "aac",
+          "-ar",
+          "48000",
+          "-ac",
+          "2",
+          "-b:a",
+          "128k",
+          "-shortest",
           "-movflags",
           "+faststart",
-          "-an",
           outMp4,
         ],
         { stdio: "pipe", timeout: 240_000 },
@@ -300,7 +316,33 @@ function buildCinemaReel(demos, opts) {
       srtEnBlocks.push(`1\n${fmtSrt(0)} --> ${fmtSrt(clipDurs[0])}\n${plan[0].labelEn ?? plan[0].label}\n`);
       execFileSync(
         ffmpeg,
-        ["-y", "-i", clipPaths[0], "-c", "copy", "-movflags", "+faststart", outMp4],
+        [
+          "-y",
+          "-i",
+          clipPaths[0],
+          "-f",
+          "lavfi",
+          "-i",
+          "anullsrc=channel_layout=stereo:sample_rate=48000",
+          "-map",
+          "0:v:0",
+          "-map",
+          "1:a:0",
+          "-c:v",
+          "copy",
+          "-c:a",
+          "aac",
+          "-ar",
+          "48000",
+          "-ac",
+          "2",
+          "-b:a",
+          "128k",
+          "-shortest",
+          "-movflags",
+          "+faststart",
+          outMp4,
+        ],
         { stdio: "pipe", timeout: 60_000 },
       );
     }
@@ -310,7 +352,9 @@ function buildCinemaReel(demos, opts) {
       finalInfo.width !== 1920 ||
       finalInfo.height !== 1080 ||
       finalInfo.codec !== "h264" ||
-      finalInfo.pixFmt !== "yuv420p"
+      finalInfo.pixFmt !== "yuv420p" ||
+      finalInfo.audioCodec !== "aac" ||
+      finalInfo.audioSampleRate !== 48_000
     ) {
       throw new Error(`Reel ${opts.prefix} ffprobe gate failed: ${JSON.stringify(finalInfo)}`);
     }
@@ -373,6 +417,22 @@ function writeOfflineShowcaseHtml(demos, reels) {
 
   const validReels = reels.filter(Boolean);
   const comparePairs = [
+    {
+      id: "m86-live-site-blocking-default-deny-vs-manual-allow-200",
+      title: "M86 Blocage de Site Prouvé : Refus par Défaut 403 (4 Vecteurs) ↔ Autorisation Manuelle `example.org` (200 OK)",
+      beforeLabel: "Avant — Refus par défaut : blocked.example.com, 1.1.1.1, 169.254.169.254, 10.0.0.1 tous bloqués 403",
+      afterLabel: "Après — Création manuelle à la caméra (`example.org:443`) : tunnel CONNECT 200 + HTTPS 200 OK réel",
+      beforeSrc: "59-m86-live-site-blocking-manual-egress-real-worker-allow-revoke-and-res012/steps/01-m86-59-01-default-deny-and-ssrf-blocked-before-policy.png",
+      afterSrc: "59-m86-live-site-blocking-manual-egress-real-worker-allow-revoke-and-res012/steps/03-m86-59-03-manual-example-org-allowed-real-200-ok.png",
+    },
+    {
+      id: "m86-tenant-a-vs-tenant-b-storage-isolation",
+      title: "M86 Stockage Multi-Tenants (MySQL 8.4 + SQLite Store15) : Tenant A (Astérive) ↔ Tenant B (Béryl · 0 Fuite)",
+      beforeLabel: "Tenant A (Astérive) — Règle créée à la main (`api.github.com`) & MySQL 8.4 TLS/mTLS qualifié",
+      afterLabel: "Tenant B (Béryl Conseil) — Base isolée, 0 règle Astérive visible & rejeu cross-tenant 403",
+      beforeSrc: "60-m86-mysql84-centralized-tls-mtls-owned-vs-sqlite-store15-live/steps/01-m86-60-01-tenant-a-manual-egress-and-mysql84-prepared.png",
+      afterSrc: "60-m86-mysql84-centralized-tls-mtls-owned-vs-sqlite-store15-live/steps/04-m86-60-04-tenant-b-2nd-session-zero-leak.png",
+    },
     {
       id: "m80-egress-7-views-grants-vs-live-revocation-enforcing",
       title: "M80 Suite 7 Vues Accès Réseau (`egress_*`) : Approbation Bornée Active ↔ Révocation en Direct (`En application`)",
@@ -558,7 +618,7 @@ function writeOfflineShowcaseHtml(demos, reels) {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>ai-guard — Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v12 (Mandat 80)</title>
+<title>ai-guard — Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v13 (Mandat 86)</title>
 <style>
   :root {
     --bg: #090b10; --surface: #111520; --surface-2: #171d2c; --border: #252f44;
@@ -639,8 +699,8 @@ function writeOfflineShowcaseHtml(demos, reels) {
   <div class="brand">
     <span class="pill">OVPT · ai-guard</span>
     <div>
-      <h1 style="font-size:17px">Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v12 (Mandat 80)</h1>
-      <div class="muted" style="font-size:12px">100 % hors-ligne · 5 Reels xfade · Comparateur Avant/Après (${comparePairs.length} paires) · Storyboard · WebVTT FR/EN · B1..B6 · Zéro mock · Zéro secret · v0.0.1</div>
+      <h1 style="font-size:17px">Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v13 (Mandat 86)</h1>
+      <div class="muted" style="font-size:12px">100 % hors-ligne · 5 Reels xfade (AAC 48 kHz) · Comparateur Avant/Après (${comparePairs.length} paires) · Storyboard · WebVTT FR/EN · B1..B6 · Zéro mock · Zéro secret · v0.0.1</div>
     </div>
   </div>
   <div class="kpis">
@@ -1067,6 +1127,7 @@ selectItem(activeSlug);
 </html>
 `;
   writeFileSync(join(DEMO_ROOT, "showcase.html"), html, "utf8");
+  writeFileSync(join(DEMO_ROOT, "SHOWCASE.html"), html, "utf8");
 }
 
 function main() {
@@ -1078,14 +1139,18 @@ function main() {
   const master = buildCinemaReel(demos, {
     key: "__master__",
     prefix: "00-ai-guard-master-showcase",
-    badge: "MASTER REEL 38ch",
-    title: "ai-guard — Master Product Showcase 2026 (38 Chapitres · Crossfade 1080p)",
+    badge: "MASTER REEL 42ch",
+    title: "ai-guard — Master Product Showcase 2026 (42 Chapitres · Crossfade 1080p AAC 48 kHz)",
     description:
-      "Bande-annonce complète des 38 capacités phares d’ai-guard : Suite M80 7 Vues Accès Réseau (egress_*, simulateur live anti-SSRF, couverture honnête macOS/TLS opaque, révocation en direct & pagination PREC-024/031), Clôture M75 Opus 5.5 + Astra 6.3, Boucle Complète M58 Vagues 1 à 5 (Panne d’audit live 503 fail-closed + exception révocation d’urgence Podman audit:unavailable + Top-Layer popover=manual UX-16/17, Relais http-relay isolé + matrice CONNECT/Authority/Witness + révocation Egress 2 sessions, Broker IPC + export workspace filtré + audit-retention/audit-backup + BUG-SIGKILL-03/04 & BUG-SEC-BACKUP-01, Checkpoints Ed25519 & macOS Seatbelt, Isolation bi-tenant Astérive vs Béryl + stress 9 vues 0×429, Matrice Chaos 32-threads M55 + BUG-SIGKILL-02, Qualification G06 MySQL 8.4 TLS/mTLS, Jev réel + SIGKILL + G10 100+1, Podman noyau + WCAG 9 vues, OIDC PKCE S256 + Deny-Wins, OpenAI Opt-In + Store15 tamper, Kill-Switch double proxy WS).",
-    thumb: "58-m80-egress-7-views-simulator-coverage-revocation-and-prec-pagination/thumbnail.png",
+      "Bande-annonce complète des 42 capacités phares d’ai-guard : Mandat 86 (Blocage de site bout-en-bout via web-egress-mediator réel 403→200→403 + Kill-Switch B≠D + RES-011/012, Stockage Centralisé MySQL 8.4 TLS/mTLS owned & trigger étranger fail-closed vs SQLite Store15 Ed25519, Tous les Clients IA Claude/Codex/Unleash/Inférence Interne & 3 Moteurs Jev Réels, Tour Complet 5 Déploiements OSS/Docker/Podman Rootless/K8s DEV/QA HA GAP=0 & G09/G10), Suite M80 7 Vues Accès Réseau, Clôture M75 Opus 5.5 + Astra 6.3, et Boucle Complète M58 Vagues 1 à 5.",
+    thumb: "59-m86-live-site-blocking-manual-egress-real-worker-allow-revoke-and-res012/thumbnail.png",
     writeYoutubeDesc: true,
     segments: [
-      { slug: "58-m80-egress-7-views-simulator-coverage-revocation-and-prec-pagination", start: 1, dur: 9, label: "NOUVEAU M80 — 7 Vues Accès Réseau (egress_*), Simulateur SSRF, Couverture Honnête, Révocation Live & PREC-024", labelEn: "NEW M80 — 7 Network Access Views (egress_*), SSRF Simulator, Honest Coverage, Live Revocation & PREC-024" },
+      { slug: "59-m86-live-site-blocking-manual-egress-real-worker-allow-revoke-and-res012", start: 1, dur: 9, label: "NOUVEAU M86 — Blocage de Site Prouvé (Egress Manuel, web-egress-mediator 403→200→403, Kill-Switch B≠D & RES-011/012)", labelEn: "NEW M86 — End-to-End Site Blocking (Manual Egress, Real web-egress-mediator 403→200→403, Kill-Switch B≠D & RES-011/012)" },
+      { slug: "60-m86-mysql84-centralized-tls-mtls-owned-vs-sqlite-store15-live", start: 1, dur: 9, label: "NOUVEAU M86 — MySQL 8.4 Centralisé (TLS/mTLS Owned, Trigger Étranger Fail-Closed) vs SQLite Store15/16", labelEn: "NEW M86 — Centralized MySQL 8.4 (TLS/mTLS Owned, Foreign Trigger Fail-Closed) vs SQLite Store15/16" },
+      { slug: "61-m86-all-ai-clients-claude-codex-unleash-ws-and-3-jev-engines-live", start: 1, dur: 9, label: "NOUVEAU M86 — Tous les Clients IA (Claude, Codex, Unleash Proxy UI, Inférence Interne) & 3 Moteurs Jev", labelEn: "NEW M86 — All AI Clients (Claude, Codex, Unleash Proxy UI, Internal Inference) & 3 Real Jev Engines" },
+      { slug: "62-m86-full-deployments-oss-docker-podman-rootless-k8s-dev-qa-and-g09-g10", start: 1, dur: 9, label: "NOUVEAU M86 — 5 Déploiements Live (OSS, Docker, Podman Rootless, K8s DEV, K8s QA HA GAP=0) & G09/G10", labelEn: "NEW M86 — 5 Live Deployments (OSS, Docker, Podman Rootless, K8s DEV, K8s QA HA GAP=0) & G09/G10" },
+      { slug: "58-m80-egress-7-views-simulator-coverage-revocation-and-prec-pagination", start: 1, dur: 9, label: "M80 — 7 Vues Accès Réseau (egress_*), Simulateur SSRF, Couverture Honnête, Révocation Live & PREC-024", labelEn: "M80 — 7 Network Access Views (egress_*), SSRF Simulator, Honest Coverage, Live Revocation & PREC-024" },
       { slug: "57-m75-opus-astra-closure-v2-proxy-and-resilience", start: 1, dur: 9, label: "M75 — Clôture Opus 5.5 + Astra 6.3 : Proxy HMAC v2, Stockage Exact, RBAC OPUS-030 & Kill-Switch", labelEn: "M75 — Opus 5.5 + Astra 6.3 Closure: Canonical v2 HMAC Proxy, Exact Storage, OPUS-030 RBAC & Kill-Switch" },
       { slug: "56-m74-owned-session-launch-send-instruction-simulator-handoff-and-journal-pagination", start: 1, dur: 8, label: "M74 — Passerelle Simulateur → Egress, Pagination Curseur Store15 (>105) & Charte Sombre OVPT §0", labelEn: "M74 — Simulator → Egress Handoff, Store15 Cursor Pagination (>105) & OVPT §0 Dark Palette" },
       { slug: "53-m58-live-audit-outage-fail-closed-and-emergency-revocation-recovery", start: 1, dur: 9, label: "M58 V5 — Panne d’Audit Live (503), Révocation d’Urgence (audit:unavailable) & Top-Layer UX-16/17", labelEn: "M58 W5 — Live Audit Outage (503), Emergency Revocation (audit:unavailable) & Top-Layer UX-16/17" },
@@ -1208,7 +1273,7 @@ function main() {
   const reels = [master, dataWorkspacesReel, teaser, security, incidentArch].filter(Boolean);
   writeOfflineShowcaseHtml(demos, reels);
   console.log(
-    `[generate-showcase] PASS — showcase.html v12 (${demos.length} demos) + ` +
+    `[generate-showcase] PASS — showcase.html + SHOWCASE.html v13 (${demos.length} demos) + ` +
       reels.map((r) => `${r.filename} (${r.durationSec}s, ${r.sizeKb} Kio, ${r.chapters.length} ch)`).join(" + "),
   );
 }
