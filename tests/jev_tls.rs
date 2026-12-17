@@ -770,3 +770,325 @@ async fn aborting_tls_serve_releases_pending_shutdown_and_closes_owned_connectio
         "owner cancellation must release shutdown resources without the harness sending shutdown"
     );
 }
+
+#[tokio::test]
+async fn jev_and_ai_assistant_enforce_strict_mtls_and_disable_thinking() {
+    use agentsandbox::api::ai_assistant::{AiAssistantClient, AiAssistantConfig};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Command;
+    use std::sync::Mutex;
+
+    let temp = support::private_tempdir();
+    let pki = temp.path().canonicalize().unwrap();
+
+    let gen_ca_and_cert = |prefix: &str, eku: &str, san: &str| {
+        let ca_key = pki.join(format!("{prefix}-ca.key"));
+        let ca_crt = pki.join(format!("{prefix}-ca.crt"));
+        let leaf_key = pki.join(format!("{prefix}.key"));
+        let leaf_csr = pki.join(format!("{prefix}.csr"));
+        let leaf_crt = pki.join(format!("{prefix}.crt"));
+        let ext = pki.join(format!("{prefix}.ext"));
+        std::fs::write(
+            &ext,
+            format!(
+                "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage={eku}\nsubjectAltName={san}\n"
+            ),
+        )
+        .unwrap();
+        assert!(
+            Command::new("openssl")
+                .args([
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-keyout",
+                    ca_key.to_str().unwrap(),
+                    "-out",
+                    ca_crt.to_str().unwrap(),
+                    "-days",
+                    "2",
+                    "-subj",
+                    &format!("/CN={prefix}-ca"),
+                    "-addext",
+                    "basicConstraints=critical,CA:TRUE",
+                    "-addext",
+                    "keyUsage=critical,keyCertSign,cRLSign",
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("openssl")
+                .args([
+                    "req",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-keyout",
+                    leaf_key.to_str().unwrap(),
+                    "-out",
+                    leaf_csr.to_str().unwrap(),
+                    "-subj",
+                    &format!("/CN={prefix}"),
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("openssl")
+                .args([
+                    "x509",
+                    "-req",
+                    "-in",
+                    leaf_csr.to_str().unwrap(),
+                    "-CA",
+                    ca_crt.to_str().unwrap(),
+                    "-CAkey",
+                    ca_key.to_str().unwrap(),
+                    "-CAcreateserial",
+                    "-extfile",
+                    ext.to_str().unwrap(),
+                    "-out",
+                    leaf_crt.to_str().unwrap(),
+                    "-days",
+                    "2",
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        (ca_crt, leaf_crt, leaf_key)
+    };
+
+    let (srv_ca, srv_crt, srv_key) =
+        gen_ca_and_cert("srv", "serverAuth", "DNS:localhost,IP:127.0.0.1");
+    let (cli_ca, cli_crt, cli_key) = gen_ca_and_cert("cli", "clientAuth", "DNS:ai-guard-gateway");
+    let (_, bad_cli_crt, bad_cli_key) = gen_ca_and_cert("bad", "clientAuth", "DNS:rogue");
+
+    let srv_ca_pem = std::fs::read(&srv_ca).unwrap();
+    let cli_ca_pem = std::fs::read(&cli_ca).unwrap();
+    let cli_crt_pem = std::fs::read(&cli_crt).unwrap();
+    let cli_key_pem = std::fs::read(&cli_key).unwrap();
+    let bad_cli_crt_pem = std::fs::read(&bad_cli_crt).unwrap();
+    let bad_cli_key_pem = std::fs::read(&bad_cli_key).unwrap();
+
+    // Mismatched cert/key and extra trailing garbage fail closed.
+    assert!(
+        JevTrust::from_ca_pem(&srv_ca_pem)
+            .unwrap()
+            .with_client_identity_pem(&cli_crt_pem, &bad_cli_key_pem)
+            .is_err()
+    );
+    assert!(
+        JevTrust::from_ca_pem(&srv_ca_pem)
+            .unwrap()
+            .with_client_identity_pem(
+                &[cli_crt_pem.clone(), b"junk".to_vec()].concat(),
+                &cli_key_pem
+            )
+            .is_err()
+    );
+
+    // 0440 subPath regular files load cleanly; symlinked ..data projections fail closed.
+    let sub = pki.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    for (name, src) in [
+        ("ca.crt", &srv_ca),
+        ("tls.crt", &cli_crt),
+        ("tls.key", &cli_key),
+    ] {
+        let dst = sub.join(name);
+        std::fs::copy(src, &dst).unwrap();
+        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o440)).unwrap();
+    }
+    let sym = pki.join("tls.sym.key");
+    symlink(&cli_key, &sym).unwrap();
+    assert!(
+        JevTrust::from_ca_file(&sub.join("ca.crt"))
+            .unwrap()
+            .with_client_identity_files(&sub.join("tls.crt"), &sym)
+            .is_err()
+    );
+    let valid_trust = JevTrust::from_ca_file(&sub.join("ca.crt"))
+        .unwrap()
+        .with_client_identity_files(&sub.join("tls.crt"), &sub.join("tls.key"))
+        .unwrap();
+
+    // Plain HTTP rejected whenever a client mTLS identity is attached.
+    assert!(
+        validate_transport_configuration(
+            "http://127.0.0.1:8443/v1/chat/completions",
+            true,
+            &valid_trust
+        )
+        .is_err()
+    );
+    assert!(
+        AiAssistantClient::new(AiAssistantConfig {
+            endpoint: "http://127.0.0.1:8443/v1/chat/completions".into(),
+            model: "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB".into(),
+            api_key: None,
+            allow_local_http: true,
+            trust: valid_trust.clone(),
+            timeout_seconds: 5,
+        })
+        .is_err()
+    );
+
+    let captured = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let captured_ref = Arc::clone(&captured);
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<serde_json::Value>| {
+            let captured_ref = Arc::clone(&captured_ref);
+            async move {
+                let is_assistant = body["messages"][0]["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("policy explanation assistant"));
+                captured_ref.lock().unwrap().push(body);
+                let content = if is_assistant {
+                    r#"{"explanation_fr":"Accès refusé.","explanation_en":"Access denied.","proposed_destinations":[]}"#
+                } else {
+                    r#"{"outcome":"allow","reason":"benign command"}"#
+                };
+                Json(json!({
+                    "model": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB",
+                    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "prompt_tokens_details": {"cached_tokens": 2}}
+                }))
+            }
+        }),
+    );
+
+    let server_identity = ServerIdentity::from_pem_with_client_ca(
+        &std::fs::read(&srv_crt).unwrap(),
+        &std::fs::read(&srv_key).unwrap(),
+        Some(&cli_ca_pem),
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(serve(listener, router, server_identity, async move {
+        let _ = shutdown_rx.await;
+    }));
+    let url = format!("https://localhost:{port}/v1/chat/completions");
+
+    let run_decide = |trust: JevTrust| {
+        let url = url.clone();
+        async move {
+            let backend = JevBackend::local_openai_with_trust_and_timeout(
+                &url,
+                None,
+                "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB".into(),
+                false,
+                SelectionSource::Cli,
+                trust,
+                5,
+            )
+            .unwrap()
+            .with_local_disable_thinking(true);
+            let dir = support::private_tempdir();
+            let store = Arc::new(
+                Store::open(&dir.path().join("a.sqlite"), Redactor::new(vec![]), 32).unwrap(),
+            );
+            let runner = "r".repeat(48);
+            let app = gateway_router(GatewayState::new_with_backend(
+                store,
+                runner.clone(),
+                "v".repeat(48),
+                Policy::default(),
+                Some(backend),
+                Redactor::new(vec![]),
+            ));
+            let req_body = serde_json::to_vec(&json!({
+                "request_id": uuid::Uuid::new_v4(),
+                "profile": "strict",
+                "command": {"argv": ["/usr/bin/id"], "cwd": "/workspace"}
+            }))
+            .unwrap();
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/decide")
+                        .header("authorization", format!("Bearer {runner}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(req_body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        }
+    };
+
+    // 1. Without client cert -> rejected by mTLS server.
+    let no_cert = run_decide(JevTrust::from_ca_pem(&srv_ca_pem).unwrap()).await;
+    assert_eq!(no_cert["jev"]["status"], "unavailable_or_invalid");
+
+    // 2. Untrusted client CA -> rejected by mTLS server.
+    let wrong_cert = run_decide(
+        JevTrust::from_ca_pem(&srv_ca_pem)
+            .unwrap()
+            .with_client_identity_pem(&bad_cli_crt_pem, &bad_cli_key_pem)
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(wrong_cert["jev"]["status"], "unavailable_or_invalid");
+
+    // 3. Valid mTLS client cert -> local_openai succeeds with disable_thinking and zero key leak.
+    let ok_jev = run_decide(valid_trust.clone()).await;
+    assert_eq!(ok_jev["jev"]["status"], "evaluated");
+    assert_eq!(ok_jev["jev"]["provider_outcome"], "allow");
+    assert_eq!(
+        ok_jev["jev"]["configuration"]["disable_thinking"],
+        json!(true)
+    );
+    assert!(
+        ok_jev["jev"]["configuration"]["transport"]["trust"]["mtls_client_cert_sha256"]
+            .as_str()
+            .is_some_and(|h| h.len() == 64)
+    );
+    assert!(!ok_jev.to_string().contains("PRIVATE KEY"));
+
+    // 4. Valid mTLS client cert -> AiAssistantClient succeeds with disable_thinking.
+    let assistant = AiAssistantClient::new(AiAssistantConfig {
+        endpoint: url.clone(),
+        model: "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB".into(),
+        api_key: None,
+        allow_local_http: false,
+        trust: valid_trust,
+        timeout_seconds: 5,
+    })
+    .unwrap()
+    .with_disable_thinking(true);
+    let proposal = assistant
+        .explain_policy(
+            &json!({"error_code": "EGRESS_DENIED"}),
+            &Redactor::new(vec![]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proposal.explanation_fr, "Accès refusé.");
+
+    let bodies = captured.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2);
+    for body in &bodies {
+        assert_eq!(
+            body["chat_template_kwargs"],
+            json!({"enable_thinking": false})
+        );
+    }
+
+    let _ = shutdown_tx.send(());
+    let _ = server.await;
+}

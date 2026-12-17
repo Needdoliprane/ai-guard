@@ -55,3 +55,19 @@ kubectl --context qa  apply --dry-run=server -k deploy/kubernetes/homelab/overla
 - Créer séparément dans chaque cluster un Secret `ai-guard-jev-secret` (`jev.key`) et un Secret `ai-guard-setup-manifest` (`manifest.json` propre à l'environnement DEV ou QA), puis promouvoir en QA le **même digest `@sha256:...`** qualifié en DEV.
 - **Profil HA QA** (`overlays/qa`) : `dashboard` et `ingress` en `replicas: 2` avec `topologySpreadConstraints` (`maxSkew: 1`), `PodDisruptionBudget` (`minAvailable: 1`), `RollingUpdate` (`maxUnavailable: 0`, `maxSurge: 1`) et `preStop: sleep 5` ; `overlays/dev` reste en `replicas: 1` pour préserver la RAM DEV. Les limites de concurrence `ingress` (`StreamFairness`) et L7 `gateway` sont locales par réplica (`plafond effectif = limite × replicas`, `OPUS-164`).
 - **Composants opt-in HA** : `components/warm-pool-controller` (`replicas: 2` actif-passif par `Lease` Kubernetes `coordination.k8s.io/v1` + `PDB`) et [`components/ha-gateway-mysql`](components/ha-gateway-mysql/README.md) (à associer à `components/durable-mysql-storage`). Contrat complet : [HA.fr.md](../../../docs/setup/kubernetes/HA.fr.md) · [HA.md](../../../docs/setup/kubernetes/HA.md).
+
+## Stack 2 « Airgap B2B » (`ai-guard-airgap`, Mandat 88)
+
+Les overlays isolés `overlays/homelab-dev-airgap` et `overlays/homelab-qa-airgap` (appuyés sur `components/airgap-local-llm`) déploient une instance `ai-guard` entièrement séparée dans le namespace `ai-guard-airgap` (zéro partage de base, de secrets, de jetons ou de flux réseau avec la Stack 1 Cloud `ai-guard`, à l'exception du Keycloak mutualisé `ovtp-identity`) :
+
+- **Origines publiées** : `https://ai-guard-airgap.<env>.k8s.home.arpa` (dashboard, OIDC `ai-guard-web`) et `https://ws-ai-guard-airgap.<env>.k8s.home.arpa` (origine dédiée ateliers persistants `OPUS-033`).
+- **Zéro egress Internet & zéro référence Cloud** : aucun CIDR `0.0.0.0/0` ou `::/0`, aucun médiateur `web-egress-mediator` (`worker-v2-web` bloqué fail-closed et `egress: []`), aucun `api.typesafe.ai` ni `ai-guard-jev-secret`. Les workers éphémères `worker-v2` atteignent uniquement `c12-orchestrator.ovpt-aifm-airgap:8446` et `kube-dns:53` (jamais `ovtp-local-llm` ni la Stack 1, conforme `ARB-1`).
+- **Modèle IA local mTLS (`ovtp.airgap-llm.v1`)** : seul `gateway` monte le Secret pré-provisionné `ovtp-local-llm-client-tls` (`ca.crt`, `tls.crt`, `tls.key`) par `subPath` réguliers `0440` sous `/run/local-llm/` (jamais dans un worker/sandbox) et appelle `https://local-llm.ovtp-local-llm.svc.cluster.local:8443/v1/chat/completions` (`nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB`, `--jev-local-disable-thinking` / `--ai-assistant-disable-thinking`) pour `JEV_BACKEND=local-openai` et l'assistant de politique.
+- **Interconnexion & stockage** : mTLS `gateway-mtls.ai-guard-airgap.svc.cluster.local:8443` limité à `ovpt-aifm-airgap`, `unleash-airgap` et aux ateliers persistants intra-namespace. En l'absence de `StorageClass` bloc POSIX-ACL sur DEV/QA (`truenas-nfs-*` refusé fail-closed par `src/control_fs.rs`), le volume `data` utilise un `emptyDir` borné (`512Mi`) aligné sur la Stack 1 live jusqu'à provisionnement de `ai-guard-block-rwo` ou activation de `components/durable-mysql-storage`.
+- **Rendu & contrôle statique** :
+  ```bash
+  kubectl kustomize deploy/kubernetes/homelab/overlays/homelab-dev-airgap > /tmp/ai-guard-dev-airgap.yaml
+  kubectl kustomize deploy/kubernetes/homelab/overlays/homelab-qa-airgap  > /tmp/ai-guard-qa-airgap.yaml
+  kubectl --context dev apply --dry-run=server -k deploy/kubernetes/homelab/overlays/homelab-dev-airgap
+  kubectl --context qa  apply --dry-run=server -k deploy/kubernetes/homelab/overlays/homelab-qa-airgap
+  ```

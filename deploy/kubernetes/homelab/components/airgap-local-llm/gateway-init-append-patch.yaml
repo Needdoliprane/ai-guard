@@ -1,0 +1,38 @@
+# Append `interconnect-prepare` after `mkprivate` (which creates `subPath: private`
+# with mode 0700) and `setup-prepare`.
+- op: add
+  path: /spec/template/spec/initContainers/-
+  value:
+    name: interconnect-prepare
+    image: ghcr.io/needdoliprane/ai-guard-control:sha-placeholder
+    imagePullPolicy: IfNotPresent
+    command:
+      - "/bin/sh"
+      - "-c"
+      - >-
+        set -eu;
+        umask 077;
+        mkdir -p /data/interconnect-secrets /data/aifm-state;
+        chmod 0700 /data/interconnect-secrets /data/aifm-state;
+        for f in /run/interconnect-raw/*; do
+          [ -f "$f" ] && cp "$f" "/data/interconnect-secrets/$(basename "$f")" && chmod 0600 "/data/interconnect-secrets/$(basename "$f")";
+        done
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    resources:
+      requests:
+        cpu: "50m"
+        memory: "64Mi"
+      limits:
+        cpu: "500m"
+        memory: "128Mi"
+    volumeMounts:
+      - name: data
+        mountPath: /data
+        subPath: private
+      - name: interconnect-tokens
+        mountPath: /run/interconnect-raw
+        readOnly: true

@@ -1,0 +1,23 @@
+# Cilium KPR DNATs kubernetes.default.svc:443 to control-plane endpoints mapped to
+# reserved:kube-apiserver (identity=7). Grant gateway-only access on TCP 443 and 6443.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: ai-guard-gateway-kube-apiserver-egress
+  namespace: ai-guard-airgap
+  labels:
+    app.kubernetes.io/name: ai-guard
+    app.kubernetes.io/component: gateway
+spec:
+  endpointSelector:
+    matchLabels:
+      app: gateway
+  egress:
+    - toEntities:
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "6443"
+              protocol: TCP

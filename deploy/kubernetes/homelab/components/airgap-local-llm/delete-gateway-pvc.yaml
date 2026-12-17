@@ -1,0 +1,11 @@
+# Homelab DEV/QA currently provide only NFS StorageClasses (`truenas-nfs-{dev,qa}`),
+# which `src/control_fs.rs` refuses fail-closed (NFS magic 0x6969). Matching Stack 1
+# live homelab deployments, `gateway-data` PVC is omitted here and `data` uses a
+# bounded `emptyDir` until a POSIX-ACL block CSI StorageClass (`ai-guard-block-rwo`)
+# or `components/durable-mysql-storage` is enabled.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: gateway-data
+  namespace: ai-guard
+$patch: delete

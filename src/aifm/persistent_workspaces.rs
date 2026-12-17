@@ -955,6 +955,18 @@ pub fn build_kubernetes_workspace_network_policy(
     namespace: &str,
     record: &PersistentWorkspaceRecordV1,
 ) -> Value {
+    build_kubernetes_workspace_network_policy_for_peers(namespace, record, "ai-guard", "ovpt-aifm")
+}
+
+/// Same strict `NetworkPolicy` as [`build_kubernetes_workspace_network_policy`], parameterized by
+/// the server-authoritative gateway and AIFM peer namespaces so isolated stacks (e.g.
+/// `ai-guard-airgap` / `ovpt-aifm-airgap`) never receive cross-stack selectors.
+pub fn build_kubernetes_workspace_network_policy_for_peers(
+    namespace: &str,
+    record: &PersistentWorkspaceRecordV1,
+    gateway_namespace: &str,
+    aifm_namespace: &str,
+) -> Value {
     let ui_port = record.c14_relay_config.internal_ui_port;
     let mut np_labels = serde_json::Map::from_iter([
         ("app.kubernetes.io/managed-by".into(), json!("ai-guard")),
@@ -990,7 +1002,7 @@ pub fn build_kubernetes_workspace_network_policy(
                         {
                             "namespaceSelector": {
                                 "matchLabels": {
-                                    "kubernetes.io/metadata.name": "ai-guard"
+                                    "kubernetes.io/metadata.name": gateway_namespace
                                 }
                             },
                             "podSelector": {
@@ -1011,7 +1023,7 @@ pub fn build_kubernetes_workspace_network_policy(
                         {
                             "namespaceSelector": {
                                 "matchLabels": {
-                                    "kubernetes.io/metadata.name": "ai-guard"
+                                    "kubernetes.io/metadata.name": gateway_namespace
                                 }
                             },
                             "podSelector": {
@@ -1030,7 +1042,7 @@ pub fn build_kubernetes_workspace_network_policy(
                         {
                             "namespaceSelector": {
                                 "matchLabels": {
-                                    "kubernetes.io/metadata.name": "ovpt-aifm"
+                                    "kubernetes.io/metadata.name": aifm_namespace
                                 }
                             },
                             "podSelector": {
@@ -1719,6 +1731,8 @@ pub struct KubernetesPersistentWorkspaceBackend {
     runtime_class_name: String,
     mtls_secret_name: Option<String>,
     ui_proxy_origin: Option<String>,
+    gateway_namespace: String,
+    aifm_namespace: String,
 }
 
 impl KubernetesPersistentWorkspaceBackend {
@@ -1741,11 +1755,23 @@ impl KubernetesPersistentWorkspaceBackend {
             runtime_class_name,
             mtls_secret_name,
             ui_proxy_origin: None,
+            gateway_namespace: "ai-guard".to_owned(),
+            aifm_namespace: "ovpt-aifm".to_owned(),
         }
     }
 
     pub fn with_ui_proxy_origin(mut self, ui_proxy_origin: Option<String>) -> Self {
         self.ui_proxy_origin = ui_proxy_origin;
+        self
+    }
+
+    pub fn with_peer_namespaces(
+        mut self,
+        gateway_namespace: String,
+        aifm_namespace: String,
+    ) -> Self {
+        self.gateway_namespace = gateway_namespace;
+        self.aifm_namespace = aifm_namespace;
         self
     }
 
@@ -1846,7 +1872,12 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
             }
         });
         let pvc = build_kubernetes_workspace_pvc(&self.namespace, record, &self.storage_class_name);
-        let netpol = build_kubernetes_workspace_network_policy(&self.namespace, record);
+        let netpol = build_kubernetes_workspace_network_policy_for_peers(
+            &self.namespace,
+            record,
+            &self.gateway_namespace,
+            &self.aifm_namespace,
+        );
         let pod = build_kubernetes_workspace_pod(
             &self.namespace,
             record,
@@ -2339,5 +2370,76 @@ mod proxy_key_rotation_tests {
             }]
         });
         assert!(verify_workspace_network_policies(&pod, &foreign_ns).is_ok());
+    }
+
+    #[test]
+    fn airgap_workspace_network_policy_scopes_peer_namespaces_without_stack1_leak() {
+        let rec = PersistentWorkspaceRecordV1 {
+            schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.into(),
+            workspace_id: Uuid::nil(),
+            installation_id: Uuid::nil(),
+            tenant_id: Uuid::nil(),
+            data_workspace_id: None,
+            data_workspace_slug: None,
+            owner_principal_id: "alice@asterive".into(),
+            owner_display_name: "Alice Martin".into(),
+            label: "Airgap workspace test".into(),
+            state: PersistentWorkspaceStateV1::Stopped,
+            generation: 1,
+            runtime_kind: PersistentWorkspaceRuntimeKindV1::Kubernetes,
+            image_digest: format!("sha256:{}", "b".repeat(64)),
+            image_ref: "docker.io/dolicorp/unleash@sha256:bbbb".into(),
+            volume_name: "ws-airgap-vol".into(),
+            workload_name: "ws-airgap-test".into(),
+            internal_ui_endpoint: None,
+            ui_base_path: format!("/ui-proxy/workspaces/{}", Uuid::nil()),
+            resources: PersistentWorkspaceResourcesV1 {
+                cpu_millicores: 256,
+                memory_mib: 512,
+                storage_gib: 1,
+                pids_limit: 128,
+            },
+            idle_sleep_secs: 600,
+            ttl_secs: 3600,
+            c14_relay_config: PersistentWorkspaceC14RelayConfigV1 {
+                relay_url: "https://engine-v1.ovpt-aifm-airgap.svc.cluster.local:8447".into(),
+                model_profile_id: "local-nemotron".into(),
+                mtls_secret_name: Some("unleash-worker-mtls".into()),
+                guardport_url: "https://gateway-mtls.ai-guard-airgap.svc.cluster.local:8443".into(),
+                return_url: None,
+                internal_ui_port: 3000,
+            },
+            latest_checkpoint_sha256: None,
+            latest_checkpoint_bytes: None,
+            storage_bytes_used: 0,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+            last_active_at: 1_700_000_000,
+            expires_at: 1_700_086_400,
+            killed_at: None,
+            kill_reason: None,
+        };
+        let np = build_kubernetes_workspace_network_policy_for_peers(
+            "ai-guard-airgap",
+            &rec,
+            "ai-guard-airgap",
+            "ovpt-aifm-airgap",
+        );
+        assert_eq!(np["metadata"]["namespace"], "ai-guard-airgap");
+        assert_eq!(
+            np["spec"]["ingress"][0]["from"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
+            "ai-guard-airgap"
+        );
+        assert_eq!(
+            np["spec"]["egress"][0]["to"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
+            "ai-guard-airgap"
+        );
+        assert_eq!(
+            np["spec"]["egress"][1]["to"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"],
+            "ovpt-aifm-airgap"
+        );
+        let serialized = np.to_string();
+        assert!(!serialized.contains("\"kubernetes.io/metadata.name\":\"ovpt-aifm\""));
+        assert!(!serialized.contains("\"kubernetes.io/metadata.name\":\"ai-guard\""));
     }
 }

@@ -1,0 +1,7 @@
+# OPUS-028: Traefik worker PodCIDRs (QA).
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: "--trusted-forwarder"
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: "10.120.0.0/24,10.120.2.0/24,10.120.4.0/24"
