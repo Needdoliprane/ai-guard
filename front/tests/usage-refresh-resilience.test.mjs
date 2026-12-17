@@ -66,10 +66,13 @@ function mountUsageView(initialProps, locale = "fr") {
     }
     return slots[k].fn;
   }
-  function useMemo(fn) {
+  function useMemo(fn, deps) {
     const k = cursorIdx++;
-    slots[k] = fn();
-    return slots[k];
+    const prev = slots[k];
+    if (!prev || !deps || depsChanged(prev.deps, deps)) {
+      slots[k] = { value: fn(), deps };
+    }
+    return slots[k].value;
   }
   function depsChanged(prev, next) {
     if (!prev || !next || prev.length !== next.length) return true;
@@ -287,8 +290,11 @@ test("RES-012: recognized timeouts (TimeoutError, 408, 504) retain last nonempty
         assert.equal(initial.allocReadAt, "2026-03-29T04:30:10Z");
         assert.equal(initial.quotaReadAt, "2026-03-29T04:30:01Z");
 
-        // Refresh fails with recognized timeout
+        // Refresh fails with recognized timeout (and an unchanged re-render must not repeat the read)
+        mounted.render();
+        assert.equal(requests.length, 1, "render alone must not repeat the read");
         mounted.render({ refreshSignal: 1 });
+        assert.equal(requests.length, 2, "an explicit refresh must start one allocation read");
         requests.at(-1).reject(makeTimeout());
         await setImmediate();
         const stale = observe(mounted.render());

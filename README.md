@@ -28,15 +28,26 @@ The decision total uses telemetry for the selected period or a complete activity
 <summary>Reading the charts and counts</summary>
 
 - In the Activity Log, changing the period clears the chart until the selected period loads.
+- If an older page is unavailable, the Activity Log reports the error and keeps your position. Choose **Load older** to retry.
+- Beyond 1,000 events, **Load older** moves the window back and pauses live updates. If new arrivals have already displaced rows, the older page opens a separate window. **Return to newest** reloads the start of the Activity Log.
+- Refreshing the Activity Log starts a new list. A late reply to **Load older** can no longer change its rows or the position of the next page.
 - If the activity chart is unavailable, choose **Retry** to reload that period without reloading the event list. The button keeps focus while loading. When the chart returns, it receives focus if you stayed on the button.
+- If the Activity Log list is unavailable, choose **Retry**. The empty selection message appears only after a successful read.
 - The Activity Log bars include events with no recorded outcome under “Unspecified”.
+- The Activity Log counts matching rows among the events already loaded. Choose **Load older** even when a filter currently matches no rows. CSV and Markdown include the matching rows in table order.
+- If a workspace filter has no matches after a refresh, choose **All** to clear that filter. The search text and decision filter stay in place.
 - If the list in **Quotas & Usage** fails to load, choose **Retry**. An empty list means the read succeeded.
+- If a quota or allocation read fails without a message, the view shows **Unavailable** and offers **Retry**.
+- The quota and the allocation page each display their own last confirmed read time, even when the page is empty.
+- Retrying a failed read while a quota or allocation reload is already running ignores the duplicate click and leaves the ongoing read running.
 - When a refresh times out, the last nonempty page keeps its read time and shows a warning if the quota was read or also timed out. A different quota error clears the rows. Choose **Retry** to update the page. Leaving this view clears the rows.
 - Choose 1, 10, 25 or 50 allocations per page. Changing the size returns to the first page. Reopening this view reloads the last page you reached in this context.
 - Durations retain fractional seconds. Small reservations use MiB or bytes. Positive allocations under 0.1 GiB·s display as “< 0.1 GiB·s”.
 - Quota gauges show tenths of a percent. A dash means the maximum is zero. A positive ratio below 0.1% appears as “< 0.1%”.
 - Day labels such as “yesterday” match the local date in the tooltip.
 - Resource counts follow the selected language, including “1 session” and “1 agent”.
+- The local Activity Log breakdown counts up to 25 of the newest matching rows, including unspecified decisions. CSV and Markdown include all matching rows already loaded.
+- The Markdown report names the active workspace, decision and search filters in the selected language. Decision labels match the exported rows.
 - Each latency point represents a measurement, including zero. A gap means there was no measurement in that interval.
 </details>
 

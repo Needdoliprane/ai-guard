@@ -5,6 +5,7 @@ import { HumanSuperseded } from "../human-api.ts";
 import type { HumanContext, HumanEvent } from "../human-model.ts";
 import { can } from "../access-model.ts";
 import type { JournalTrends, TrendWindow } from "../journal-trends-model.ts";
+import { JOURNAL_MAX_EVENTS } from "../journal-store.ts";
 import {
   humanEventKind,
   humanEventSource,
@@ -61,18 +62,25 @@ export function JournalView({
 }) {
   const { t, locale } = useI18n();
   const toast = useToast();
+  const readingList = useRef(false);
+  const retryList = useRef<HTMLButtonElement>(null);
+  const newestButton = useRef<HTMLButtonElement>(null);
+  const journal = useRef<HTMLDivElement>(null);
   const canStream = can(context, "events_stream");
   const canTrends = can(context, "journal_trends_read");
 
-  const [events, setEvents] = useState<HumanEvent[]>([]);
+  const [{ events, history }, setList] = useState({ events: [] as HumanEvent[], history: false, trimmed: false });
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const olderButton = useRef<HTMLButtonElement>(null);
+  const shownCount = useRef<HTMLSpanElement>(null);
   const [liveStatus, setLiveStatus] = useState<"connecting" | "live" | "retrying" | "off">("off");
   const [search, setSearch] = useState("");
   const [decisionFilter, setDecisionFilter] = useState<"all" | "allow" | "deny" | "review" | "none">("all");
   const [workspaceFilter, setWorkspaceFilter] = useState<string>("all");
+  const allWorkspaces = useRef<HTMLButtonElement>(null);
   const [selectedEvent, setSelectedEvent] = useState<{ event: HumanEvent; index: number } | null>(null);
 
   const [trendWindow, setTrendWindow] = useState<TrendWindow>("1h");
@@ -83,6 +91,7 @@ export function JournalView({
   const trendRegionRef = useRef<HTMLDivElement>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const olderPending = useRef(false);
   const streamAbortRef = useRef<AbortController | null>(null);
   const trendAbortRef = useRef<AbortController | null>(null);
 
@@ -116,15 +125,21 @@ export function JournalView({
   const openJournal = useCallback(async () => {
     abortRef.current?.abort();
     streamAbortRef.current?.abort();
+    setLiveStatus("off");
     const controller = new AbortController();
     abortRef.current = controller;
+    olderPending.current = false;
+    setLoadingOlder(false);
     setLoading(true);
-    setError(null);
+    readingList.current = true;
 
     try {
       const page = await api.recentEvents({ view: "metadata", limit: 100 }, controller.signal);
       if (controller.signal.aborted) return;
-      setEvents(page.items);
+      const button = retryList.current;
+      if (button && button.ownerDocument.activeElement === button) journal.current?.focus();
+      setError(null);
+      setList({ events: page.items, history: false, trimmed: false });
       setNextCursor(page.next_cursor);
       setLoading(false);
 
@@ -136,16 +151,19 @@ export function JournalView({
             { view: "metadata", cursor: page.live_cursor, limit: 100 },
             streamCtrl.signal,
             (batch) => {
-              if (batch.items.length === 0) return;
-              setEvents((prev) => {
-                const seen = new Set(prev.map((e) => e.metadata.id));
+              if (streamCtrl.signal.aborted || batch.items.length === 0) return;
+              setList((prev) => {
+                if (prev.history) return prev;
+                const seen = new Set(prev.events.map((e) => e.metadata.id));
                 const fresh = batch.items.filter((e) => !seen.has(e.metadata.id));
                 if (fresh.length === 0) return prev;
-                return [...fresh.reverse(), ...prev].slice(0, 1000);
+                const rows = [...fresh.reverse(), ...prev.events];
+                return { events: rows.slice(0, JOURNAL_MAX_EVENTS), history: false,
+                  trimmed: prev.trimmed || rows.length > JOURNAL_MAX_EVENTS };
               });
             },
             (status) => {
-              setLiveStatus(status === "closed" ? "off" : status);
+              if (!streamCtrl.signal.aborted) setLiveStatus(status === "closed" ? "off" : status);
             },
           )
           .catch(() => {
@@ -155,12 +173,18 @@ export function JournalView({
     } catch (err) {
       if (!controller.signal.aborted && !(err instanceof HumanSuperseded)) {
         // Retire displayed events, details, and stream state immediately on refusal or outage.
-        setEvents([]);
+        setList({ events: [], history: false, trimmed: false });
         setNextCursor(null);
         setSelectedEvent(null);
         setLiveStatus("off");
-        setError(err instanceof Error ? err.message : t("unavailable"));
+        setError((err instanceof Error && err.message.trim()) || t("unavailable"));
         setLoading(false);
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        readingList.current = false;
+        const button = newestButton.current;
+        if (button && button.ownerDocument.activeElement === button) journal.current?.focus();
       }
     }
   }, [api, canStream, t]);
@@ -176,22 +200,42 @@ export function JournalView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [context.id, refreshSignal]);
 
+  useEffect(() => {
+    if (!history) return;
+    streamAbortRef.current?.abort();
+    setLiveStatus("off");
+  }, [history]);
+
   const loadOlder = async () => {
-    if (!nextCursor || loadingOlder) return;
+    const signal = abortRef.current?.signal;
+    if (!signal || signal.aborted || !nextCursor || olderPending.current) return;
+    olderPending.current = true;
     setLoadingOlder(true);
     try {
-      const page = await api.recentEvents({ view: "metadata", cursor: nextCursor, limit: 100 });
-      setEvents((prev) => {
-        const seen = new Set(prev.map((e) => e.metadata.id));
-        return [...prev, ...page.items.filter((e) => !seen.has(e.metadata.id))].slice(0, 1000);
+      const page = await api.recentEvents({ view: "metadata", cursor: nextCursor, limit: 100 }, signal);
+      if (signal.aborted) return;
+      setList((prev) => {
+        const seen = new Set(prev.events.map((e) => e.metadata.id));
+        const older = page.items.filter((e) => !seen.has(e.metadata.id));
+        if (!older.length) return prev;
+        // A live update may have evicted rows between the displayed tail and this cursor.
+        if (prev.trimmed) return { events: older, history: true, trimmed: false };
+        const rows = [...prev.events, ...older];
+        return { events: rows.slice(-JOURNAL_MAX_EVENTS),
+          history: prev.history || rows.length > JOURNAL_MAX_EVENTS, trimmed: false };
       });
+      const button = olderButton.current;
+      if (!page.next_cursor && button && button.ownerDocument.activeElement === button) shownCount.current?.focus();
       setNextCursor(page.next_cursor);
     } catch (err) {
-      if (!(err instanceof HumanSuperseded)) {
-        toast.error(err instanceof Error ? err.message : t("unavailable"));
+      if (!signal.aborted && !(err instanceof HumanSuperseded)) {
+        toast.error((err instanceof Error && err.message.trim()) || t("unavailable"));
       }
     } finally {
-      setLoadingOlder(false);
+      if (!signal.aborted) {
+        olderPending.current = false;
+        setLoadingOlder(false);
+      }
     }
   };
 
@@ -199,6 +243,9 @@ export function JournalView({
     () => collectDataWorkspaceOptions(events.map((e) => e.metadata), locale),
     [events, locale],
   );
+
+  const missingWorkspace = !loading && !error && workspaceFilter !== "all" &&
+    !workspaceOptions.some((option) => option.id === workspaceFilter);
 
   const filtered = useMemo(() => {
     const term = search.trim().toLowerCase();
@@ -217,6 +264,8 @@ export function JournalView({
       return hay.includes(term);
     });
   }, [decisionFilter, events, locale, search, workspaceFilter]);
+
+  const recentMatches = filtered.slice(0, 25);
 
   const trendPoints = useMemo<ActivityLatencyPoint[]>(() => {
     if (!trends) return [];
@@ -250,6 +299,7 @@ export function JournalView({
     toast.success(locale === "fr" ? "Export CSV propre téléchargé." : "Clean CSV export downloaded.");
   };
 
+  const workspaceCaption = locale === "fr" ? "Espace" : "Workspace";
   const handleExportMarkdown = () => {
     const dateStamp = new Date().toISOString().slice(0, 10);
     const activeWorkspaceLabel =
@@ -257,9 +307,9 @@ export function JournalView({
         ? workspaceOptions.find((opt) => opt.id === workspaceFilter)?.label ?? ""
         : "";
     const filterParts = [
-      activeWorkspaceLabel ? `workspace: ${activeWorkspaceLabel}` : "",
-      decisionFilter !== "all" ? `${t("decisionLabel")}: ${decisionFilter}` : "",
-      search.trim() ? `recherche: ${search.trim()}` : "",
+      activeWorkspaceLabel ? `${workspaceCaption}: ${activeWorkspaceLabel}` : "",
+      decisionFilter !== "all" ? `${t("decisionLabel")}: ${decisionText(decisionFilter === "none" ? null : decisionFilter)}` : "",
+      search.trim() ? `${locale === "fr" ? "Recherche" : "Search"}: ${search.trim()}` : "",
     ].filter(Boolean);
     const md = formatAuditEventsMarkdown(filtered, {
       locale,
@@ -284,7 +334,7 @@ export function JournalView({
     p === "observed" ? t("observed") : p === "declared" ? t("declared") : t("inferred");
 
   return (
-    <div className="space-y-6" data-testid="journal-view">
+    <div ref={journal} tabIndex={-1} role="region" aria-label={t("journalTitle")} className="space-y-6" data-testid="journal-view">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <div className="flex flex-wrap items-center gap-2.5">
@@ -350,13 +400,15 @@ export function JournalView({
         </DropdownMenu.Root>
       </div>
 
-      {!loading && error ? (
+      {error ? (
         <div
-          role="alert"
+          role={loading ? "status" : "alert"}
           className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--rose-border)] bg-[var(--rose-bg)] px-5 py-4 text-sm text-[var(--rose-ink)]"
         >
-          <span>{error}</span>
-          <Button variant="secondary" size="sm" onClick={() => void openJournal()}>
+          <span>{loading ? t("loading") : error}</span>
+          <Button ref={retryList} variant="secondary" size="sm" loading={loading} onClick={() => {
+            if (!readingList.current) void openJournal();
+          }}>
             {t("retry")}
           </Button>
         </div>
@@ -470,19 +522,40 @@ export function JournalView({
         </div>
       </div>
 
-      {workspaceOptions.length > 0 ? (
+      {!loading && !error && recentMatches.length > 0 && (
+        <div className="flex flex-wrap items-center gap-3 text-sm">
+          <p>{locale === "fr" ? "Répartition des dernières lignes affichées" : "Latest matching rows"} ({recentMatches.length})</p>
+          <dl className="flex flex-wrap gap-3">
+            {(["allow", "deny", "review", null] as const).map((outcome) => (
+              <div key={outcome ?? "none"} className="flex items-center gap-1">
+                <dt>{decisionText(outcome)}</dt>
+                <dd className="font-semibold tabular-nums" data-testid={"journal-count-" + (outcome ?? "none")}>
+                  {recentMatches.filter((event) => event.metadata.decision === outcome).length}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+      )}
+
+      {workspaceOptions.length > 0 || missingWorkspace ? (
         <div
           className="flex flex-wrap items-center gap-1.5"
           data-testid="journal-workspace-filter-bar"
         >
           <span className="text-xs font-medium text-[var(--ink-secondary)]">
-            {locale === "fr" ? "Workspace :" : "Workspace:"}
+            {workspaceCaption}{locale === "fr" ? " :" : ":"}
           </span>
           <button
             type="button"
             aria-pressed={workspaceFilter === "all"}
             data-testid="journal-ws-filter-all"
-            onClick={() => setWorkspaceFilter("all")}
+            ref={allWorkspaces}
+            onClick={() => {
+              const button = allWorkspaces.current;
+              if (!workspaceOptions.length && button && button.ownerDocument.activeElement === button) shownCount.current?.focus();
+              setWorkspaceFilter("all");
+            }}
             className={cn(
               "min-h-7 rounded-full border px-3 py-1 text-xs font-medium cursor-pointer transition-colors tabular-nums",
               workspaceFilter === "all"
@@ -492,6 +565,11 @@ export function JournalView({
           >
             {locale === "fr" ? `Tous (${events.length})` : `All (${events.length})`}
           </button>
+          {missingWorkspace && (
+            <span role="status" className="text-xs text-[var(--ink-secondary)]">
+              {locale === "fr" ? "Aucune ligne chargée pour cet espace." : "No loaded rows for this workspace."}
+            </span>
+          )}
           {workspaceOptions.map((opt) => (
             <button
               key={opt.id}
@@ -513,10 +591,16 @@ export function JournalView({
       ) : null}
 
       {/* Events Table */}
-      {loading ? (
+      {error ? null : loading ? (
         <TableSkeleton rows={5} />
       ) : filtered.length === 0 ? (
-        <EmptyState icon={<FileText className="h-6 w-6" />} title={t("noEventsTitle")} description={t("noEventsDesc")} />
+        <EmptyState
+          icon={<FileText className="h-6 w-6" />}
+          title={t("noEventsTitle")}
+          description={nextCursor
+            ? locale === "fr" ? "Chargez les événements plus anciens pour poursuivre la recherche." : "Load older events to continue searching."
+            : t("noEventsDesc")}
+        />
       ) : (
         <Card className="overflow-hidden">
           <div className="ag-table-wrap" tabIndex={0} role="region" aria-label={t("journalTitle")}>
@@ -590,20 +674,33 @@ export function JournalView({
               </tbody>
             </table>
           </div>
-          {nextCursor ? (
-            <div className="border-t border-[var(--border)] px-5 py-3 flex justify-center">
-              <Button
-                variant="secondary"
-                size="sm"
-                loading={loadingOlder}
-                data-testid="journal-load-older"
-                onClick={() => void loadOlder()}
-              >
-                {t("loadOlder")}
-              </Button>
-            </div>
-          ) : null}
         </Card>
+      )}
+
+      {history && (
+        <div className="flex flex-wrap items-center gap-3">
+          <span role="status">
+            {locale === "fr" ? "Historique" : "History"}
+            {canStream && (locale === "fr" ? " · Direct suspendu" : " · Live updates paused")}
+          </span>
+          <Button ref={newestButton} variant="secondary" size="sm" loading={loading} data-testid="journal-newest"
+            onClick={() => { if (!readingList.current) void openJournal(); }}>
+            {locale === "fr" ? "Revenir aux plus récents" : "Return to newest"}
+          </Button>
+        </div>
+      )}
+      {!loading && !error && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <span ref={shownCount} tabIndex={-1} className="text-sm" data-testid="journal-shown-count">
+            {locale === "fr" ? "Lignes affichées / chargées" : "Rows shown / loaded"} {filtered.length} / {events.length}
+          </span>
+          {nextCursor ? (
+            <Button ref={olderButton} variant="secondary" size="sm" loading={loadingOlder}
+              data-testid="journal-load-older" onClick={() => void loadOlder()}>
+              {t("loadOlder")}
+            </Button>
+          ) : null}
+        </div>
       )}
 
       {/* Structured Inspection Drawer (Who / What / Decision / Reason + Collapsed Crypto Proof) */}
