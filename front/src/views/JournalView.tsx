@@ -69,6 +69,8 @@ export function JournalView({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const olderButton = useRef<HTMLButtonElement>(null);
+  const shownCount = useRef<HTMLSpanElement>(null);
   const [liveStatus, setLiveStatus] = useState<"connecting" | "live" | "retrying" | "off">("off");
   const [search, setSearch] = useState("");
   const [decisionFilter, setDecisionFilter] = useState<"all" | "allow" | "deny" | "review" | "none">("all");
@@ -185,6 +187,8 @@ export function JournalView({
         const seen = new Set(prev.map((e) => e.metadata.id));
         return [...prev, ...page.items.filter((e) => !seen.has(e.metadata.id))].slice(0, 1000);
       });
+      const button = olderButton.current;
+      if (!page.next_cursor && button && button.ownerDocument.activeElement === button) shownCount.current?.focus();
       setNextCursor(page.next_cursor);
     } catch (err) {
       if (!(err instanceof HumanSuperseded)) {
@@ -516,7 +520,13 @@ export function JournalView({
       {loading ? (
         <TableSkeleton rows={5} />
       ) : filtered.length === 0 ? (
-        <EmptyState icon={<FileText className="h-6 w-6" />} title={t("noEventsTitle")} description={t("noEventsDesc")} />
+        <EmptyState
+          icon={<FileText className="h-6 w-6" />}
+          title={t("noEventsTitle")}
+          description={nextCursor
+            ? locale === "fr" ? "Chargez les événements plus anciens pour poursuivre la recherche." : "Load older events to continue searching."
+            : t("noEventsDesc")}
+        />
       ) : (
         <Card className="overflow-hidden">
           <div className="ag-table-wrap" tabIndex={0} role="region" aria-label={t("journalTitle")}>
@@ -590,20 +600,21 @@ export function JournalView({
               </tbody>
             </table>
           </div>
-          {nextCursor ? (
-            <div className="border-t border-[var(--border)] px-5 py-3 flex justify-center">
-              <Button
-                variant="secondary"
-                size="sm"
-                loading={loadingOlder}
-                data-testid="journal-load-older"
-                onClick={() => void loadOlder()}
-              >
-                {t("loadOlder")}
-              </Button>
-            </div>
-          ) : null}
         </Card>
+      )}
+
+      {!loading && !error && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <span ref={shownCount} tabIndex={-1} className="text-sm" data-testid="journal-shown-count">
+            {locale === "fr" ? "Lignes affichées / chargées" : "Rows shown / loaded"} {filtered.length} / {events.length}
+          </span>
+          {nextCursor ? (
+            <Button ref={olderButton} variant="secondary" size="sm" loading={loadingOlder}
+              data-testid="journal-load-older" onClick={() => void loadOlder()}>
+              {t("loadOlder")}
+            </Button>
+          ) : null}
+        </div>
       )}
 
       {/* Structured Inspection Drawer (Who / What / Decision / Reason + Collapsed Crypto Proof) */}

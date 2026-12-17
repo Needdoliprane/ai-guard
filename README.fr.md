@@ -30,6 +30,7 @@ Le total des décisions utilise la télémétrie de la période choisie ou le jo
 - Dans le Journal d’activité, le graphique attend les données de la période choisie.
 - Si le graphique du Journal indique « Indisponible », choisissez **Réessayer** pour relire la période sans recharger la liste des événements. Le bouton conserve le focus pendant la lecture. En cas de succès, le focus passe au graphique si vous ne l’avez pas déplacé.
 - Les barres du Journal incluent les événements sans décision dans « Sans avis ».
+- Le Journal indique combien de lignes chargées correspondent aux filtres. Vous pouvez choisir **Charger plus ancien** même sans résultat. Les exports CSV et Markdown suivent l’ordre des lignes affichées.
 - Si le chargement des allocations échoue dans **Quotas & consommation**, choisissez **Réessayer**. Une liste vide signifie que la lecture a réussi.
 - Si la relecture des allocations dépasse le délai, la dernière page non vide réapparaît avec sa date et un avertissement, sauf si le quota a échoué pour une autre raison. Choisissez **Réessayer** pour actualiser la page. Quitter la vue efface les lignes.
 - Choisissez 1, 10, 25 ou 50 allocations par page. Changer la taille ramène à la première page. En rouvrant la vue, vous retrouvez la dernière page lue dans ce contexte.

@@ -30,6 +30,7 @@ The decision total uses telemetry for the selected period or a complete activity
 - In the Activity Log, changing the period clears the chart until the selected period loads.
 - If the activity chart is unavailable, choose **Retry** to reload that period without reloading the event list. The button keeps focus while loading. When the chart returns, it receives focus if you stayed on the button.
 - The Activity Log bars include events with no recorded outcome under “Unspecified”.
+- The Activity Log counts matching rows among the events already loaded. Choose **Load older** even when a filter currently matches no rows. CSV and Markdown include the matching rows in table order.
 - If the list in **Quotas & Usage** fails to load, choose **Retry**. An empty list means the read succeeded.
 - When a refresh times out, the last nonempty page keeps its read time and shows a warning if the quota was read or also timed out. A different quota error clears the rows. Choose **Retry** to update the page. Leaving this view clears the rows.
 - Choose 1, 10, 25 or 50 allocations per page. Changing the size returns to the first page. Reopening this view reloads the last page you reached in this context.
