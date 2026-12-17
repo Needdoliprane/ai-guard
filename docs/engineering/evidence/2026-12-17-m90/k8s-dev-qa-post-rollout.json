@@ -1,0 +1,163 @@
+{
+  "schema_version": "m90.k8s.post_rollout.v1",
+  "timestamp_utc": "2026-12-17T12:56:30Z",
+  "mandate": "Mandat Actif 90 — Reprise Campagne Continuité OVPT (CONT-013..030, CONT-032..035)",
+  "campaign_source": "/Volumes/Home/MacStudioData/tmp/astra-63-barbare-audit/continuite-20261216/ (read-only; SHA256SUMS OK; .patch only, zero wt-* merge)",
+  "main_sha": "f2c7fe04b021b800b8e01866adb2da2c32173f66",
+  "dev_sha": "11462fa423b52a3c53692cae843a6077c775e384",
+  "pr_dev": 45,
+  "pr_main": 46,
+  "pr45_head_sha": "429c84e776f22ca973b61061ee22e296b18b79c7",
+  "diff_scope": {
+    "files_changed": 18,
+    "insertions": 961,
+    "deletions": 55,
+    "rust_files_changed": 0,
+    "cargo_files_changed": 0,
+    "workflow_files_changed": 0,
+    "astra_009_010_touched": false,
+    "ci_runs_on_invariants_preserved": "8/8"
+  },
+  "ci_runs": {
+    "pr45_ci": {
+      "id": 50030546620,
+      "attempt": 2,
+      "jobs": "9/9",
+      "conclusion": "success",
+      "note": "rust-sqlite-only-test passed on rerun after pre-existing NAS runner CPU contention (3 activity_channel::tests declared_losses=1 + cold_cancel_route_survives_invalid_sibling_without_opening_full_writer; all 4 confirmed 4/4 PASS locally under --no-default-features in 1.74s)"
+    },
+    "dev_build_context": { "id": 50042311630, "conclusion": "success" },
+    "main_build_context": { "id": 50042465799, "conclusion": "success" },
+    "main_publish_oci": {
+      "id": 50042465843,
+      "attempt": 2,
+      "jobs": "10/10",
+      "conclusion": "success",
+      "verified_before_tag": true,
+      "cve_gate": "pass",
+      "scout_gate": "pass",
+      "note": "ci-gate / rust-integration-tests (0) passed in 4m08s on rerun after transient NAS latency spike (3 wave2_policy_tools 503 timeouts at 13.5-14.7s on attempt 1; already green on PR #45 50030546620 with 0 Rust diff)"
+    },
+    "cancelled_duplicate_ci_runs": [50042311634, 50042427613, 50042465823]
+  },
+  "local_verification": {
+    "front_npm_test": { "pass": 501, "fail": 0, "skipped_preexisting_wire": 7, "total": 508 },
+    "targeted_cont_res_unit_suite": "19/19 PASS (0 skip, 1.06s)",
+    "mutation_probes_killed": "4/4 (CONT-028, CONT-032, CONT-034, CONT-035, all rc=1)",
+    "front_build_and_typecheck_e2e": "PASS",
+    "rust_fmt_and_clippy_all_targets": "PASS (0 warnings)",
+    "rust_targeted_tests": { "pass": 34, "fail": 0, "ignored_preexisting": 1 },
+    "rust_sqlite_only_4_flake_recheck": "4/4 PASS (1.74s)",
+    "live_playwright_e2e_unique": {
+      "pass": 23,
+      "fail": 0,
+      "skip_global": 0,
+      "breakdown": "21/21 npm run test:e2e:live + 1/1 e2e/20-m90-continuite-journal-and-usage-live.spec.ts (50.4s, 0 whitelisted 503) + 1/1 e2e/03 GuardPort via run-approvals-ci-e2e.sh (9.6s)"
+    },
+    "visual_screenshots_inspected": 7
+  },
+  "oci_image": {
+    "tag": "sha-f2c7fe04b021",
+    "index_digest": "sha256:e4d949de184e46673f467d8ace9a346b7488de58206157b0968593e13fc58757",
+    "amd64_manifest_digest": "sha256:7e6cd14fe10660d3ec6a80aa22b2e021d286c1a51e731660c2dba4de59fbf8c9",
+    "attestation_digest": "sha256:a6f3b50b6544893df5e41aecb21de9b065ed871a8a0bed38d1a925b480da8a24",
+    "config_image_id": "sha256:5054294d7cb3261415d312d9411d5c00aaa6a89de7c9b8157c4441e5416222ff",
+    "attestations": ["SLSA v1", "SPDX-2.3"],
+    "sbom_spdx_packages": 81,
+    "docker_scout": {
+      "pre_publish_local": { "result": "0C 0H 0M 0L", "packages": 112 },
+      "pre_replication_ghcr": { "result": "0C 0H 0M 0L", "packages": 80 },
+      "post_push_dockerhub": { "result": "0C 0H 0M 0L", "packages": 80 }
+    },
+    "registries_parity": {
+      "ghcr": "ghcr.io/needdoliprane/ai-guard-control:sha-f2c7fe04b021@sha256:e4d949de184e46673f467d8ace9a346b7488de58206157b0968593e13fc58757",
+      "dockerhub": "docker.io/dolicorp/ai-guard-control:sha-f2c7fe04b021@sha256:e4d949de184e46673f467d8ace9a346b7488de58206157b0968593e13fc58757",
+      "harbor_dev": "registry.k8s.home.arpa/dev/ai-guard-control:sha-f2c7fe04b021@sha256:e4d949de184e46673f467d8ace9a346b7488de58206157b0968593e13fc58757",
+      "exact_index_match": true,
+      "rebuilds": 0
+    },
+    "served_assets_linux_amd64": ["assets/index-BKOhbC-w.js", "assets/index-rW2Lb9Uz.css"]
+  },
+  "clusters": {
+    "total_pods_parity": "19/19 running, 0 restarts, 0 digest mismatches across DEV & QA (Stack 1 + Stack 2)",
+    "dev": {
+      "ai_guard": {
+        "pods_ready": "4/4",
+        "restarts": 0,
+        "digest_mismatches": 0,
+        "all_image_id_digest": "sha256:e4d949de184e46673f467d8ace9a346b7488de58206157b0968593e13fc58757",
+        "rollout_method": "kubectl set image (all containers + initContainers; preserves live emptyDir data and wire-k8s mounts)",
+        "served_assets": ["assets/index-BKOhbC-w.js", "assets/index-rW2Lb9Uz.css"],
+        "bundle_markers": { "journal-shown-count": true, "journal-newest": true, "quota-read-at": true },
+        "build_revision": "f2c7fe04b021b800b8e01866adb2da2c32173f66",
+        "api_status_http": 200,
+        "unauth_egress_summary_http": 401,
+        "ws_proxy_oidc_status_http": 404,
+        "ws_proxy_workspace_unauth_http": 401,
+        "interconnect_require_worker_v2": "PASS (14/14)",
+        "live_pods_ndjson": { "lines": 111, "invalid": 0, "missing_ovpt_keys": 0 },
+        "victoria_logs_ns_ai_guard": { "lines": 3000, "json_pct": 100.0, "ts_pct": 100.0, "lvl_pct": 100.0, "svc_pct": 100.0, "req_id_pct": 99.7, "invalid": 0, "leaks": 0 }
+      },
+      "ai_guard_airgap": {
+        "pods_ready": "3/3",
+        "restarts": 0,
+        "digest_mismatches": 0,
+        "all_image_id_digest": "sha256:e4d949de184e46673f467d8ace9a346b7488de58206157b0968593e13fc58757",
+        "rollout_method": "kubectl apply -k overlays/homelab-dev-airgap (image-only diff)",
+        "served_assets": ["assets/index-BKOhbC-w.js", "assets/index-rW2Lb9Uz.css"],
+        "bundle_markers": { "journal-shown-count": true, "journal-newest": true, "quota-read-at": true },
+        "build_revision": "f2c7fe04b021b800b8e01866adb2da2c32173f66",
+        "api_status_http": 200,
+        "unauth_egress_summary_http": 401,
+        "ws_proxy_oidc_status_http": 404,
+        "ws_proxy_workspace_unauth_http": 401,
+        "live_pods_ndjson": { "lines": 104, "invalid": 0, "missing_ovpt_keys": 0 }
+      },
+      "zero_secret_live_audit": "0 detector matches across 17947 sampled lines",
+      "external_note": "cluster-wide verify-k8s-logs flagged 5 invalid lines solely in ns=ovpt-aifm (outside ai-guard)"
+    },
+    "qa": {
+      "ai_guard": {
+        "pods_ready": "7/7",
+        "restarts": 0,
+        "digest_mismatches": 0,
+        "all_image_id_digest": "sha256:e4d949de184e46673f467d8ace9a346b7488de58206157b0968593e13fc58757",
+        "rollout_method": "kubectl set image (all containers + initContainers; preserves live emptyDir data and wire-k8s mounts)",
+        "served_assets": ["assets/index-BKOhbC-w.js", "assets/index-rW2Lb9Uz.css"],
+        "bundle_markers": { "journal-shown-count": true, "journal-newest": true, "quota-read-at": true },
+        "build_revision": "f2c7fe04b021b800b8e01866adb2da2c32173f66",
+        "api_status_http": 200,
+        "unauth_egress_summary_http": 401,
+        "ws_proxy_oidc_status_http": 404,
+        "ws_proxy_workspace_unauth_http": 401,
+        "interconnect_require_worker_v2": "PASS (14/14)",
+        "ha_audit_only": { "pass": 24, "exempt": 5, "gap": 0, "total": 29 },
+        "live_pods_ndjson": { "lines": 78, "invalid": 0, "missing_ovpt_keys": 0 },
+        "victoria_logs_ns_ai_guard": { "lines": 3000, "json_pct": 100.0, "ts_pct": 100.0, "lvl_pct": 100.0, "svc_pct": 100.0, "req_id_pct": 99.7, "invalid": 0, "leaks": 0 }
+      },
+      "ai_guard_airgap": {
+        "pods_ready": "5/5",
+        "restarts": 0,
+        "digest_mismatches": 0,
+        "all_image_id_digest": "sha256:e4d949de184e46673f467d8ace9a346b7488de58206157b0968593e13fc58757",
+        "rollout_method": "kubectl apply -k overlays/homelab-qa-airgap (image-only diff)",
+        "served_assets": ["assets/index-BKOhbC-w.js", "assets/index-rW2Lb9Uz.css"],
+        "bundle_markers": { "journal-shown-count": true, "journal-newest": true, "quota-read-at": true },
+        "build_revision": "f2c7fe04b021b800b8e01866adb2da2c32173f66",
+        "api_status_http": 200,
+        "unauth_egress_summary_http": 401,
+        "ws_proxy_oidc_status_http": 404,
+        "ws_proxy_workspace_unauth_http": 401,
+        "live_pods_ndjson": { "lines": 79, "invalid": 0, "missing_ovpt_keys": 0 }
+      },
+      "zero_secret_live_audit": "0 detector matches across 20159 sampled lines",
+      "external_note": "cluster-wide verify-k8s-logs flagged 5 invalid lines solely in ns=ovpt-aifm (outside ai-guard)"
+    }
+  },
+  "product_acceptance_pending_maintainer": [
+    "CONT-030: beyond 1,000 rows (JOURNAL_MAX_EVENTS), Load older shifts the window backward and explicitly pauses live SSE updates (indicator + Return to newest button) rather than dropping older rows or growing memory unboundedly."
+  ],
+  "git_tag_v1_created": false,
+  "verdict": "PASS",
+  "secrets_leaked": 0
+}
