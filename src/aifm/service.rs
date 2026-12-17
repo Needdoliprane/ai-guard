@@ -221,6 +221,27 @@ impl WebEgressMediatorConfigV1 {
     }
 }
 
+/// Extract the Kubernetes namespace from an internal cluster-local DNS host
+/// (`<service>.<namespace>.svc` or `<service>.<namespace>.svc.cluster.local`).
+fn kubernetes_service_namespace(host: &str) -> Option<&str> {
+    let trimmed = host.trim_end_matches('.');
+    let prefix = trimmed
+        .strip_suffix(".svc.cluster.local")
+        .or_else(|| trimmed.strip_suffix(".svc"))?;
+    let (svc, ns) = prefix.split_once('.')?;
+    if ns.contains('.') || svc.is_empty() || ns.is_empty() || ns.len() > 63 {
+        return None;
+    }
+    let valid_label = |label: &str| {
+        !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    (valid_label(svc) && valid_label(ns)).then_some(ns)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AifmServerEgressPolicyV1 {
@@ -927,6 +948,14 @@ impl AifmService {
                 .map_err(|err| anyhow::anyhow!("open AIFM durable warm-pool registry: {err}"))?;
             service.attach_warm_pool(Arc::new(mgr))?;
         }
+        let peer_gateway_namespace = config.kubernetes.authority.namespace().to_owned();
+        let peer_aifm_namespace = config
+            .egress_policy
+            .c12_control_endpoint
+            .as_ref()
+            .and_then(|ep| kubernetes_service_namespace(&ep.host))
+            .unwrap_or("ovpt-aifm")
+            .to_owned();
         service.attach_egress_policy(config.egress_policy)?;
         if let Some(pw_cfg) = config.persistent_workspaces {
             let pw_backend: Arc<dyn PersistentWorkspaceBackend> = match pw_cfg {
@@ -975,7 +1004,8 @@ impl AifmService {
                         runtime_class_name,
                         mtls_secret_name,
                     )
-                    .with_ui_proxy_origin(config.ui_proxy_origin.clone()),
+                    .with_ui_proxy_origin(config.ui_proxy_origin.clone())
+                    .with_peer_namespaces(peer_gateway_namespace, peer_aifm_namespace),
                 ),
             };
             service.attach_persistent_workspace_backend(pw_backend)?;

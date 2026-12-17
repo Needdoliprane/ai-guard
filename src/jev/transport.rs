@@ -28,7 +28,8 @@ fn validate_endpoint(
     local_http: bool,
     trust: &JevTrust,
 ) -> Result<reqwest::Url, JevError> {
-    if endpoint.len() > 4096 || (trust.is_explicit() && local_http) {
+    if endpoint.len() > 4096 || ((trust.is_explicit() || trust.has_client_identity()) && local_http)
+    {
         return Err(JevError::InvalidConfiguration);
     }
     let endpoint = reqwest::Url::parse(endpoint).map_err(|_| JevError::InvalidConfiguration)?;
@@ -45,7 +46,11 @@ fn validate_endpoint(
         || endpoint.query().is_some()
         || endpoint.fragment().is_some()
         || !(endpoint.scheme() == "https"
-            || (local_http && endpoint.scheme() == "http" && loopback && !trust.is_explicit()))
+            || (local_http
+                && endpoint.scheme() == "http"
+                && loopback
+                && !trust.is_explicit()
+                && !trust.has_client_identity()))
     {
         return Err(JevError::InvalidConfiguration);
     }

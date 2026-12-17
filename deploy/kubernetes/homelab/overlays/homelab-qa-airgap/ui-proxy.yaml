@@ -1,0 +1,39 @@
+# OPUS-033: dedicated persistent workspace UI proxy origin for Stack 2 QA.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: ai-guard-ui-proxy-tls
+  namespace: ai-guard-airgap
+spec:
+  dnsNames:
+    - ws-ai-guard-airgap.qa.k8s.home.arpa
+    - "*.ws.ai-guard-airgap.qa.k8s.home.arpa"
+  duration: 2160h
+  renewBefore: 720h
+  issuerRef:
+    group: cert-manager.io
+    kind: ClusterIssuer
+    name: homelab-ca
+  privateKey:
+    algorithm: ECDSA
+    rotationPolicy: Always
+    size: 256
+  secretName: ai-guard-ui-proxy-tls
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: ai-guard-ui-proxy
+  namespace: ai-guard-airgap
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - kind: Rule
+      match: Host(`ws-ai-guard-airgap.qa.k8s.home.arpa`) && PathPrefix(`/ui-proxy/workspaces/`)
+      services:
+        - name: gateway
+          port: 8787
+          scheme: http
+  tls:
+    secretName: ai-guard-ui-proxy-tls
