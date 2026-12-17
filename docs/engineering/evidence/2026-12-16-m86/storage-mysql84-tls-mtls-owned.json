@@ -1,0 +1,109 @@
+{
+  "schema_version": "m86.storage.mysql84_owned.v1",
+  "timestamp_utc": "2026-12-16T23:54:22.516088+00:00",
+  "git_sha": "e00268128",
+  "binary_path": "/tmp/target-m86-backend/release/agentsandbox",
+  "mysql_server": {
+    "image": "docker.io/library/mysql:8.4",
+    "version": "8.4.13",
+    "server_uuid": "eca67995-f9a8-11f1-b0c5-06a1c684fdef",
+    "require_secure_transport": true,
+    "runtime": "podman (podman-machine-default-root)",
+    "port": 13386
+  },
+  "tenants_prepared": {
+    "tenant-a": {
+      "database": "tenant_a_audit",
+      "auth_mode": "password",
+      "schema_version": 15,
+      "table_count": 35,
+      "initial_head_seq": 5,
+      "verify_only_rc": 0,
+      "post_gateway_verify_chain_rc": 0,
+      "post_gateway_head_seq": 7,
+      "m86_e00268128_verify_chain_rc": 0,
+      "m86_e00268128_head_seq": 9
+    },
+    "tenant-b": {
+      "database": "tenant_b_audit",
+      "auth_mode": "password_and_mtls",
+      "schema_version": 15,
+      "table_count": 35,
+      "initial_head_seq": 5,
+      "verify_only_rc": 0,
+      "post_gateway_verify_chain_rc": 0,
+      "post_gateway_head_seq": 7,
+      "m86_e00268128_verify_chain_rc": 0,
+      "m86_e00268128_head_seq": 8
+    }
+  },
+  "live_gateway_dashboard_m86": {
+    "gateway_started": true,
+    "dashboard_started": true,
+    "dashboard_serving_m86_bundle": true,
+    "dashboard_api_status": {
+      "schema_version": 1,
+      "product": "ai-guard",
+      "version": "0.0.1",
+      "component": "dashboard",
+      "build": {
+        "id": null,
+        "revision": null
+      },
+      "deployment_mode": "local_compose"
+    },
+    "unauth_human_route_http": 401,
+    "legacy_technical_route_http": 503,
+    "architectural_note_guardport": "GuardPort v1 (/v1/evaluate) requires SQLite by design (src/api/guard_v1.rs:1448); owned MySQL 8.4 stores execute owned incarnation, OIDC/local human reads, Kubernetes V2 sessions, and ACID MysqlAuditStore operations."
+  },
+  "official_rust_mysql84_suites": {
+    "owned_runtime_reopen_extend_close_epoch": {
+      "rc": 0,
+      "passed": true,
+      "duration_s": 21.0,
+      "summary": [
+        "test owned_runtime_store_reopens_extends_and_closes_its_epoch ... ok",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 20.84s"
+      ]
+    },
+    "owned_human_startup_incarnation": {
+      "rc": 0,
+      "passed": true,
+      "duration_s": 3.62,
+      "summary": [
+        "test owned_startup::owned_human_startup_opens_the_mysql_source_and_records_its_incarnation ... ok",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 3.47s"
+      ]
+    },
+    "owned_gateway_fresh_mysql_tenant": {
+      "rc": 0,
+      "passed": true,
+      "duration_s": 2.64,
+      "summary": [
+        "test gateway_config::human_sources::tests::mysql_gateway::owned_gateway_starts_on_a_fresh_mysql_tenant_with_its_technical_routes_closed ... {\"actor_type\":\"anonymous\",\"duration_ms\":0,\"error_code\":\"HTTP_503_SERVICE_UNAVAILABLE\",\"http_method\":\"GET\",\"http_path\":\"/api/v1/events\",\"http_status\":503,\"level\":\"error\",\"message\":\"http.request.completed\",\"request_id\":\"req_7647c4835a8c43a28b5aa843f376fc07\",\"service\":\"ai-guard-gateway\",\"span_id\":\"5f0a8acd5c8a4d92\",\"timestamp\":\"2026-12-16T23:53:05.599Z\",\"trace_id\":\"c681a3b9113044beb6c853bee83f9db6\"}",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 142 filtered out; finished in 2.48s"
+      ]
+    }
+  },
+  "foreign_trigger_fail_closed": {
+    "trigger_name": "m86_foreign_trigger",
+    "gateway_open_rc": 1,
+    "gateway_refused": true,
+    "gateway_error_summary": "Error: Owned human startup refused. Preserve sources, manifests and credentials. Verify native SQLite Store origins, Auth5 when configured, exact configuration, private files, explicit revisions and durable clocks.",
+    "verify_chain_rc": 1,
+    "verify_chain_refused": true,
+    "seq_unchanged_on_refusal": true,
+    "post_cleanup_verify_chain_rc": 0
+  },
+  "negative_security_controls": {
+    "overprivileged_create_grant_refused": true,
+    "overprivileged_rc": 1,
+    "overprivileged_error_summary": "Error: Owned human startup refused. Preserve sources, manifests and credentials. Verify native SQLite Store origins, Auth5 when configured, exact configuration, private files, explicit revisions and durable clocks.",
+    "untrusted_mtls_client_ca_refused": true,
+    "untrusted_mtls_rc": 1,
+    "untrusted_mtls_error_summary": "Error: Owned human startup refused. Preserve sources, manifests and credentials. Verify native SQLite Store origins, Auth5 when configured, exact configuration, private files, explicit revisions and durable clocks."
+  },
+  "demo60_helper_script": "/tmp/m86-matrix-mysql/start_mysql84_stack.sh",
+  "verdict": "PASS",
+  "secrets_leaked": 0
+}

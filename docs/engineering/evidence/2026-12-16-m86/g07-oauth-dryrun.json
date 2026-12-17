@@ -1,0 +1,34 @@
+{
+  "api_key_fallback_blocked": true,
+  "dry_run": true,
+  "gate": "G07",
+  "generated_at_utc": "2026-12-17T00:03:02Z",
+  "git_sha": "e002681282eb",
+  "host_arch": "aarch64",
+  "host_os": "macos",
+  "overall_verdict": "DRY_RUN_PREFLIGHT",
+  "providers": [
+    {
+      "api_key_env_stripped": true,
+      "auth_mode": "subscription",
+      "cli_program": "codex",
+      "cli_version": "codex-cli 0.178.0",
+      "detail": "CLI detected; dry-run skipped live OAuth subscription call",
+      "model": "gpt-6-luna",
+      "provider": "codex",
+      "status": "dry_run_preflight"
+    },
+    {
+      "api_key_env_stripped": true,
+      "auth_mode": "subscription",
+      "cli_program": "claude",
+      "cli_version": "2.1.345 (Claude Code)",
+      "detail": "CLI detected; dry-run skipped live OAuth subscription call",
+      "model": "claude-haiku-5-5",
+      "provider": "claude-code",
+      "status": "dry_run_preflight"
+    }
+  ],
+  "schema_version": "ai-guard.g07-oauth-qualification-receipt.v1",
+  "zero_secret_verified": true
+}

@@ -1,0 +1,37 @@
+{
+  "schema_version": "m86.local_docker_stacks.freshness.v1",
+  "timestamp_utc": "2026-12-16T23:54:20.929603+00:00",
+  "git_sha": "e00268128",
+  "stacks": {
+    "ai-guard-live": {
+      "https_url": "https://localhost:18444",
+      "dashboard_http_port": 14000,
+      "gateway_http_port": 18787,
+      "serving_assets": [
+        "assets/index-CLC-QjBP.css",
+        "assets/index-Ciza4GwB.js"
+      ],
+      "build_id": "m86-local-e00268128",
+      "dashboard_image_id": "sha256:300103679cda2bee9cb7506f241d467463b8521b89ddc8df1d20f0cc3487560f",
+      "gateway_image_id": "sha256:300103679cda2bee9cb7506f241d467463b8521b89ddc8df1d20f0cc3487560f",
+      "parity_gw_eq_dash": true,
+      "fresh_for_m86": true
+    },
+    "ai-guard-oss": {
+      "https_url": "https://localhost:18446",
+      "dashboard_http_port": 14006,
+      "gateway_http_port": 18788,
+      "serving_assets": [
+        "assets/index-CLC-QjBP.css",
+        "assets/index-Ciza4GwB.js"
+      ],
+      "build_id": "m86-local-e00268128",
+      "dashboard_image_id": "sha256:300103679cda2bee9cb7506f241d467463b8521b89ddc8df1d20f0cc3487560f",
+      "gateway_image_id": "sha256:300103679cda2bee9cb7506f241d467463b8521b89ddc8df1d20f0cc3487560f",
+      "parity_gw_eq_dash": true,
+      "fresh_for_m86": true
+    }
+  },
+  "verdict": "PASS",
+  "secrets_leaked": 0
+}

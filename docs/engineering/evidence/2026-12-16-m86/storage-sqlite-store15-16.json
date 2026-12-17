@@ -1,0 +1,62 @@
+{
+  "schema_version": "m86.storage.sqlite.v1",
+  "timestamp_utc": "2026-12-17T00:00:39.297917+00:00",
+  "git_sha": "e00268128",
+  "binary_path": "/tmp/target-m86-backend/release/agentsandbox",
+  "checkpoint_binary_path": "/tmp/target-m86-backend/release/ai-guard-audit-checkpoint",
+  "tenant_id": "tenant-sqlite-m86",
+  "control_namespace_uuid": "484b711e-67c7-4604-bd4c-53c6a7948c84",
+  "sqlite_store": {
+    "user_version": 15,
+    "journal_mode": "wal",
+    "table_count": 57,
+    "post_run_audit_events": 53,
+    "head_seq": 53,
+    "head_hash_prefix": "4eb12ff498939f38"
+  },
+  "concurrent_evaluations": {
+    "threads": 4,
+    "total_evaluations": 12,
+    "egress_policies_status": 200,
+    "sim_all_200": true,
+    "events_read_all_200": true
+  },
+  "live_verify_audit": {
+    "tenant_id": "tenant-sqlite-m86",
+    "valid": true,
+    "event_count": 53,
+    "head_hash": "4eb12ff498939f3888890dd1fff0c9d0e0d739d8f9eb249045e0b44b95f14dd4",
+    "error": null,
+    "stored_events": 53,
+    "retention": {
+      "capability": true,
+      "segments": 0,
+      "archived_through_seq": 0,
+      "reclaimed_events": 0,
+      "reclaimed_bytes": 0,
+      "last": null,
+      "segment_list": []
+    },
+    "read_receipt": {
+      "request_id": "fb8458d9-ce42-4759-ad70-73a130329b28",
+      "audit_event_id": "b12cacb5-7f0d-4450-8c8e-402c97bb0e15",
+      "received_at": "2026-12-17T00:00:38.166Z"
+    }
+  },
+  "ed25519_checkpoint": {
+    "key_id": "d52455e1335c7628d619f965329d104106fb07114c53c0aeeea75d1d03b89d8b",
+    "create_rc": 0,
+    "verify_rc": 0,
+    "verify_verdict": "verified",
+    "tamper_verify_rc": 2,
+    "tamper_rejected_rc2": true
+  },
+  "audit_backup": {
+    "create_rc": 0,
+    "verify_rc": 0,
+    "tamper_verify_rc": 2,
+    "tamper_rejected_rc2": true
+  },
+  "verdict": "PASS",
+  "secrets_leaked": 0
+}

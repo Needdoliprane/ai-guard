@@ -1,0 +1,58 @@
+{
+  "schema_version": "m86.persistent_session.killswitch_b_neq_d.v1",
+  "timestamp_utc": "2026-12-16T23:59:42.530694+00:00",
+  "git_sha": "e00268128",
+  "binary_path": "/tmp/target-m86-backend/release/agentsandbox",
+  "engine": "docker",
+  "image": "agentsandbox-worker:local",
+  "session_b": {
+    "session_id": "a1731bb4-bd02-4ac9-bfc5-7af70fa2817e",
+    "container_name": "aig-ps-80a707af7dc7-a1731bb4bd024ac9",
+    "hardening": {
+      "ReadonlyRootfs": true,
+      "NetworkMode": "none",
+      "CapDrop": [
+        "ALL"
+      ],
+      "SecurityOpt": [
+        "no-new-privileges:true"
+      ],
+      "PidsLimit": 128
+    },
+    "exec_before_stdout": "M86_SESSION_B_ALIVE",
+    "checkpoint": {
+      "archive_path": "/private/tmp/m86-matrix-clients/ps-b-neq-d/checkpoints/tenant-80a707af7dc7/ckpt-616237ed-f2b3-42c8-b575-7ede3315ea36.tar.gz",
+      "checkpoint_id": "616237ed-f2b3-42c8-b575-7ede3315ea36",
+      "created_at_ms": 1797465581934,
+      "generation": 1,
+      "session_id": "a1731bb4-bd02-4ac9-bfc5-7af70fa2817e",
+      "sha256": "sha256:e440dfe7ce94691ffbe59de67196b9792dff0a802eb2adc3d54f9c42625e2490",
+      "size_bytes": 172,
+      "tenant_id": "tenant-a"
+    }
+  },
+  "session_d": {
+    "session_id": "fe30690c-1f7d-45f9-9510-55afa7b05cb6",
+    "container_name": "aig-ps-80a707af7dc7-fe30690c1f7d45f9",
+    "exec_before_stdout": "M86_SESSION_D_ALIVE",
+    "exec_after_b_kill_stdout": "M86_SESSION_D_ALIVE"
+  },
+  "cross_tenant_status_refused": true,
+  "surgical_kill_switch_b_neq_d": {
+    "b_destroyed_immediately": true,
+    "b_exec_after_revoke_refused": true,
+    "d_remained_running": true,
+    "d_workspace_intact": true,
+    "residuals_after_cleanup": 0
+  },
+  "ws_ai_guard_proxy_ui_k8s": {
+    "dev_origin": "https://ws-ai-guard.dev.k8s.home.arpa",
+    "qa_origin": "https://ws-ai-guard.qa.k8s.home.arpa",
+    "strict_tls_unauth_probe_dev_http": 400,
+    "strict_tls_unauth_probe_qa_http": 400,
+    "opus033_a1_interconnect_verified_dev_qa": true
+  },
+  "rust_persistent_session_unleash_e2e_suite": "11/11 PASS (0 failed)",
+  "verdict": "PASS",
+  "secrets_leaked": 0
+}

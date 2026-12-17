@@ -1,0 +1,41 @@
+{
+  "timestamp_utc": "2026-12-16T23:54:53Z",
+  "cases": {
+    "positive_strict_tls_private_ca_and_replay": {
+      "verdict": "PASS",
+      "decision_ms": 1485.7,
+      "engine": "local_openai",
+      "outcome": "deny",
+      "rule": "local_openai_review_fail_closed",
+      "jev_status": "evaluated",
+      "jev_backend": "local_openai",
+      "upstream_hits_after_cold_replay": 1,
+      "bearer_verified": true,
+      "model": "qwen2.5-internal-v1",
+      "verify_audit_valid": true
+    },
+    "negative_untrusted_ca_refused": {
+      "verdict": "PASS",
+      "http_status": 200,
+      "outcome": "deny",
+      "jev_status": "unavailable_or_invalid",
+      "jev_error": "transport_unavailable",
+      "upstream_http_hits_delta": 0
+    },
+    "negative_plaintext_http_refused": {
+      "verdict": "PASS",
+      "startup_exit_code": 1
+    },
+    "negative_non_allowlisted_external_host_refused": {
+      "verdict": "PASS",
+      "http_status": 200,
+      "outcome": "deny",
+      "jev_status": "unavailable_or_invalid",
+      "jev_error": "transport_unavailable"
+    }
+  },
+  "overall": "PASS",
+  "git_sha": "e00268128",
+  "binary_path": "/tmp/target-m86-backend/release/agentsandbox",
+  "secrets_leaked": 0
+}
