@@ -1,0 +1,168 @@
+# Stack 2 (Airgap B2B) strict NetworkPolicies for `ai-guard-airgap`.
+# Zero 0.0.0.0/0, zero ::/0, zero cross-stack access to Stack 1 (`ai-guard`,
+# `ovpt-aifm`, `unleash`). Workers (`ai-guard.ovpt.io/egress-mode`) are excluded
+# from `ovtp-airgap-baseline` and governed exclusively by the worker policies below.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-guard-interconnect-mtls
+  namespace: ai-guard-airgap
+spec:
+  podSelector:
+    matchLabels:
+      app: gateway
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: ingress
+        - podSelector:
+            matchLabels:
+              app: dashboard
+      ports:
+        - protocol: TCP
+          port: 8787
+        - protocol: TCP
+          port: 8788
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ovpt-aifm-airgap
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: unleash-airgap
+        - podSelector:
+            matchLabels:
+              ai-guard.ovpt.io/component: persistent-unleash-workspace
+      ports:
+        - protocol: TCP
+          port: 8443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-guard-ui-proxy-traefik-ingress
+  namespace: ai-guard-airgap
+spec:
+  podSelector:
+    matchLabels:
+      app: gateway
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8787
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-guard-gateway-local-llm-egress
+  namespace: ai-guard-airgap
+spec:
+  podSelector:
+    matchLabels:
+      app: gateway
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector: {}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 8443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ovtp-local-llm
+          podSelector:
+            matchLabels:
+              app: local-llm
+      ports:
+        - protocol: TCP
+          port: 8443
+---
+# Ephemeral worker-v2 pods reach ONLY c12-orchestrator.ovpt-aifm-airgap:8446 and kube-dns:53.
+# They NEVER reach Internet, Stack 1, or ovtp-local-llm directly (ARB-1 Worker Zero-Secret).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-guard-worker-v2-c12-only-egress
+  namespace: ai-guard-airgap
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/managed-by: ai-guard
+      ai-guard.ovpt.io/egress-mode: c12-only
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ovpt-aifm-airgap
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: c12-orchestrator
+      ports:
+        - protocol: TCP
+          port: 8446
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+# Airgap fail-closed deny-all for worker-v2-web pods (no web-egress-mediator is deployed in
+# Stack 2, and `egress_policy.web_egress_mediator` is omitted from `ai-guard-aifm-config`).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-guard-worker-v2-web-egress
+  namespace: ai-guard-airgap
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/managed-by: ai-guard
+      ai-guard.ovpt.io/egress-mode: c12-and-web-permits
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress: []

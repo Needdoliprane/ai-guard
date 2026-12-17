@@ -159,6 +159,15 @@ impl JevBackend {
             source,
         })
     }
+    /// Forward `chat_template_kwargs: {"enable_thinking": false}` for
+    /// thinking-enabled local OpenAI-compatible runtimes (e.g. llama.cpp / Nemotron).
+    pub fn with_local_disable_thinking(mut self, disable_thinking: bool) -> Self {
+        if let Engine::LocalOpenAI(client) = self.engine {
+            self.engine = Engine::LocalOpenAI(client.with_disable_thinking(disable_thinking));
+        }
+        self
+    }
+
     pub fn id(&self) -> &'static str {
         match self.engine {
             Engine::TypeSafe(_) => "typesafe",

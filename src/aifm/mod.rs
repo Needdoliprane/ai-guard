@@ -41,10 +41,11 @@ pub use persistent_workspaces::{
     PersistentWorkspaceRuntimeKindV1, PersistentWorkspaceStateV1, UI_PROXY_COOKIE_NAME,
     UI_PROXY_PATH_PREFIX, UiProxyAccessError, UiTicketResponseV1, VerifiedUiProxySessionV1,
     build_docker_run_args, build_kubernetes_workspace_network_policy,
-    build_kubernetes_workspace_pod, build_kubernetes_workspace_pvc, build_zero_secret_worker_env,
-    sign_proxy_identity_headers, sign_proxy_identity_headers_scoped, sign_ui_ticket_binding,
-    verify_proxy_identity_signature, verify_proxy_identity_signature_scoped,
-    verify_ui_ticket_binding, workspace_volume_name, workspace_workload_name,
+    build_kubernetes_workspace_network_policy_for_peers, build_kubernetes_workspace_pod,
+    build_kubernetes_workspace_pvc, build_zero_secret_worker_env, sign_proxy_identity_headers,
+    sign_proxy_identity_headers_scoped, sign_ui_ticket_binding, verify_proxy_identity_signature,
+    verify_proxy_identity_signature_scoped, verify_ui_ticket_binding, workspace_volume_name,
+    workspace_workload_name,
 };
 pub use service::{
     AIFM_CONFIG_SCHEMA_V1, AifmAllowedImageV1, AifmClock, AifmConfigV1, AifmKubernetesConfigV1,

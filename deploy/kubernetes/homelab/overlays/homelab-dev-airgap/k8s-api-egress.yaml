@@ -1,0 +1,27 @@
+# DEV Kubernetes API endpoints for `app: gateway` (paired with CiliumNetworkPolicy toEntities: kube-apiserver).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-guard-gateway-k8s-api-egress
+  namespace: ai-guard-airgap
+spec:
+  podSelector:
+    matchLabels:
+      app: gateway
+  policyTypes:
+    - Egress
+  egress:
+    - ports:
+        - port: 6443
+          protocol: TCP
+      to:
+        - ipBlock:
+            cidr: 192.168.1.210/32
+        - ipBlock:
+            cidr: 192.168.1.211/32
+    - ports:
+        - port: 443
+          protocol: TCP
+      to:
+        - ipBlock:
+            cidr: 10.111.0.1/32

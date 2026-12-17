@@ -201,12 +201,31 @@ struct GatewayArgs {
     /// Optional local inference credential, separate from every control role.
     #[arg(long)]
     jev_local_key_file: Option<PathBuf>,
+    /// Disable reasoning/thinking tokens via `chat_template_kwargs` (`local-openai` only).
+    #[arg(long, env = "JEV_LOCAL_DISABLE_THINKING", default_value_t = false)]
+    jev_local_disable_thinking: bool,
     /// Version 1 exact argv catalogue in an existing private file; otherwise built-in.
     #[arg(long)]
     jev_rules_catalog: Option<PathBuf>,
     /// Explicit public CA bundle; replaces embedded roots for this backend only.
     #[arg(long, env = "JEV_CA_FILE", hide_env_values = true)]
     jev_ca_file: Option<PathBuf>,
+    /// Optional mTLS client certificate chain PEM for the Jev backend (requires `--jev-client-key`).
+    #[arg(
+        long,
+        env = "JEV_CLIENT_CERT_FILE",
+        hide_env_values = true,
+        requires = "jev_client_key"
+    )]
+    jev_client_cert: Option<PathBuf>,
+    /// Optional mTLS client private key PEM for the Jev backend (requires `--jev-client-cert`).
+    #[arg(
+        long,
+        env = "JEV_CLIENT_KEY_FILE",
+        hide_env_values = true,
+        requires = "jev_client_cert"
+    )]
+    jev_client_key: Option<PathBuf>,
     /// Optional Mode 2 AIFM-023 control plane configuration; omitted means Standalone Mode 1.
     #[arg(long)]
     aifm_config: Option<PathBuf>,
@@ -291,6 +310,39 @@ struct GatewayArgs {
         requires = "ai_assistant_url"
     )]
     ai_assistant_ca_file: Option<PathBuf>,
+    /// Optional mTLS client certificate chain PEM for the AI policy assistant.
+    #[arg(
+        long,
+        env = "AI_GUARD_AI_ASSISTANT_CLIENT_CERT_FILE",
+        hide_env_values = true,
+        requires_all = ["ai_assistant_url", "ai_assistant_client_key"]
+    )]
+    ai_assistant_client_cert: Option<PathBuf>,
+    /// Optional mTLS client private key PEM for the AI policy assistant.
+    #[arg(
+        long,
+        env = "AI_GUARD_AI_ASSISTANT_CLIENT_KEY_FILE",
+        hide_env_values = true,
+        requires_all = ["ai_assistant_url", "ai_assistant_client_cert"]
+    )]
+    ai_assistant_client_key: Option<PathBuf>,
+    /// Disable reasoning/thinking tokens via `chat_template_kwargs` for the AI policy assistant.
+    #[arg(
+        long,
+        env = "AI_GUARD_AI_ASSISTANT_DISABLE_THINKING",
+        default_value_t = false,
+        requires = "ai_assistant_url"
+    )]
+    ai_assistant_disable_thinking: bool,
+    /// Total request deadline in seconds for the AI policy assistant (default 6).
+    #[arg(
+        long,
+        env = "AI_GUARD_AI_ASSISTANT_TIMEOUT_SECONDS",
+        value_name = "SECONDS",
+        value_parser = clap::value_parser!(u64).range(1..=api::ai_assistant::MAX_AI_ASSISTANT_TIMEOUT_SECONDS),
+        requires = "ai_assistant_url"
+    )]
+    ai_assistant_timeout_seconds: Option<u64>,
     /// Explicitly allow plain HTTP to loopback ONLY (`127.0.0.1`/`[::1]`/`localhost`) for local AI assistant.
     #[arg(
         long,
@@ -326,7 +378,10 @@ fn select_jev(args: &GatewayArgs, environment: Option<&str>) -> Result<SelectedJ
     let local = args.jev_local_url.is_some()
         || args.jev_local_model.is_some()
         || args.jev_local_timeout_seconds.is_some()
-        || args.jev_local_key_file.is_some();
+        || args.jev_local_key_file.is_some()
+        || args.jev_local_disable_thinking;
+    let mtls_paired = args.jev_client_cert.is_some() == args.jev_client_key.is_some();
+    let has_mtls = args.jev_client_cert.is_some() || args.jev_client_key.is_some();
     let selected = match selection {
         Some(("typesafe", source)) => SelectedJev::TypeSafe(source),
         Some(("rust-rules", source)) => SelectedJev::RustRules(source),
@@ -346,10 +401,12 @@ fn select_jev(args: &GatewayArgs, environment: Option<&str>) -> Result<SelectedJ
                 && args.jev_rules_catalog.is_none()
                 && !args.jev_allow_local_http
                 && args.jev_ca_file.is_none()
+                && !has_mtls
         }
         SelectedJev::TypeSafe(_) => {
             !local
                 && args.jev_rules_catalog.is_none()
+                && mtls_paired
                 && args.jev_url.is_some()
                 && args.jev_key_file.is_some()
                 && args.jev_model.is_some()
@@ -358,11 +415,16 @@ fn select_jev(args: &GatewayArgs, environment: Option<&str>) -> Result<SelectedJ
                     .is_none_or(|value| (0.0..=1.0).contains(&value))
         }
         SelectedJev::RustRules(_) => {
-            !typesafe && !local && !args.jev_allow_local_http && args.jev_ca_file.is_none()
+            !typesafe
+                && !local
+                && !args.jev_allow_local_http
+                && args.jev_ca_file.is_none()
+                && !has_mtls
         }
         SelectedJev::Local(_) => {
             !typesafe
                 && args.jev_rules_catalog.is_none()
+                && mtls_paired
                 && args.jev_local_url.is_some()
                 && args.jev_local_model.is_some()
         }
@@ -376,12 +438,15 @@ fn select_jev(args: &GatewayArgs, environment: Option<&str>) -> Result<SelectedJ
 
 /// No credential file, tenant registry, audit database or network is opened here.
 fn preflight_jev(args: &GatewayArgs, selected: SelectedJev) -> Result<JevTrust> {
-    let trust = args
+    let mut trust = args
         .jev_ca_file
         .as_deref()
         .map(JevTrust::from_ca_file)
         .transpose()?
         .unwrap_or_default();
+    if let (Some(cert), Some(key)) = (&args.jev_client_cert, &args.jev_client_key) {
+        trust = trust.with_client_identity_files(cert, key)?;
+    }
     let configuration = match selected {
         SelectedJev::TypeSafe(_) => Some((args.jev_url.as_deref(), args.jev_model.as_deref())),
         SelectedJev::Local(_) => Some((
@@ -790,12 +855,18 @@ async fn serve_owned_human_gateway(
                 .as_deref()
                 .map(|path| read_gateway_secret_file(path, args.container_listen))
                 .transpose()?;
-            let trust = args
+            let mut trust = args
                 .ai_assistant_ca_file
                 .as_deref()
                 .map(JevTrust::from_ca_file)
                 .transpose()?
                 .unwrap_or_default();
+            if let (Some(cert), Some(key)) = (
+                &args.ai_assistant_client_cert,
+                &args.ai_assistant_client_key,
+            ) {
+                trust = trust.with_client_identity_files(cert, key)?;
+            }
             let client =
                 api::ai_assistant::AiAssistantClient::new(api::ai_assistant::AiAssistantConfig {
                     endpoint: endpoint.to_owned(),
@@ -803,8 +874,11 @@ async fn serve_owned_human_gateway(
                     api_key,
                     allow_local_http: args.ai_assistant_allow_local_http,
                     trust,
-                    timeout_seconds: api::ai_assistant::DEFAULT_AI_ASSISTANT_TIMEOUT_SECONDS,
-                })?;
+                    timeout_seconds: args
+                        .ai_assistant_timeout_seconds
+                        .unwrap_or(api::ai_assistant::DEFAULT_AI_ASSISTANT_TIMEOUT_SECONDS),
+                })?
+                .with_disable_thinking(args.ai_assistant_disable_thinking);
             Some(client)
         }
         None => None,
@@ -1263,20 +1337,23 @@ async fn run(matches: clap::ArgMatches) -> Result<()> {
                         validate_credential_separation(key, secrets.iter().map(String::as_str))?;
                         secrets.push(key.clone());
                     }
-                    Some(JevBackend::local_openai_with_trust_and_timeout(
-                        args.jev_local_url
-                            .as_deref()
-                            .context("Local Jev URL required")?,
-                        key,
-                        args.jev_local_model
-                            .clone()
-                            .context("Local requested model required")?,
-                        args.jev_allow_local_http,
-                        source,
-                        jev_trust.clone(),
-                        args.jev_local_timeout_seconds
-                            .unwrap_or(DEFAULT_JEV_TIMEOUT_SECONDS),
-                    )?)
+                    Some(
+                        JevBackend::local_openai_with_trust_and_timeout(
+                            args.jev_local_url
+                                .as_deref()
+                                .context("Local Jev URL required")?,
+                            key,
+                            args.jev_local_model
+                                .clone()
+                                .context("Local requested model required")?,
+                            args.jev_allow_local_http,
+                            source,
+                            jev_trust.clone(),
+                            args.jev_local_timeout_seconds
+                                .unwrap_or(DEFAULT_JEV_TIMEOUT_SECONDS),
+                        )?
+                        .with_local_disable_thinking(args.jev_local_disable_thinking),
+                    )
                 }
             };
             let redactor = Redactor::new(vec![]).union(&Redactor::new(secrets));
@@ -2104,6 +2181,106 @@ mod tests {
             arguments.extend(["--jev-local-timeout-seconds", "12"]);
             assert!(select_jev(&gateway_arguments(&arguments), None).is_err());
         }
+    }
+
+    #[test]
+    fn jev_and_ai_assistant_mtls_and_disable_thinking_flags_fail_closed() {
+        // Missing pair member rejected by clap for both Jev and AI assistant.
+        for bad_cli in [
+            vec!["--jev-client-cert", "/tmp/c.pem"],
+            vec!["--jev-client-key", "/tmp/k.pem"],
+            vec![
+                "--ai-assistant-url",
+                "https://local-llm.ovtp-local-llm.svc.cluster.local:8443/v1/chat/completions",
+                "--ai-assistant-model",
+                "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB",
+                "--ai-assistant-client-cert",
+                "/tmp/c.pem",
+            ],
+            vec![
+                "--ai-assistant-url",
+                "https://local-llm.ovtp-local-llm.svc.cluster.local:8443/v1/chat/completions",
+                "--ai-assistant-model",
+                "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB",
+                "--ai-assistant-timeout-seconds",
+                "9",
+            ],
+            vec!["--ai-assistant-disable-thinking"],
+        ] {
+            assert!(
+                Cli::try_parse_from(["agentsandbox", "gateway"].into_iter().chain(bad_cli))
+                    .is_err()
+            );
+        }
+        // mTLS flags rejected when Jev is Disabled or RustRules; disable-thinking only on local-openai.
+        for bad_sel in [
+            vec![
+                "--jev-client-cert",
+                "/tmp/c.pem",
+                "--jev-client-key",
+                "/tmp/k.pem",
+            ],
+            vec![
+                "--jev-backend",
+                "rust-rules",
+                "--jev-client-cert",
+                "/tmp/c.pem",
+                "--jev-client-key",
+                "/tmp/k.pem",
+            ],
+            vec!["--jev-local-disable-thinking"],
+            vec![
+                "--jev-backend",
+                "rust-rules",
+                "--jev-local-disable-thinking",
+            ],
+            vec![
+                "--jev-backend",
+                "typesafe",
+                "--jev-url",
+                "https://api.typesafe.ai/v1/systemone",
+                "--jev-key-file",
+                "/tmp/k",
+                "--jev-model",
+                "jev-latest",
+                "--jev-local-disable-thinking",
+            ],
+        ] {
+            assert!(select_jev(&gateway_arguments(&bad_sel), None).is_err());
+        }
+        // Valid local-openai mTLS + disable-thinking + ai-assistant mTLS + disable-thinking + timeout 8.
+        let ok = gateway_arguments(&[
+            "--jev-backend",
+            "local-openai",
+            "--jev-local-url",
+            "https://local-llm.ovtp-local-llm.svc.cluster.local:8443/v1/chat/completions",
+            "--jev-local-model",
+            "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB",
+            "--jev-local-disable-thinking",
+            "--jev-ca-file",
+            "/run/local-llm/ca.crt",
+            "--jev-client-cert",
+            "/run/local-llm/tls.crt",
+            "--jev-client-key",
+            "/run/local-llm/tls.key",
+            "--ai-assistant-url",
+            "https://local-llm.ovtp-local-llm.svc.cluster.local:8443/v1/chat/completions",
+            "--ai-assistant-model",
+            "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB",
+            "--ai-assistant-ca-file",
+            "/run/local-llm/ca.crt",
+            "--ai-assistant-client-cert",
+            "/run/local-llm/tls.crt",
+            "--ai-assistant-client-key",
+            "/run/local-llm/tls.key",
+            "--ai-assistant-disable-thinking",
+            "--ai-assistant-timeout-seconds",
+            "8",
+        ]);
+        assert!(matches!(select_jev(&ok, None), Ok(SelectedJev::Local(_))));
+        assert!(ok.jev_local_disable_thinking);
+        assert!(ok.ai_assistant_disable_thinking);
+        assert_eq!(ok.ai_assistant_timeout_seconds, Some(8));
     }
 
     #[test]

@@ -1,0 +1,176 @@
+# Stack 2 (Airgap B2B) gateway configuration:
+# - Replaces cloud TypeSafe Jev with local mTLS OpenAI-compatible `local-openai`
+#   (`https://local-llm.ovtp-local-llm.svc.cluster.local:8443/v1/chat/completions`,
+#   model `nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB`, `enable_thinking=false`).
+# - Mounts `Secret/ovtp-local-llm-client-tls` strictly inside `gateway` via regular
+#   `subPath` files (0440, never in any worker/sandbox Pod).
+# - Wires strict mTLS interconnect listener (8443), `--aifm-config`, and `--guard-v1-config`.
+# - Stages referenced private keys/tokens to UID 1000 mode 0600 via `interconnect-prepare`.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: ai-guard
+spec:
+  template:
+    spec:
+      serviceAccountName: ai-guard-gateway
+      containers:
+        - name: gateway
+          args:
+            - "gateway"
+            - "--listen"
+            - "0.0.0.0:8787"
+            - "--control-listen"
+            - "0.0.0.0:8788"
+            - "--container-listen"
+            - "--interconnect-listen"
+            - "0.0.0.0:8443"
+            - "--interconnect-tls-cert"
+            - "/run/mtls/tls.crt"
+            - "--interconnect-tls-key"
+            - "/run/mtls/tls.key"
+            - "--interconnect-mtls-ca-cert"
+            - "/run/mtls/client-ca.crt"
+            - "--aifm-config"
+            - "/run/aifm/aifm-config.json"
+            - "--guard-v1-config"
+            - "/run/guard-v1/guard-v1-config.json"
+            - "--policy"
+            - "/run/aifm/aifm-policy.json"
+            - "--jev-local-url"
+            - "https://local-llm.ovtp-local-llm.svc.cluster.local:8443/v1/chat/completions"
+            - "--jev-local-model"
+            - "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB"
+            - "--jev-local-timeout-seconds"
+            - "12"
+            - "--jev-local-disable-thinking"
+            - "--ai-assistant-url"
+            - "https://local-llm.ovtp-local-llm.svc.cluster.local:8443/v1/chat/completions"
+            - "--ai-assistant-model"
+            - "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB"
+            - "--ai-assistant-timeout-seconds"
+            - "8"
+            - "--ai-assistant-disable-thinking"
+            - "--human-source-mode"
+            - "owned_sources"
+            - "--tenants-file"
+            - "/data/installation/tenants.json"
+            - "--human-sources-manifest"
+            - "/data/installation/closure/manifest.json"
+            - "--human-control-config-revision"
+            - "1"
+            - "--human-oidc-mapping-revision"
+            - "1"
+            - "--oidc-config"
+            - "/data/installation/oidc.json"
+            - "--oidc-trust-relay-client-key"
+          env:
+            - name: JEV_BACKEND
+              value: "local-openai"
+            - name: JEV_URL
+              $patch: delete
+            - name: JEV_MODEL
+              $patch: delete
+            - name: JEV_API_KEY_FILE
+              $patch: delete
+            - name: JEV_CA_FILE
+              value: "/run/local-llm/ca.crt"
+            - name: JEV_CLIENT_CERT_FILE
+              value: "/run/local-llm/tls.crt"
+            - name: JEV_CLIENT_KEY_FILE
+              value: "/run/local-llm/tls.key"
+            - name: AI_GUARD_AI_ASSISTANT_CA_FILE
+              value: "/run/local-llm/ca.crt"
+            - name: AI_GUARD_AI_ASSISTANT_CLIENT_CERT_FILE
+              value: "/run/local-llm/tls.crt"
+            - name: AI_GUARD_AI_ASSISTANT_CLIENT_KEY_FILE
+              value: "/run/local-llm/tls.key"
+          ports:
+            - name: http
+              containerPort: 8787
+              protocol: TCP
+            - name: control
+              containerPort: 8788
+              protocol: TCP
+            - name: mtls
+              containerPort: 8443
+              protocol: TCP
+          volumeMounts:
+            - mountPath: /run/secrets/jev.key
+              $patch: delete
+            - name: mtls-server-tls
+              mountPath: /run/mtls/tls.crt
+              subPath: tls.crt
+              readOnly: true
+            - name: mtls-server-tls
+              mountPath: /run/mtls/tls.key
+              subPath: tls.key
+              readOnly: true
+            - name: interconnect-client-ca
+              mountPath: /run/mtls/client-ca.crt
+              subPath: client-ca.crt
+              readOnly: true
+            - name: aifm-config
+              mountPath: /run/aifm/aifm-config.json
+              subPath: aifm-config.json
+              readOnly: true
+            - name: aifm-config
+              mountPath: /run/aifm/aifm-policy.json
+              subPath: aifm-policy.json
+              readOnly: true
+            - name: guard-v1-config
+              mountPath: /run/guard-v1/guard-v1-config.json
+              subPath: guard-v1-config.json
+              readOnly: true
+            - name: local-llm-client-tls
+              mountPath: /run/local-llm/ca.crt
+              subPath: ca.crt
+              readOnly: true
+            - name: local-llm-client-tls
+              mountPath: /run/local-llm/tls.crt
+              subPath: tls.crt
+              readOnly: true
+            - name: local-llm-client-tls
+              mountPath: /run/local-llm/tls.key
+              subPath: tls.key
+              readOnly: true
+            - name: ovtp-ca
+              mountPath: /run/ovtp-ca/ca.crt
+              subPath: ca.crt
+              readOnly: true
+      volumes:
+        - name: data
+          persistentVolumeClaim: null
+          emptyDir:
+            sizeLimit: 512Mi
+        - name: jev-secret
+          $patch: delete
+        - name: mtls-server-tls
+          secret:
+            secretName: ai-guard-mtls-server-tls
+            defaultMode: 288
+        - name: interconnect-client-ca
+          secret:
+            secretName: ai-guard-interconnect-client-ca
+            defaultMode: 288
+        - name: aifm-config
+          secret:
+            secretName: ai-guard-aifm-config
+            defaultMode: 288
+        - name: guard-v1-config
+          secret:
+            secretName: ai-guard-guard-v1-config
+            defaultMode: 288
+        - name: interconnect-tokens
+          secret:
+            secretName: ai-guard-interconnect-tokens
+            defaultMode: 288
+        - name: local-llm-client-tls
+          secret:
+            secretName: ovtp-local-llm-client-tls
+            defaultMode: 288
+        - name: ovtp-ca
+          configMap:
+            name: ovtp-identity-config
+            defaultMode: 292

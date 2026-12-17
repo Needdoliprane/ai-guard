@@ -896,3 +896,157 @@ fn opus_031_g9a_g9b_web_egress_mediator_and_cilium_kube_apiserver_manifests() {
         );
     }
 }
+
+/// Mandat 88 (Stack 2 Airgap B2B): verifies `components/airgap-local-llm` and both
+/// `overlays/homelab-{dev,qa}-airgap` stay strictly isolated from Stack 1 Cloud,
+/// forbid public egress CIDRs / cloud Jev / `:latest`, pin `@sha256:...`, mount
+/// `ovtp-local-llm-client-tls` strictly inside `gateway` via regular `subPath` (0440),
+/// and satisfy `OPUS-028` / `OPUS-033` / `OPUS-112` / `PodSecurity restricted`.
+#[test]
+fn mandate_88_airgap_stack2_overlays_are_isolated_mtls_and_zero_internet() {
+    let manifest = |rel: &str| read_manifest(&format!("deploy/kubernetes/homelab/{rel}"));
+    let strip_comments = |raw: &str| -> String {
+        raw.lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    for (env_name, host, ws_host, registry_prefix) in [
+        (
+            "dev",
+            "ai-guard-airgap.dev.k8s.home.arpa",
+            "ws-ai-guard-airgap.dev.k8s.home.arpa",
+            "registry.k8s.home.arpa/dev/ai-guard-control",
+        ),
+        (
+            "qa",
+            "ai-guard-airgap.qa.k8s.home.arpa",
+            "ws-ai-guard-airgap.qa.k8s.home.arpa",
+            "docker.io/dolicorp/ai-guard-control",
+        ),
+    ] {
+        let overlay = format!("overlays/homelab-{env_name}-airgap");
+        let kust = strip_comments(&manifest(&format!("{overlay}/kustomization.yaml")));
+        assert!(kust.contains("namespace: ai-guard-airgap"));
+        assert!(kust.contains("- ../../components/airgap-local-llm"));
+        assert!(!kust.contains("web-egress-mediator"));
+        assert!(!kust.contains("interconnect-aifm-guardport"));
+        assert!(!kust.contains("aifm-worker-v2-egress"));
+        assert!(kust.contains(registry_prefix));
+        assert!(kust.contains("digest: sha256:"));
+        assert!(!kust.contains(":latest"));
+        assert!(kust.contains("ingress-trusted-forwarder-patch.yaml"));
+
+        let dash = strip_comments(&manifest(&format!("{overlay}/dashboard-patch.yaml")));
+        assert!(dash.contains(&format!("https://{host}")));
+        assert!(dash.contains("\"--trust-ingress-client-key\""));
+        let ing = strip_comments(&manifest(&format!("{overlay}/ingress-patch.yaml")));
+        assert!(ing.contains(host));
+        let ui_proxy = strip_comments(&manifest(&format!("{overlay}/ui-proxy.yaml")));
+        assert!(ui_proxy.contains(ws_host));
+        assert!(ui_proxy.contains("kind: IngressRoute"));
+        assert!(ui_proxy.contains("kind: Certificate"));
+    }
+
+    let gw_init = strip_comments(&manifest(
+        "components/airgap-local-llm/gateway-init-append-patch.yaml",
+    ));
+    assert!(gw_init.contains("path: /spec/template/spec/initContainers/-"));
+    assert!(gw_init.contains("name: interconnect-prepare"));
+
+    let gw_patch = strip_comments(&manifest(
+        "components/airgap-local-llm/gateway-airgap-patch.yaml",
+    ));
+    for required in [
+        "serviceAccountName: ai-guard-gateway",
+        "subPath: client-ca.crt",
+        "value: \"local-openai\"",
+        "https://local-llm.ovtp-local-llm.svc.cluster.local:8443/v1/chat/completions",
+        "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB",
+        "\"--jev-local-disable-thinking\"",
+        "\"--ai-assistant-url\"",
+        "\"--ai-assistant-disable-thinking\"",
+        "\"--oidc-trust-relay-client-key\"",
+        "JEV_CA_FILE",
+        "JEV_CLIENT_CERT_FILE",
+        "JEV_CLIENT_KEY_FILE",
+        "AI_GUARD_AI_ASSISTANT_CA_FILE",
+        "AI_GUARD_AI_ASSISTANT_CLIENT_CERT_FILE",
+        "AI_GUARD_AI_ASSISTANT_CLIENT_KEY_FILE",
+        "secretName: ovtp-local-llm-client-tls",
+        "mountPath: /run/local-llm/ca.crt",
+        "mountPath: /run/local-llm/tls.crt",
+        "mountPath: /run/local-llm/tls.key",
+        "defaultMode: 288",
+        "$patch: delete",
+    ] {
+        assert!(
+            gw_patch.contains(required),
+            "airgap gateway patch missing {required}"
+        );
+    }
+    assert!(
+        !gw_patch
+            .lines()
+            .any(|l| l.trim() == "mountPath: /run/local-llm"),
+        "gateway-airgap-patch must never mount /run/local-llm as a bare directory Secret volume"
+    );
+
+    let netpol = strip_comments(&manifest(
+        "components/airgap-local-llm/networkpolicies.yaml",
+    ));
+    for required in [
+        "kubernetes.io/metadata.name: ovpt-aifm-airgap",
+        "kubernetes.io/metadata.name: unleash-airgap",
+        "kubernetes.io/metadata.name: ovtp-local-llm",
+        "app.kubernetes.io/name: c12-orchestrator",
+        "ai-guard.ovpt.io/egress-mode: c12-only",
+        "ai-guard.ovpt.io/egress-mode: c12-and-web-permits",
+        "egress: []",
+    ] {
+        assert!(
+            netpol.contains(required),
+            "airgap netpol missing {required}"
+        );
+    }
+    for forbidden in [
+        "0.0.0.0/0",
+        "::/0",
+        "api.typesafe.ai",
+        "toEntities:",
+        "world",
+        "kubernetes.io/metadata.name: ovpt-aifm\n",
+        "kubernetes.io/metadata.name: unleash\n",
+        "kubernetes.io/metadata.name: ai-guard\n",
+    ] {
+        assert!(
+            !format!("{netpol}\n").contains(forbidden),
+            "airgap netpol must not contain {forbidden:?}"
+        );
+    }
+    assert!(
+        !netpol.contains("ipBlock"),
+        "airgap component networkpolicies must never declare ipBlock"
+    );
+    // Worker-v2-c12-only must never reach ovtp-local-llm directly (ARB-1).
+    let worker_doc = netpol
+        .split("---")
+        .find(|d| d.contains("name: ai-guard-worker-v2-c12-only-egress"))
+        .expect("worker-v2-c12-only-egress");
+    assert!(!worker_doc.contains("ovtp-local-llm"));
+    assert!(!worker_doc.contains("8443"));
+
+    let cilium = strip_comments(&manifest(
+        "components/airgap-local-llm/cilium-kube-apiserver-egress.yaml",
+    ));
+    assert!(cilium.contains("kube-apiserver"));
+    assert!(!cilium.contains("world"));
+
+    // Cert DNS names must match ai-guard-airgap, never Stack 1 ai-guard.
+    let cert = strip_comments(&manifest(
+        "components/airgap-local-llm/mtls-certificate.yaml",
+    ));
+    assert!(cert.contains("gateway-mtls.ai-guard-airgap.svc.cluster.local"));
+    assert!(!cert.contains("gateway-mtls.ai-guard.svc"));
+}

@@ -1,0 +1,27 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ai-guard-airgap
+labels:
+  - pairs:
+      ovtp.io/stack: airgap
+    includeSelectors: false
+resources:
+  - ../../base
+  - pdb.yaml
+  - ui-proxy.yaml
+  - k8s-api-egress.yaml
+components:
+  - ../../components/airgap-local-llm
+patches:
+  - path: dashboard-patch.yaml
+  - path: ingress-patch.yaml
+  - path: ingress-ha-patch.yaml
+  - path: ingress-trusted-forwarder-patch.yaml
+    target:
+      kind: Deployment
+      name: ingress
+images:
+  - name: ghcr.io/needdoliprane/ai-guard-control
+    newName: docker.io/dolicorp/ai-guard-control
+    newTag: sha-dc7e28afe702
+    digest: sha256:02fab16b46916e420fbf553350809c40e2dc5eb1c16428cf8b9fa59201cf3060

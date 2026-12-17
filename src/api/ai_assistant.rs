@@ -60,6 +60,7 @@ pub struct AiAssistantClient {
     api_key: Option<String>,
     provider_kind: &'static str,
     timeout: Duration,
+    disable_thinking: bool,
 }
 
 impl Drop for AiAssistantClient {
@@ -192,8 +193,9 @@ impl AiAssistantClient {
             "AI assistant URL exceeds maximum allowed length"
         );
         ensure!(
-            !(config.trust.is_explicit() && config.allow_local_http),
-            "AI assistant cannot combine a custom TLS CA bundle with plain HTTP"
+            !((config.trust.is_explicit() || config.trust.has_client_identity())
+                && config.allow_local_http),
+            "AI assistant cannot combine a custom TLS CA bundle or mTLS client identity with plain HTTP"
         );
         let endpoint =
             reqwest::Url::parse(&config.endpoint).context("AI assistant URL is not a valid URL")?;
@@ -216,7 +218,8 @@ impl AiAssistantClient {
             || (config.allow_local_http
                 && endpoint.scheme() == "http"
                 && loopback
-                && !config.trust.is_explicit());
+                && !config.trust.is_explicit()
+                && !config.trust.has_client_identity());
         ensure!(
             scheme_ok,
             "AI assistant URL requires https:// (plain http:// is allowed only for loopback with explicit --ai-assistant-allow-local-http)"
@@ -270,7 +273,15 @@ impl AiAssistantClient {
             api_key,
             provider_kind,
             timeout,
+            disable_thinking: false,
         })
+    }
+
+    /// Forward `chat_template_kwargs: {"enable_thinking": false}` for
+    /// thinking-enabled internal/local OpenAI-compatible runtimes (e.g. llama.cpp / Nemotron).
+    pub fn with_disable_thinking(mut self, disable_thinking: bool) -> Self {
+        self.disable_thinking = disable_thinking;
+        self
     }
 
     /// Public safe provider label (never exposes endpoint URL, IP, path, or credentials).
@@ -299,7 +310,7 @@ impl AiAssistantClient {
         }
         let user_prompt = serde_json::to_string(&sanitized_context)
             .map_err(|_| AiAssistantError::RequestTooLarge)?;
-        let body = json!({
+        let mut body = json!({
             "model": self.model,
             "temperature": 0,
             "max_tokens": 512,
@@ -310,6 +321,14 @@ impl AiAssistantClient {
                 { "role": "user", "content": user_prompt }
             ]
         });
+        if self.disable_thinking
+            && let Some(object) = body.as_object_mut()
+        {
+            object.insert(
+                "chat_template_kwargs".into(),
+                json!({"enable_thinking": false}),
+            );
+        }
         let raw_request =
             serde_json::to_vec(&body).map_err(|_| AiAssistantError::RequestTooLarge)?;
         if raw_request.len() > MAX_REQUEST_BYTES {

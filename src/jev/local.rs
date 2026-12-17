@@ -24,6 +24,7 @@ const SYSTEM_PROMPT: &str = "Evaluate only the proposed top-level developer comm
 pub(super) struct LocalClient {
     pub(super) transport: JsonTransport,
     pub(super) model: String,
+    disable_thinking: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -121,17 +122,28 @@ impl LocalClient {
         Ok(Self {
             transport: JsonTransport::new(endpoint, key, local_http, trust, timeout_seconds)?,
             model,
+            disable_thinking: false,
         })
     }
+    pub(super) fn with_disable_thinking(mut self, disable_thinking: bool) -> Self {
+        self.disable_thinking = disable_thinking;
+        self
+    }
     pub(super) fn configuration(&self) -> Value {
-        json!({
+        let mut value = json!({
             "transport":self.transport.configuration(), "requested_model":self.model,
             "decision_policy":"advisory_fail_closed", "max_tokens":MAX_TOKENS,
             "temperature":TEMPERATURE, "stream":STREAM,
             "response_format":{"type":RESPONSE_FORMAT}, "protocol":PROTOCOL,
             "prompt_protocol":PROMPT_PROTOCOL,
             "system_prompt_sha256":hex::encode(Sha256::digest(SYSTEM_PROMPT.as_bytes()))
-        })
+        });
+        if self.disable_thinking
+            && let Some(object) = value.as_object_mut()
+        {
+            object.insert("disable_thinking".into(), json!(true));
+        }
+        value
     }
     pub(super) async fn evaluate(
         &self,
@@ -148,10 +160,10 @@ impl LocalClient {
         let state = masked_state(request, &redactor);
         let state = String::from_utf8(super::transport::bounded_json(&state)?)
             .map_err(|_| JevError::InvalidResponse)?;
-        let body = request_body(&self.model, &state);
+        let body = request_body(&self.model, &state, self.disable_thinking);
         // Check exactly the same fixed frame with no user data. The complete
         // effective mask may change user state, but must not change this protocol.
-        let fixed_frame = request_body(&self.model, "");
+        let fixed_frame = request_body(&self.model, "", self.disable_thinking);
         if redactor.value_unclipped(&fixed_frame) != fixed_frame {
             return Err(JevError::InvalidConfiguration.into());
         }
@@ -217,8 +229,15 @@ impl LocalClient {
     }
 }
 
-fn request_body(model: &str, state: &str) -> Value {
-    json!({"model":model,"temperature":TEMPERATURE,"stream":STREAM,"max_tokens":MAX_TOKENS,"response_format":{"type":RESPONSE_FORMAT},"messages":[{"role":"system","content":SYSTEM_PROMPT},{"role":"user","content":state}]})
+fn request_body(model: &str, state: &str, disable_thinking: bool) -> Value {
+    let mut body = json!({"model":model,"temperature":TEMPERATURE,"stream":STREAM,"max_tokens":MAX_TOKENS,"response_format":{"type":RESPONSE_FORMAT},"messages":[{"role":"system","content":SYSTEM_PROMPT},{"role":"user","content":state}]});
+    if disable_thinking && let Some(object) = body.as_object_mut() {
+        object.insert(
+            "chat_template_kwargs".into(),
+            json!({"enable_thinking": false}),
+        );
+    }
+    body
 }
 
 #[cfg(test)]
@@ -363,5 +382,68 @@ mod tests {
         }
         envelope["usage"]["unknown"] = json!(0);
         assert_eq!(parse(&envelope).unwrap_err(), JevError::InvalidResponse);
+    }
+
+    #[test]
+    fn disable_thinking_is_opt_in_and_nemotron_response_envelope_parses() {
+        let default_body = request_body("nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB", "{}", false);
+        assert!(default_body.get("chat_template_kwargs").is_none());
+        let no_think_body = request_body("nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB", "{}", true);
+        assert_eq!(
+            no_think_body["chat_template_kwargs"],
+            json!({"enable_thinking": false})
+        );
+
+        let default_client = LocalClient::new(
+            "http://127.0.0.1:18090/v1/chat/completions",
+            None,
+            "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB".into(),
+            true,
+            JevTrust::default(),
+            5,
+        )
+        .unwrap();
+        assert!(
+            default_client
+                .configuration()
+                .get("disable_thinking")
+                .is_none()
+        );
+        let no_think_client = default_client.with_disable_thinking(true);
+        assert_eq!(
+            no_think_client.configuration()["disable_thinking"],
+            json!(true)
+        );
+
+        let nemotron = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": "{\"outcome\": \"allow\", \"reason\": \"Benign command.\"}"
+                }
+            }],
+            "created": 1797481735,
+            "model": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB",
+            "system_fingerprint": "b13368-7b923e60a",
+            "object": "chat.completion",
+            "usage": {
+                "completion_tokens": 46,
+                "prompt_tokens": 83,
+                "total_tokens": 129,
+                "prompt_tokens_details": {"cached_tokens": 1}
+            },
+            "timings": {"predicted_n": 46}
+        });
+        let (outcome, metadata) = LocalClient::parse(
+            &serde_json::to_vec(&nemotron).unwrap(),
+            &Redactor::new(vec![]),
+        )
+        .unwrap();
+        assert_eq!(outcome, Outcome::Review);
+        assert_eq!(metadata["provider_outcome"], "allow");
+        assert_eq!(metadata["model"], "nvidia/NVIDIA-Nemotron-3.5-Bolt-E2B-2GB");
+        assert_eq!(metadata["usage"]["total_tokens"], 129);
     }
 }
