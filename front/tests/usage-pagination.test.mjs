@@ -56,10 +56,13 @@ function mountUsageView(initialProps, locale = "fr") {
     }
     return slots[k].fn;
   }
-  function useMemo(fn) {
+  function useMemo(fn, deps) {
     const k = cursorIdx++;
-    slots[k] = fn();
-    return slots[k];
+    const prev = slots[k];
+    if (!prev || !deps || depsChanged(prev.deps, deps)) {
+      slots[k] = { value: fn(), deps };
+    }
+    return slots[k].value;
   }
   function depsChanged(prev, next) {
     if (!prev || !next || prev.length !== next.length) return true;
@@ -403,11 +406,14 @@ test("PREC-024: pagination supports 1/10/25/50 sizes, 49/50/51 and 103 rows, lea
     const slowFirst = {};
     deferredNext = slowFirst;
     firstBtn().props.onClick();
+    const beforeRefresh = calls.length;
     nodes = mounted.render({ navigation: navState });
+    assert.equal(calls.length, beforeRefresh, "render alone must not repeat the read");
     assert.equal(Boolean(prevBtn().props["aria-disabled"]), true, "controls must be aria-disabled while busy");
     assert.equal(prevBtn().props.disabled, undefined, "controls must stay focusable (no HTML disabled)");
     // Now trigger a refresh/new navigation by resolving slowFirst AFTER a newer load via refreshSignal
     mounted.render({ navigation: navState, refreshSignal: 1 });
+    assert.equal(calls.length, beforeRefresh + 1, "an explicit refresh must start one page read");
     await setImmediate();
     assert.equal(slowFirst.signal.aborted, true, "superseded navigation request must be aborted");
     // Even if slowFirst resolves late with page 1 items, it MUST be ignored and page 3 stays displayed!

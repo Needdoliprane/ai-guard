@@ -28,15 +28,26 @@ Le total des décisions utilise la télémétrie de la période choisie ou le jo
 <summary>Lire les graphiques et les compteurs</summary>
 
 - Dans le Journal d’activité, le graphique attend les données de la période choisie.
+- Si une page plus ancienne est indisponible, le Journal le signale et garde votre position. Relancez **Charger plus ancien** pour réessayer.
+- Au-delà de 1 000 événements, **Charger plus ancien** déplace la fenêtre vers le passé et suspend le direct. Si une arrivée en direct a déjà fait sortir des lignes, la page demandée ouvre une fenêtre séparée. **Revenir aux plus récents** recharge le début du Journal.
+- Actualiser le Journal ouvre une nouvelle liste. Une réponse tardive à **Charger plus ancien** ne change plus les lignes ni la position de la page suivante.
 - Si le graphique du Journal indique « Indisponible », choisissez **Réessayer** pour relire la période sans recharger la liste des événements. Le bouton conserve le focus pendant la lecture. En cas de succès, le focus passe au graphique si vous ne l’avez pas déplacé.
+- Si la liste du Journal est indisponible, choisissez **Réessayer**. La sélection vide est annoncée uniquement après une lecture réussie.
 - Les barres du Journal incluent les événements sans décision dans « Sans avis ».
+- Le Journal indique combien de lignes chargées correspondent aux filtres. Vous pouvez choisir **Charger plus ancien** même sans résultat. Les exports CSV et Markdown suivent l’ordre des lignes affichées.
+- Si aucune ligne chargée ne correspond à l’espace sélectionné après actualisation, choisissez **Tous** pour retirer ce filtre. La recherche et le filtre de décision restent en place.
 - Si le chargement des allocations échoue dans **Quotas & consommation**, choisissez **Réessayer**. Une liste vide signifie que la lecture a réussi.
+- Si la lecture du quota ou des allocations échoue sans message, la vue indique **Indisponible** et propose **Réessayer**.
+- Le quota et la page d’allocations affichent chacun la date de leur dernière lecture confirmée, y compris lorsque la page est vide.
+- Réessayer une lecture alors qu’un rechargement du quota ou des allocations est déjà en cours ignore le clic en double et laisse la lecture aboutir.
 - Si la relecture des allocations dépasse le délai, la dernière page non vide réapparaît avec sa date et un avertissement, sauf si le quota a échoué pour une autre raison. Choisissez **Réessayer** pour actualiser la page. Quitter la vue efface les lignes.
 - Choisissez 1, 10, 25 ou 50 allocations par page. Changer la taille ramène à la première page. En rouvrant la vue, vous retrouvez la dernière page lue dans ce contexte.
 - Les durées conservent les fractions de seconde. Les petites réservations apparaissent en Mio ou en octets. Les allocations positives sous 0,1 Gio·s affichent « < 0,1 Gio·s ».
 - Les jauges indiquent les dixièmes de pourcentage. Un tiret indique un maximum nul. Une proportion positive inférieure à 0,1 % affiche « < 0,1 % ».
 - Les mentions comme « hier » reprennent la date locale de l’infobulle.
 - Les compteurs suivent la langue choisie, y compris au singulier pour « 1 session » et « 1 agent ».
+- La répartition locale du Journal compte les 25 lignes affichées les plus récentes au maximum, y compris les décisions sans avis. Les exports CSV et Markdown incluent toutes les lignes chargées qui passent les filtres.
+- Le rapport Markdown indique les filtres actifs d’espace, de décision et de recherche dans la langue choisie. Les décisions reprennent le libellé des lignes exportées.
 - Un point de latence représente une mesure, y compris à zéro. La courbe s’interrompt lorsque la mesure manque.
 </details>
 
