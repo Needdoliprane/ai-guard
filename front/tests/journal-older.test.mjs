@@ -22,8 +22,11 @@ test("refreshing the Journal retires a pending older page and keeps the new curs
   reads[0].resolve(page(200, "first"));
   await setImmediate();
   older().onClick();
+  render();
+  assert.equal(reads.length, 2, "an unchanged render must not start another read");
   props.refreshSignal++;
   render();
+  assert.equal(reads.length, 3, "the changed refresh signal must trigger a new Journal read");
   reads[2].resolve(page(201, "refreshed"));
   await setImmediate();
   reads[1].resolve(page(100, null));

@@ -10,16 +10,31 @@ export function view(path, name, props) {
   const { outputText } = ts.transpileModule(readFileSync(file, "utf8"), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
   });
-  const slots = [], effects = [], cleanups = [];
-  let i, mounted = false, signal = props.refreshSignal;
+  const slots = [], effects = [];
+  let i;
   function useState(initial) {
     const key = i++;
     if (!(key in slots)) slots[key] = initial;
     return [slots[key], next => { slots[key] = typeof next === "function" ? next(slots[key]) : next; }];
   }
+  function useMemo(make, deps) {
+    const cell = useState({})[0];
+    if (!deps || !cell.deps || deps.length !== cell.deps.length || deps.some((d, j) => !Object.is(d, cell.deps[j]))) {
+      cell.deps = deps;
+      cell.value = make();
+    }
+    return cell.value;
+  }
+  function useEffect(start, deps) {
+    const cleanup = useState({})[0];
+    useMemo(() => effects.push(() => {
+      cleanup.run?.();
+      cleanup.run = start();
+    }), deps);
+  }
   const hooks = {
     useState, useRef: current => useState({ current })[0], memo: f => f,
-    useCallback: f => f, useMemo: f => f(), useEffect: f => { if (!mounted) effects.push(f); },
+    useCallback: (f, deps) => useMemo(() => f, deps), useMemo, useEffect,
   };
   const labels = { locale: "en", t: key => key };
   const component = {};
@@ -39,19 +54,10 @@ export function view(path, name, props) {
     collect(node.props.children, all);
   }
   return () => {
-    if (signal !== props.refreshSignal) {
-      for (const cleanup of cleanups.splice(0)) cleanup();
-      signal = props.refreshSignal;
-      mounted = false;
-    }
     i = 0;
     const elements = [];
     collect(component[name](props), elements);
-    mounted = true;
-    for (const effect of effects.splice(0)) {
-      const cleanup = effect();
-      if (typeof cleanup === "function") cleanups.push(cleanup);
-    }
+    for (const effect of effects.splice(0)) effect();
     return elements;
   };
 }
