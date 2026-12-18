@@ -749,7 +749,8 @@ async fn persistent_workspaces_isolation_ui_proxy_and_kill_switch() {
                 rec_a.workspace_id,
                 "admin-b",
                 None,
-                "x"
+                "x",
+                &|_, _| true,
             )
             .unwrap_err()
             .status_code(),
@@ -762,7 +763,8 @@ async fn persistent_workspaces_isolation_ui_proxy_and_kill_switch() {
                 rec_a.workspace_id,
                 "admin-c",
                 None,
-                "x"
+                "x",
+                &|_, _| true,
             )
             .unwrap_err()
             .status_code(),
