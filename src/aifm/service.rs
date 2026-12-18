@@ -2247,22 +2247,27 @@ impl AifmService {
         actor_id: &str,
         required_owner: Option<&str>,
         reason: &str,
+        data_workspace_allowed: &(dyn Fn(Option<Uuid>, Option<&str>) -> bool + Sync),
     ) -> std::result::Result<PersistentWorkspaceRecordV1, AifmServiceError> {
         if !self.is_allowed_tenant(tenant_id) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
-        if let Some(owner) = required_owner {
-            let Some(record) = self.store.get_persistent_workspace(
-                self.installation_id,
-                tenant_id,
-                workspace_id,
-            )?
-            else {
-                return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
-            };
-            if record.owner_principal_id != owner {
-                return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
-            }
+        let Some(record) =
+            self.store
+                .get_persistent_workspace(self.installation_id, tenant_id, workspace_id)?
+        else {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
+        };
+        if let Some(owner) = required_owner
+            && record.owner_principal_id != owner
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if !data_workspace_allowed(
+            record.data_workspace_id,
+            record.data_workspace_slug.as_deref(),
+        ) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         self.pause_persistent_workspace_internal(tenant_id, workspace_id, actor_id, reason)
     }
@@ -2277,22 +2282,27 @@ impl AifmService {
         reason: &str,
         remove_volume: bool,
         kill_switch: &KillSwitchCoordinator,
+        data_workspace_allowed: &(dyn Fn(Option<Uuid>, Option<&str>) -> bool + Sync),
     ) -> std::result::Result<PersistentWorkspaceDeleteResponseV1, AifmServiceError> {
         if !self.is_allowed_tenant(tenant_id) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
-        if let Some(owner) = required_owner {
-            let Some(record) = self.store.get_persistent_workspace(
-                self.installation_id,
-                tenant_id,
-                workspace_id,
-            )?
-            else {
-                return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
-            };
-            if record.owner_principal_id != owner {
-                return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
-            }
+        let Some(record) =
+            self.store
+                .get_persistent_workspace(self.installation_id, tenant_id, workspace_id)?
+        else {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
+        };
+        if let Some(owner) = required_owner
+            && record.owner_principal_id != owner
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if !data_workspace_allowed(
+            record.data_workspace_id,
+            record.data_workspace_slug.as_deref(),
+        ) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         self.kill_persistent_workspace_internal(
             tenant_id,
@@ -2501,6 +2511,7 @@ impl AifmService {
         actor_id: &str,
         reason: &str,
         kill_switch: &KillSwitchCoordinator,
+        data_workspace_allowed: &(dyn Fn(Option<Uuid>, Option<&str>) -> bool + Sync),
     ) -> std::result::Result<EphemeralSandboxViewV1, AifmServiceError> {
         if !self.is_allowed_tenant(tenant_id) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
@@ -2513,6 +2524,9 @@ impl AifmService {
         else {
             return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
         };
+        if !data_workspace_allowed(row.data_workspace_id, row.data_workspace_slug.as_deref()) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
         let now = self.clock.now_unix();
         let bounded_reason: String = reason.trim().chars().take(120).collect();
         let reason_final = if bounded_reason.is_empty() {

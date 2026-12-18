@@ -14,10 +14,11 @@
 use crate::aifm::MediatedConnectDecisionV1;
 use crate::egress::frontend::{ConnectState, FrontendError, parse_connect_head};
 use crate::egress::types::Authority;
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -28,6 +29,37 @@ pub const DEFAULT_WEB_EGRESS_AUDIENCE: &str = "ai-guard-web-egress";
 pub const MAX_REEVAL_INTERVAL_MS: u64 = 30_000;
 /// Maximum HTTP CONNECT request head size (matches `egress::frontend`).
 const MAX_HEAD_BYTES: usize = 16 * 1024;
+/// Maximum concurrent tunnels a single authenticated pod may hold (CLD-025).
+const MAX_TUNNELS_PER_POD: usize = 16;
+
+type PodTunnels = Arc<Mutex<HashMap<String, usize>>>;
+
+/// Releases one per-pod tunnel slot when the connection ends.
+struct PodTunnelGuard(PodTunnels, String);
+
+impl PodTunnelGuard {
+    fn acquire(tunnels: &PodTunnels, pod_uid: &str) -> Option<Self> {
+        let mut map = tunnels.lock().unwrap_or_else(|e| e.into_inner());
+        let count = map.entry(pod_uid.to_owned()).or_default();
+        if *count >= MAX_TUNNELS_PER_POD {
+            return None;
+        }
+        *count += 1;
+        Some(Self(Arc::clone(tunnels), pod_uid.to_owned()))
+    }
+}
+
+impl Drop for PodTunnelGuard {
+    fn drop(&mut self) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(&self.1);
+            }
+        }
+    }
+}
 const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -325,6 +357,7 @@ pub struct WebEgressMediator<TR, R, E, D, C = SystemClock> {
     dialer: Arc<D>,
     clock: Arc<C>,
     config: MediatorConfig,
+    pod_tunnels: PodTunnels,
 }
 
 impl<TR, R, E, D, C> Clone for WebEgressMediator<TR, R, E, D, C> {
@@ -336,6 +369,7 @@ impl<TR, R, E, D, C> Clone for WebEgressMediator<TR, R, E, D, C> {
             dialer: Arc::clone(&self.dialer),
             clock: Arc::clone(&self.clock),
             config: self.config,
+            pod_tunnels: Arc::clone(&self.pod_tunnels),
         }
     }
 }
@@ -366,6 +400,7 @@ where
                 reeval_interval_ms: config.reeval_interval_ms.clamp(1, MAX_REEVAL_INTERVAL_MS),
                 reeval_tick_sleep: config.reeval_tick_sleep,
             },
+            pod_tunnels: PodTunnels::default(),
         }
     }
 
@@ -377,6 +412,7 @@ where
         let mut state = ConnectState::new(self.clock.now_ms());
         let mut head_buf = Vec::with_capacity(1024);
         let mut chunk = [0u8; 1024];
+        let head_deadline = tokio::time::Instant::now() + HEAD_READ_TIMEOUT;
 
         let (bearer_token, sanitized_head) = loop {
             match parse_authenticated_connect_head(&head_buf) {
@@ -387,11 +423,9 @@ where
                         return Ok(HandleOutcome::BadRequest);
                     }
                     let max_read = chunk.len().min(remaining);
-                    let read_res = tokio::time::timeout(
-                        HEAD_READ_TIMEOUT,
-                        client.read(&mut chunk[..max_read]),
-                    )
-                    .await;
+                    let read_res =
+                        tokio::time::timeout_at(head_deadline, client.read(&mut chunk[..max_read]))
+                            .await;
                     match read_res {
                         Ok(Ok(0)) => return Ok(HandleOutcome::BadRequest),
                         Ok(Ok(n)) => head_buf.extend_from_slice(&chunk[..n]),
@@ -435,6 +469,14 @@ where
                 let _ = write_and_shutdown(&mut client, response).await;
                 return Ok(HandleOutcome::AuthDenied);
             }
+        };
+
+        let Some(_tunnel_slot) = PodTunnelGuard::acquire(&self.pod_tunnels, &pod_uid) else {
+            let response = state
+                .broker_rejected(self.clock.now_ms())
+                .unwrap_or(FORBIDDEN);
+            let _ = write_and_shutdown(&mut client, response).await;
+            return Ok(HandleOutcome::PolicyDenied);
         };
 
         // Validate authority (`host:port`) strictly.
@@ -755,6 +797,47 @@ mod tests {
         String::from_utf8_lossy(&out).into_owned()
     }
 
+    /// CLD-003: the CONNECT head has ONE overall deadline; trickling bytes must not extend it.
+    #[tokio::test]
+    async fn slowloris_head_trickle_is_rejected_within_overall_deadline() {
+        let mediator = WebEgressMediator::new(
+            Arc::new(MockTokenReviewer {
+                expected_token: "fake-token".into(),
+                pod_uid: "pod".into(),
+                calls: AtomicUsize::new(0),
+            }),
+            Arc::new(SequenceResolver {
+                responses: Mutex::new(vec![]),
+                calls: AtomicUsize::new(0),
+            }),
+            Arc::new(MockEvaluator::allowing(1_000_000)),
+            Arc::new(RecordingDialer::new_echo()),
+            Arc::new(ManualClock::new(1_000)),
+            MediatorConfig::default(),
+        );
+        let (mut client, server) = tokio::io::duplex(4096);
+        let trickler = tokio::spawn(async move {
+            let _ = client
+                .write_all(b"CONNECT a.example.org:443 HTTP/1.1\r\n")
+                .await;
+            for _ in 0..100 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if client.write_all(b"X").await.is_err() {
+                    return;
+                }
+            }
+        });
+        let outcome = tokio::time::timeout(
+            HEAD_READ_TIMEOUT + Duration::from_secs(2),
+            mediator.handle_connection(server),
+        )
+        .await
+        .expect("head read must end by the overall deadline")
+        .unwrap();
+        assert_eq!(outcome, HandleOutcome::BadRequest);
+        trickler.abort();
+    }
+
     /// OPUS-031 G6a: missing Proxy-Authorization -> 407, invalid token -> 403,
     /// Evaluator is NEVER called in either case.
     #[tokio::test]
@@ -986,5 +1069,48 @@ mod tests {
         assert!(resp2.starts_with("HTTP/1.1 403 "));
         assert_eq!(task2.await.unwrap(), HandleOutcome::PolicyDenied);
         assert!(dialer2.dialed.lock().unwrap().is_empty());
+    }
+
+    /// CLD-025: one authenticated pod cannot hold more than MAX_TUNNELS_PER_POD tunnels.
+    #[tokio::test]
+    async fn one_pod_cannot_exceed_per_pod_tunnel_cap() {
+        let mediator = WebEgressMediator::new(
+            Arc::new(MockTokenReviewer {
+                expected_token: "valid-projected-jwt-0123456789".into(),
+                pod_uid: "pod-uid-cld025".into(),
+                calls: AtomicUsize::new(0),
+            }),
+            Arc::new(SequenceResolver {
+                responses: Mutex::new(vec![vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]]),
+                calls: AtomicUsize::new(0),
+            }),
+            Arc::new(MockEvaluator::allowing(1_000_000)),
+            Arc::new(RecordingDialer::new_echo()),
+            Arc::new(ManualClock::new(1_000)),
+            MediatorConfig::default(),
+        );
+        let head = b"CONNECT docs.example.org:443 HTTP/1.1\r\nHost: docs.example.org:443\r\nProxy-Authorization: Bearer valid-projected-jwt-0123456789\r\n\r\n";
+        let mut open = Vec::new();
+        for i in 0..=MAX_TUNNELS_PER_POD {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let m = mediator.clone();
+            let task = tokio::spawn(async move { m.handle_connection(server).await.unwrap() });
+            client.write_all(head).await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = client.read(&mut buf).await.unwrap();
+            if i < MAX_TUNNELS_PER_POD {
+                assert!(buf[..n].starts_with(b"HTTP/1.1 200"));
+                open.push((client, task));
+            } else {
+                assert!(
+                    buf[..n].starts_with(b"HTTP/1.1 403 "),
+                    "tunnel {i} must be refused"
+                );
+                assert_eq!(task.await.unwrap(), HandleOutcome::PolicyDenied);
+            }
+        }
+        for (_client, task) in open {
+            task.abort();
+        }
     }
 }

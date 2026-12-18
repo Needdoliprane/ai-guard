@@ -310,6 +310,7 @@ async fn kill_sandbox(
         .reason
         .unwrap_or_else(|| "dashboard_emergency_kill".to_owned());
     let ks = Arc::clone(state.kill_switch());
+    let allowed = proof.authorized_data_workspaces().cloned();
     let view = service
         .kill_ephemeral_sandbox_for_human(
             tenant_uuid,
@@ -317,6 +318,7 @@ async fn kill_sandbox(
             &caller.principal_id,
             &reason,
             &ks,
+            &|id, slug| allowed.as_ref().is_none_or(|a| a.allows(id, slug)),
         )
         .await
         .map_err(map_aifm_error)?;

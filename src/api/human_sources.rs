@@ -1300,6 +1300,7 @@ impl OwnedHumanGateway {
         index: usize,
         store: &Store,
         scope: &AuthorizedScopeV1,
+        workspace_allowed: impl Fn(Option<&str>, Option<&str>) -> bool,
         approval_id: &str,
         operation_id: &str,
         decision: &str,
@@ -1312,6 +1313,7 @@ impl OwnedHumanGateway {
             store.guard_v1_record_human_approval_decision(
                 Some(access),
                 scope,
+                workspace_allowed,
                 approval_id,
                 operation_id,
                 decision,
