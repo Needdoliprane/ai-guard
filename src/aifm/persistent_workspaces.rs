@@ -1181,7 +1181,8 @@ fn verify_workspace_network_policies(pod: &Value, policies: &Value) -> Result<()
 }
 
 /// Build the hardened Kubernetes Pod manifest (PSS `restricted`, RuntimeClass verified,
-/// Zero-Secret env, dedicated `/workspace` PVC, read-only mTLS + proxy-key mounts).
+/// Zero-Secret env, dedicated `/workspace` PVC, read-only mTLS + proxy-key mounts) with
+/// default non-root UID/GID `1000:1000`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_kubernetes_workspace_pod(
     namespace: &str,
@@ -1192,6 +1193,38 @@ pub fn build_kubernetes_workspace_pod(
     proxy_key_secret_name: &str,
     ui_proxy_origin: Option<&str>,
 ) -> Result<Value, String> {
+    build_kubernetes_workspace_pod_with_ids(
+        namespace,
+        record,
+        service_account_name,
+        runtime_class_name,
+        mtls_secret_name,
+        proxy_key_secret_name,
+        ui_proxy_origin,
+        1000,
+        1000,
+    )
+}
+
+/// Build the hardened Kubernetes Pod manifest with explicit non-root UID/GID (and matching
+/// `fsGroup`). Useful when gVisor `directfs` mounts an NFSv4.1 PVC exported with a fixed
+/// `mapall` non-root UID/GID (e.g. `3101:3001` or `3102:3002`), where a mismatched container
+/// UID causes `directfs` `fchown` to fail with `EPERM`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_kubernetes_workspace_pod_with_ids(
+    namespace: &str,
+    record: &PersistentWorkspaceRecordV1,
+    service_account_name: &str,
+    runtime_class_name: &str,
+    mtls_secret_name: Option<&str>,
+    proxy_key_secret_name: &str,
+    ui_proxy_origin: Option<&str>,
+    run_as_user: u32,
+    run_as_group: u32,
+) -> Result<Value, String> {
+    if run_as_user == 0 || run_as_group == 0 {
+        return Err("workspace pod run_as_user and run_as_group must be non-root (> 0)".into());
+    }
     if runtime_class_name.trim().is_empty()
         || !(runtime_class_name.eq_ignore_ascii_case("gvisor")
             || runtime_class_name.starts_with("kata"))
@@ -1294,9 +1327,9 @@ pub fn build_kubernetes_workspace_pod(
             "terminationGracePeriodSeconds": 5,
             "securityContext": {
                 "runAsNonRoot": true,
-                "runAsUser": 1000,
-                "runAsGroup": 1000,
-                "fsGroup": 1000,
+                "runAsUser": run_as_user,
+                "runAsGroup": run_as_group,
+                "fsGroup": run_as_group,
                 "seccompProfile": { "type": "RuntimeDefault" }
             },
             "containers": [
@@ -1771,6 +1804,8 @@ pub struct KubernetesPersistentWorkspaceBackend {
     ui_proxy_origin: Option<String>,
     gateway_namespace: String,
     aifm_namespace: String,
+    workspace_run_as_user: u32,
+    workspace_run_as_group: u32,
     ready_timeout: Duration,
     ready_poll_interval: Duration,
 }
@@ -1794,6 +1829,8 @@ impl KubernetesPersistentWorkspaceBackend {
             ui_proxy_origin: None,
             gateway_namespace: "ai-guard".to_owned(),
             aifm_namespace: "ovpt-aifm".to_owned(),
+            workspace_run_as_user: 1000,
+            workspace_run_as_group: 1000,
             ready_timeout: DEFAULT_K8S_POD_READY_TIMEOUT,
             ready_poll_interval: DEFAULT_K8S_POD_POLL_INTERVAL,
         }
@@ -1836,6 +1873,20 @@ impl KubernetesPersistentWorkspaceBackend {
     ) -> Self {
         self.gateway_namespace = gateway_namespace;
         self.aifm_namespace = aifm_namespace;
+        self
+    }
+
+    pub fn with_workspace_uid_gid(
+        mut self,
+        run_as_user: Option<u32>,
+        run_as_group: Option<u32>,
+    ) -> Self {
+        if let Some(uid) = run_as_user {
+            self.workspace_run_as_user = uid;
+        }
+        if let Some(gid) = run_as_group {
+            self.workspace_run_as_group = gid;
+        }
         self
     }
 
@@ -2023,7 +2074,7 @@ impl KubernetesPersistentWorkspaceBackend {
             &self.gateway_namespace,
             &self.aifm_namespace,
         );
-        let pod = build_kubernetes_workspace_pod(
+        let pod = build_kubernetes_workspace_pod_with_ids(
             &self.namespace,
             record,
             &self.service_account_name,
@@ -2031,6 +2082,8 @@ impl KubernetesPersistentWorkspaceBackend {
             self.mtls_secret_name.as_deref(),
             &secret_name,
             self.ui_proxy_origin.as_deref(),
+            self.workspace_run_as_user,
+            self.workspace_run_as_group,
         )
         .map_err(|e| PersistentWorkspaceBackendError::new(e, false))?;
 
@@ -2712,5 +2765,38 @@ mod proxy_key_rotation_tests {
         assert_eq!(small_c["resources"]["requests"]["memory"], "128Mi");
         assert_eq!(small_c["resources"]["limits"]["cpu"], "64m");
         assert_eq!(small_c["resources"]["limits"]["memory"], "128Mi");
+
+        // Custom non-root UID/GID (e.g. TrueNAS NFSv4.1 mapall under gVisor directfs) is applied
+        // consistently to runAsUser, runAsGroup, and fsGroup while UID/GID 0 is refused fail-closed.
+        let nfs_pod = build_kubernetes_workspace_pod_with_ids(
+            "ai-guard",
+            &rec,
+            "ai-guard-unleash-workspace-worker",
+            "gvisor",
+            Some("unleash-worker-mtls"),
+            "aig-pw-ws-crb001-hmac",
+            Some("https://ws-ai-guard.dev.k8s.home.arpa"),
+            3101,
+            3001,
+        )
+        .expect("custom non-root uid/gid workspace pod");
+        assert_eq!(nfs_pod["spec"]["securityContext"]["runAsNonRoot"], true);
+        assert_eq!(nfs_pod["spec"]["securityContext"]["runAsUser"], 3101);
+        assert_eq!(nfs_pod["spec"]["securityContext"]["runAsGroup"], 3001);
+        assert_eq!(nfs_pod["spec"]["securityContext"]["fsGroup"], 3001);
+
+        let root_err = build_kubernetes_workspace_pod_with_ids(
+            "ai-guard",
+            &rec,
+            "ai-guard-unleash-workspace-worker",
+            "gvisor",
+            None,
+            "aig-pw-ws-crb001-hmac",
+            None,
+            0,
+            3001,
+        )
+        .expect_err("UID 0 must be refused fail-closed");
+        assert!(root_err.contains("non-root"));
     }
 }
