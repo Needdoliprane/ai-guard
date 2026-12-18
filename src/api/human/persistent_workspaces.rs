@@ -357,6 +357,7 @@ async fn pause_workspace(
     };
     let actor_id = caller.principal_id;
     let reason = req.reason.unwrap_or_else(|| "dashboard_pause".to_owned());
+    let allowed = proof.authorized_data_workspaces().cloned();
     let record = tokio::task::spawn_blocking(move || {
         service.pause_persistent_workspace_for_human(
             tenant_uuid,
@@ -364,6 +365,7 @@ async fn pause_workspace(
             &actor_id,
             required_owner.as_deref(),
             &reason,
+            &|id, slug| allowed.as_ref().is_none_or(|a| a.allows(id, slug)),
         )
     })
     .await
@@ -417,6 +419,7 @@ async fn kill_workspace(
         .reason
         .unwrap_or_else(|| "dashboard_kill_switch".to_owned());
     let ks = Arc::clone(state.kill_switch());
+    let allowed = proof.authorized_data_workspaces().cloned();
     let resp = tokio::task::spawn_blocking(move || {
         service.kill_persistent_workspace_for_human(
             tenant_uuid,
@@ -426,6 +429,7 @@ async fn kill_workspace(
             &reason,
             req.remove_volume,
             &ks,
+            &|id, slug| allowed.as_ref().is_none_or(|a| a.allows(id, slug)),
         )
     })
     .await

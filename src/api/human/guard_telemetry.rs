@@ -311,6 +311,11 @@ pub(super) async fn approval_decide(
             index,
             store,
             &scope,
+            |id, slug| {
+                proof
+                    .authorized_data_workspaces()
+                    .is_none_or(|allowed| allowed.allows_str(id, slug))
+            },
             &approval_id,
             &req.operation_id,
             &req.decision,

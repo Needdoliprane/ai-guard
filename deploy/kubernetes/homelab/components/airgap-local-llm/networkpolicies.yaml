@@ -2,6 +2,8 @@
 # Zero 0.0.0.0/0, zero ::/0, zero cross-stack access to Stack 1 (`ai-guard`,
 # `ovpt-aifm`, `unleash`). Workers (`ai-guard.ovpt.io/egress-mode`) are excluded
 # from `ovtp-airgap-baseline` and governed exclusively by the worker policies below.
+# CLD-011: No L4 port 53 egress rule is declared here so CiliumClusterwideNetworkPolicy
+# `ovtp-airgap-dns-l7` strictly governs internal DNS (`**.cluster.local`, `*.*.k8s.home.arpa`).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -80,18 +82,6 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: kube-system
-          podSelector:
-            matchLabels:
-              k8s-app: kube-dns
-      ports:
-        - protocol: UDP
-          port: 53
-        - protocol: TCP
-          port: 53
-    - to:
-        - namespaceSelector:
-            matchLabels:
               kubernetes.io/metadata.name: traefik
       ports:
         - protocol: TCP
@@ -109,7 +99,8 @@ spec:
         - protocol: TCP
           port: 8443
 ---
-# Ephemeral worker-v2 pods reach ONLY c12-orchestrator.ovpt-aifm-airgap:8446 and kube-dns:53.
+# Ephemeral worker-v2 pods reach ONLY c12-orchestrator.ovpt-aifm-airgap:8446.
+# Internal DNS is governed strictly by CiliumClusterwideNetworkPolicy `ovtp-airgap-dns-l7` (CLD-011).
 # They NEVER reach Internet, Stack 1, or ovtp-local-llm directly (ARB-1 Worker Zero-Secret).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -136,18 +127,6 @@ spec:
       ports:
         - protocol: TCP
           port: 8446
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: kube-system
-          podSelector:
-            matchLabels:
-              k8s-app: kube-dns
-      ports:
-        - protocol: UDP
-          port: 53
-        - protocol: TCP
-          port: 53
 ---
 # Airgap fail-closed deny-all for worker-v2-web pods (no web-egress-mediator is deployed in
 # Stack 2, and `egress_policy.web_egress_mediator` is omitted from `ai-guard-aifm-config`).

@@ -2941,80 +2941,283 @@ async fn opus_038_failed_start_destroys_the_launched_workload() {
     assert_eq!(started["generation"], 2);
 }
 
-/// OPUS-038: `.status.podIP` is empty right after `kubectl apply`; the backend must wait for the
-/// Pod to be Ready before reading it.
-#[test]
-fn opus_038_kubernetes_start_waits_for_pod_ready_before_reading_pod_ip() {
-    let dir = TempDir::new().unwrap();
-    let ready = dir.path().join("ready");
-    let kubectl = dir.path().join("kubectl");
+/// Helper: minimal in-process pinned-TLS Kubernetes API mock for OPUS-032 / OPUS-038 tests.
+struct M41MockK8sState {
+    policies: Value,
+    ready_after_gets: usize,
+    pod_gets: usize,
+    applied: bool,
+}
+
+async fn start_m41_mock_k8s(
+    dir: &Path,
+    state: Arc<Mutex<M41MockK8sState>>,
+) -> (
+    agentsandbox::aifm::KubernetesPersistentWorkspaceBackend,
+    JoinHandle<()>,
+) {
+    use agentsandbox::control_fs::PrivateFile;
+    use agentsandbox::runtime::kubernetes::{KubernetesAuthorityV1, KubernetesCredentials};
+    use std::process::Command;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio_rustls::{
+        TlsAcceptor,
+        rustls::{
+            self,
+            pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+        },
+    };
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let ca_key = dir.join("k8s-ca.key");
+    let ca_crt = dir.join("k8s-ca.crt");
+    let srv_key = dir.join("k8s-srv.key");
+    let srv_csr = dir.join("k8s-srv.csr");
+    let srv_crt = dir.join("k8s-srv.crt");
+    let srv_ext = dir.join("k8s-srv.ext");
     fs::write(
-        &kubectl,
-        format!(
-            "#!/bin/sh\ncase \"$*\" in\n\
-             *' get networkpolicy -o json') printf '{{\"items\":[]}}' ;;\n\
-             *' apply -f -') cat >/dev/null ;;\n\
-             *' wait --for=condition=Ready pod/'*) : > '{ready}' ;;\n\
-             *'jsonpath={{.status.podIP}}') [ -f '{ready}' ] && printf 10.0.0.9 ;;\n\
-             esac\nexit 0\n",
-            ready = ready.display()
-        ),
+        &srv_ext,
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n",
     )
     .unwrap();
-    fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o700)).unwrap();
-    let backend = agentsandbox::aifm::KubernetesPersistentWorkspaceBackend::new(
-        kubectl,
-        None,
+    for args in [
+        vec![
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            ca_key.to_str().unwrap(),
+            "-out",
+            ca_crt.to_str().unwrap(),
+            "-days",
+            "2",
+            "-subj",
+            "/CN=m41-k8s-ca",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
+        ],
+        vec![
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            srv_key.to_str().unwrap(),
+            "-out",
+            srv_csr.to_str().unwrap(),
+            "-subj",
+            "/CN=127.0.0.1",
+        ],
+        vec![
+            "x509",
+            "-req",
+            "-in",
+            srv_csr.to_str().unwrap(),
+            "-CA",
+            ca_crt.to_str().unwrap(),
+            "-CAkey",
+            ca_key.to_str().unwrap(),
+            "-CAcreateserial",
+            "-extfile",
+            srv_ext.to_str().unwrap(),
+            "-out",
+            srv_crt.to_str().unwrap(),
+            "-days",
+            "2",
+        ],
+    ] {
+        let out = Command::new("openssl").args(&args).output().unwrap();
+        assert!(out.status.success());
+    }
+    fs::set_permissions(&ca_crt, fs::Permissions::from_mode(0o600)).unwrap();
+    let ca_sha = hex::encode(Sha256::digest(fs::read(&ca_crt).unwrap()));
+    let tok_path = dir.join("k8s.tok");
+    fs::write(
+        &tok_path,
+        "m41-k8s-bearer-token-000000000000000000000000001",
+    )
+    .unwrap();
+    fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(&srv_crt)
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let key = PrivateKeyDer::from_pem_file(&srv_key).unwrap();
+    let cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(cfg));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let acceptor = acceptor.clone();
+            let st = Arc::clone(&state);
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut reader = BufReader::new(tls);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let target = parts.next().unwrap_or("").to_owned();
+                let mut content_len: usize = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut discard = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut discard).await;
+                }
+                let (status, body) = {
+                    let mut s = st.lock().unwrap();
+                    if method == "GET" && target == "/apis/node.k8s.io/v1/runtimeclasses/gvisor" {
+                        (
+                            200,
+                            json!({"apiVersion":"node.k8s.io/v1","kind":"RuntimeClass","metadata":{"name":"gvisor"},"handler":"runsc"}),
+                        )
+                    } else if method == "GET"
+                        && target
+                            == "/apis/networking.k8s.io/v1/namespaces/ai-guard/networkpolicies"
+                    {
+                        (200, s.policies.clone())
+                    } else if method == "POST" {
+                        s.applied = true;
+                        (
+                            201,
+                            json!({"apiVersion":"v1","kind":"Status","status":"Success"}),
+                        )
+                    } else if method == "DELETE" {
+                        (404, json!({"status":"Failure","code":404}))
+                    } else if method == "GET"
+                        && target.starts_with("/api/v1/namespaces/ai-guard/pods/")
+                    {
+                        s.pod_gets += 1;
+                        if s.pod_gets >= s.ready_after_gets {
+                            (
+                                200,
+                                json!({
+                                    "status": {
+                                        "phase": "Running",
+                                        "podIP": "10.0.0.9",
+                                        "conditions": [{"type":"Ready","status":"True"}]
+                                    }
+                                }),
+                            )
+                        } else {
+                            (
+                                200,
+                                json!({
+                                    "status": {
+                                        "phase": "Pending",
+                                        "conditions": [{"type":"Ready","status":"False"}]
+                                    }
+                                }),
+                            )
+                        }
+                    } else {
+                        (404, json!({"status":"Failure","code":404}))
+                    }
+                };
+                let payload = serde_json::to_vec(&body).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let mut stream = reader.into_inner();
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(&payload).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    let authority = KubernetesAuthorityV1::new(
+        Uuid::new_v4(),
+        &format!("https://127.0.0.1:{}", addr.port()),
+        "11111111-1111-4111-8111-111111111111",
+        "ai-guard",
+        "22222222-2222-4222-8222-222222222222",
+        &ca_sha,
+    )
+    .unwrap();
+    let backend = agentsandbox::aifm::KubernetesPersistentWorkspaceBackend::connect(
+        &authority,
+        KubernetesCredentials::bearer(
+            PrivateFile::open(&ca_crt, 65_536).unwrap(),
+            PrivateFile::open(&tok_path, 8192).unwrap(),
+        ),
         "ai-guard".into(),
         "local-path".into(),
         "ai-guard-unleash-workspace-worker".into(),
         "gvisor".into(),
         None,
-    );
+    )
+    .unwrap()
+    .with_ready_timeouts(Duration::from_secs(5), Duration::from_millis(10));
+    (backend, handle)
+}
+
+/// OPUS-038: `.status.podIP` is empty right after Pod creation; the backend must wait for the
+/// Pod to be Ready before reading it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opus_038_kubernetes_start_waits_for_pod_ready_before_reading_pod_ip() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let state = Arc::new(Mutex::new(M41MockK8sState {
+        policies: json!({ "items": [] }),
+        ready_after_gets: 2,
+        pod_gets: 0,
+        applied: false,
+    }));
+    let (backend, handle) = start_m41_mock_k8s(&root, Arc::clone(&state)).await;
     let record = workspace_record(agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1::Kubernetes);
     assert_eq!(
         backend.start_workspace(&record, &[0x42u8; 32]),
         Ok("http://10.0.0.9:3000".to_owned())
     );
+    assert!(
+        state.lock().unwrap().pod_gets >= 2,
+        "OPUS-038: backend must poll Pod status until Ready=True before returning podIP"
+    );
+    handle.abort();
 }
 
 /// OPUS-032: NetworkPolicies add up. The Ops `ovtp-app-baseline` (`app NotIn [gateway]`) selects
 /// workspace Pods, which carry no `app` label, and opens the namespace and 0.0.0.0/0:443. The start
 /// must be refused before anything is applied; the DEV overlay that excludes workspace Pods passes.
-#[test]
-fn opus_032_kubernetes_start_refuses_an_additive_wildcard_egress_policy() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opus_032_kubernetes_start_refuses_an_additive_wildcard_egress_policy() {
     let dir = TempDir::new().unwrap();
-    let applied = dir.path().join("applied");
-    let policies = dir.path().join("policies.json");
-    let kubectl = dir.path().join("kubectl");
-    fs::write(
-        &kubectl,
-        format!(
-            "#!/bin/sh\ncase \"$*\" in\n\
-             *' get networkpolicy -o json') cat '{policies}' ;;\n\
-             *' apply -f -') cat >/dev/null; : > '{applied}' ;;\n\
-             *'jsonpath={{.status.podIP}}') printf 10.0.0.9 ;;\n\
-             esac\nexit 0\n",
-            policies = policies.display(),
-            applied = applied.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o700)).unwrap();
-    let backend = agentsandbox::aifm::KubernetesPersistentWorkspaceBackend::new(
-        kubectl,
-        None,
-        "ai-guard".into(),
-        "local-path".into(),
-        "ai-guard-unleash-workspace-worker".into(),
-        "gvisor".into(),
-        None,
-    );
-    let record = workspace_record(agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1::Kubernetes);
-    let write_policies = |items: Value| {
-        let list = json!({ "apiVersion": "v1", "kind": "List", "items": items });
-        fs::write(&policies, list.to_string()).unwrap();
-    };
+    let root = dir.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     let mut baseline = json!({
         "metadata": { "name": "ovtp-app-baseline", "namespace": "ai-guard" },
         "spec": {
@@ -3031,8 +3234,15 @@ fn opus_032_kubernetes_start_refuses_an_additive_wildcard_egress_policy() {
             ]
         }
     });
+    let state = Arc::new(Mutex::new(M41MockK8sState {
+        policies: json!({ "apiVersion": "v1", "kind": "List", "items": [baseline.clone()] }),
+        ready_after_gets: 1,
+        pod_gets: 0,
+        applied: false,
+    }));
+    let (backend, handle) = start_m41_mock_k8s(&root, Arc::clone(&state)).await;
+    let record = workspace_record(agentsandbox::aifm::PersistentWorkspaceRuntimeKindV1::Kubernetes);
 
-    write_policies(json!([baseline]));
     let err = backend
         .start_workspace(&record, &[0x42u8; 32])
         .expect_err("OPUS-032: an additive wildcard-egress NetworkPolicy must block the start");
@@ -3041,11 +3251,11 @@ fn opus_032_kubernetes_start_refuses_an_additive_wildcard_egress_policy() {
         "unexpected error: {err}"
     );
     assert!(
-        !applied.exists(),
+        !state.lock().unwrap().applied,
         "OPUS-032: nothing may be applied before the policy check"
     );
 
-    // ovtp-ops DEV overlay: workspace Pods are excluded from the shared baseline.
+    // ovtp-ops DEV/QA overlay: workspace Pods are excluded from the shared baseline.
     baseline["spec"]["podSelector"]["matchExpressions"]
         .as_array_mut()
         .unwrap()
@@ -3054,14 +3264,19 @@ fn opus_032_kubernetes_start_refuses_an_additive_wildcard_egress_policy() {
             "operator": "NotIn",
             "values": ["persistent-unleash-workspace"]
         }));
-    write_policies(json!([
-        baseline,
-        build_kubernetes_workspace_network_policy("ai-guard", &record)
-    ]));
+    state.lock().unwrap().policies = json!({
+        "apiVersion": "v1",
+        "kind": "List",
+        "items": [
+            baseline,
+            build_kubernetes_workspace_network_policy("ai-guard", &record)
+        ]
+    });
     assert_eq!(
         backend.start_workspace(&record, &[0x42u8; 32]),
         Ok("http://10.0.0.9:3000".to_owned())
     );
+    handle.abort();
 }
 
 /// OPUS-032: like the Job, the workspace Pod mounts only `tls.crt`, `tls.key` and `ca.crt` from

@@ -1640,6 +1640,7 @@ impl Store {
         &self,
         access: Option<&HumanSourceAccess<'_>>,
         scope: &crate::identity::AuthorizedScopeV1,
+        workspace_allowed: impl Fn(Option<&str>, Option<&str>) -> bool,
         approval_id: &str,
         operation_id: &str,
         decision: &str,
@@ -1790,6 +1791,10 @@ impl Store {
             )
             .optional()?
             .unwrap_or((None, None));
+        if !workspace_allowed(eval_dws_id.as_deref(), eval_dws_slug.as_deref()) {
+            tx.rollback()?;
+            return Err(IdentityFailureV1::NotFound.into());
+        }
         let decided_at = chrono::Utc::now().to_rfc3339();
         let record = HumanApprovalDecisionRecord {
             operation_id: operation_id.to_owned(),

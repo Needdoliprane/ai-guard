@@ -314,10 +314,6 @@ pub enum PersistentWorkspaceBackendConfigV1 {
         guard_creds_volume: Option<String>,
     },
     Kubernetes {
-        #[serde(default = "default_kubectl_program")]
-        kubectl_program: PathBuf,
-        #[serde(default)]
-        kube_context: Option<String>,
         namespace: String,
         storage_class_name: String,
         service_account_name: String,
@@ -329,10 +325,6 @@ pub enum PersistentWorkspaceBackendConfigV1 {
 
 fn default_docker_program() -> PathBuf {
     PathBuf::from("docker")
-}
-
-fn default_kubectl_program() -> PathBuf {
-    PathBuf::from("kubectl")
 }
 
 impl PersistentWorkspaceBackendConfigV1 {
@@ -358,17 +350,12 @@ impl PersistentWorkspaceBackendConfigV1 {
                 );
             }
             Self::Kubernetes {
-                kubectl_program,
                 namespace,
                 storage_class_name,
                 service_account_name,
                 runtime_class_name,
                 ..
             } => {
-                ensure!(
-                    !kubectl_program.as_os_str().is_empty(),
-                    "persistent_workspaces kubectl_program must be non-empty"
-                );
                 ensure!(
                     valid_dns_subdomain(namespace)
                         && !storage_class_name.trim().is_empty()
@@ -558,6 +545,12 @@ impl AifmConfigV1 {
         self.egress_policy.validate()?;
         if let Some(pw) = &self.persistent_workspaces {
             pw.validate()?;
+            if let PersistentWorkspaceBackendConfigV1::Kubernetes { namespace, .. } = pw {
+                ensure!(
+                    namespace == self.kubernetes.authority.namespace(),
+                    "persistent_workspaces.namespace must match kubernetes.authority.namespace"
+                );
+            }
             // OPUS-033: a workspace UI is never served on the admin/OIDC origin.
             ensure!(
                 self.ui_proxy_origin.is_some(),
@@ -937,12 +930,15 @@ impl AifmService {
         } else {
             base_redactor.with_secrets(k8s_secrets)
         };
-        let backend = KubernetesJobBackend::connect(
-            config.kubernetes.cluster_id.clone(),
-            config.kubernetes.authority.clone(),
-            credentials,
-        )
-        .context("connect KubernetesJobBackend from AIFM config")?;
+        let backend = Arc::new(
+            KubernetesJobBackend::connect(
+                config.kubernetes.cluster_id.clone(),
+                config.kubernetes.authority.clone(),
+                credentials,
+            )
+            .context("connect KubernetesJobBackend from AIFM config")?,
+        );
+        let k8s_transport = backend.transport();
         let watched_policy_file = config.watched_policy_file.clone().or(default_policy_file);
         let options = AifmServiceRuntimeOptions {
             tenant_id: config.tenant_id,
@@ -968,7 +964,7 @@ impl AifmService {
             &config.credentials,
             initial_policy,
             initial_policy_bytes,
-            Arc::new(backend),
+            backend,
             Arc::new(SystemClock),
             &effective_redactor,
         )?;
@@ -1024,17 +1020,14 @@ impl AifmService {
                     )
                 }
                 PersistentWorkspaceBackendConfigV1::Kubernetes {
-                    kubectl_program,
-                    kube_context,
                     namespace,
                     storage_class_name,
                     service_account_name,
                     runtime_class_name,
                     mtls_secret_name,
                 } => Arc::new(
-                    crate::aifm::persistent_workspaces::KubernetesPersistentWorkspaceBackend::new(
-                        kubectl_program,
-                        kube_context,
+                    crate::aifm::persistent_workspaces::KubernetesPersistentWorkspaceBackend::from_transport(
+                        Arc::clone(&k8s_transport),
                         namespace,
                         storage_class_name,
                         service_account_name,
@@ -2254,22 +2247,27 @@ impl AifmService {
         actor_id: &str,
         required_owner: Option<&str>,
         reason: &str,
+        data_workspace_allowed: &(dyn Fn(Option<Uuid>, Option<&str>) -> bool + Sync),
     ) -> std::result::Result<PersistentWorkspaceRecordV1, AifmServiceError> {
         if !self.is_allowed_tenant(tenant_id) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
-        if let Some(owner) = required_owner {
-            let Some(record) = self.store.get_persistent_workspace(
-                self.installation_id,
-                tenant_id,
-                workspace_id,
-            )?
-            else {
-                return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
-            };
-            if record.owner_principal_id != owner {
-                return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
-            }
+        let Some(record) =
+            self.store
+                .get_persistent_workspace(self.installation_id, tenant_id, workspace_id)?
+        else {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
+        };
+        if let Some(owner) = required_owner
+            && record.owner_principal_id != owner
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if !data_workspace_allowed(
+            record.data_workspace_id,
+            record.data_workspace_slug.as_deref(),
+        ) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         self.pause_persistent_workspace_internal(tenant_id, workspace_id, actor_id, reason)
     }
@@ -2284,22 +2282,27 @@ impl AifmService {
         reason: &str,
         remove_volume: bool,
         kill_switch: &KillSwitchCoordinator,
+        data_workspace_allowed: &(dyn Fn(Option<Uuid>, Option<&str>) -> bool + Sync),
     ) -> std::result::Result<PersistentWorkspaceDeleteResponseV1, AifmServiceError> {
         if !self.is_allowed_tenant(tenant_id) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
-        if let Some(owner) = required_owner {
-            let Some(record) = self.store.get_persistent_workspace(
-                self.installation_id,
-                tenant_id,
-                workspace_id,
-            )?
-            else {
-                return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
-            };
-            if record.owner_principal_id != owner {
-                return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
-            }
+        let Some(record) =
+            self.store
+                .get_persistent_workspace(self.installation_id, tenant_id, workspace_id)?
+        else {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
+        };
+        if let Some(owner) = required_owner
+            && record.owner_principal_id != owner
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if !data_workspace_allowed(
+            record.data_workspace_id,
+            record.data_workspace_slug.as_deref(),
+        ) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
         self.kill_persistent_workspace_internal(
             tenant_id,
@@ -2508,6 +2511,7 @@ impl AifmService {
         actor_id: &str,
         reason: &str,
         kill_switch: &KillSwitchCoordinator,
+        data_workspace_allowed: &(dyn Fn(Option<Uuid>, Option<&str>) -> bool + Sync),
     ) -> std::result::Result<EphemeralSandboxViewV1, AifmServiceError> {
         if !self.is_allowed_tenant(tenant_id) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
@@ -2520,6 +2524,9 @@ impl AifmService {
         else {
             return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
         };
+        if !data_workspace_allowed(row.data_workspace_id, row.data_workspace_slug.as_deref()) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
         let now = self.clock.now_unix();
         let bounded_reason: String = reason.trim().chars().take(120).collect();
         let reason_final = if bounded_reason.is_empty() {

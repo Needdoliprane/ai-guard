@@ -29,6 +29,7 @@ use agentsandbox::{
     guard_v1::{
         APPROVAL_V1_PROFILE_ID, CONTRACT_V1_1,
         approval::HEADER_MAPPING_PROFILE,
+        kill_switch::KillSwitchCoordinator,
         policy::{GuardProfileMode, GuardV1Config, GuardV1PolicyRules, GuardV1TenantConfig},
     },
     identity::HumanCapabilityV1,
@@ -375,13 +376,23 @@ fn spawn_live_unleash_server(
 
 struct LivePwBackend {
     servers: Mutex<HashMap<Uuid, LiveUnleashServer>>,
+    removed_volumes: Mutex<Vec<Uuid>>,
 }
 
 impl LivePwBackend {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             servers: Mutex::new(HashMap::new()),
+            removed_volumes: Mutex::new(Vec::new()),
         })
+    }
+
+    fn is_running(&self, workspace_id: Uuid) -> bool {
+        self.servers.lock().unwrap().contains_key(&workspace_id)
+    }
+
+    fn volume_was_removed(&self, workspace_id: Uuid) -> bool {
+        self.removed_volumes.lock().unwrap().contains(&workspace_id)
     }
 }
 
@@ -423,6 +434,12 @@ impl PersistentWorkspaceBackend for LivePwBackend {
         remove_volume: bool,
     ) -> Result<bool, PersistentWorkspaceBackendError> {
         self.servers.lock().unwrap().remove(&record.workspace_id);
+        if remove_volume {
+            self.removed_volumes
+                .lock()
+                .unwrap()
+                .push(record.workspace_id);
+        }
         Ok(remove_volume)
     }
 }
@@ -436,7 +453,8 @@ struct M54Harness {
     addr: SocketAddr,
     client: reqwest::Client,
     store: Arc<Store>,
-    _aifm: Arc<AifmService>,
+    aifm: Arc<AifmService>,
+    pw_backend: Arc<LivePwBackend>,
     mission_backend: Arc<MockMissionBackend>,
     server_handle: JoinHandle<()>,
 }
@@ -526,7 +544,8 @@ impl M54Harness {
             &redactor,
         )
         .unwrap();
-        aifm.attach_persistent_workspace_backend(LivePwBackend::new())
+        let pw_backend = LivePwBackend::new();
+        aifm.attach_persistent_workspace_backend(pw_backend.clone())
             .unwrap();
         aifm.attach_ui_proxy_origin("https://guard.local.invalid")
             .unwrap();
@@ -592,7 +611,8 @@ impl M54Harness {
             addr,
             client,
             store,
-            _aifm: aifm,
+            aifm,
+            pw_backend,
             mission_backend,
             server_handle,
         }
@@ -1781,4 +1801,183 @@ fn oidc_enterprise_workspace_claim_paths_resolves_affectation_when_groups_absent
             .unwrap()
             .is_none()
     );
+}
+
+// ============================================================================
+// Proof 6 (CLD-008 / CLD-019): Human dashboard pause/kill of persistent
+// workspaces (incl. remove_volume=true) and emergency kill of ephemeral
+// sandboxes MUST enforce authorized OIDC data_workspace scoping BEFORE any
+// pause, kill-switch activation, pod deletion, or volume removal.
+// ============================================================================
+#[tokio::test]
+async fn human_dashboard_kill_pause_refuse_unauthorized_data_workspace() {
+    let h = M54Harness::start(None).await;
+    let ws_a = Uuid::new_v4();
+    let ws_b = Uuid::new_v4();
+    let owner_b = "user-b@tenant-a.example";
+
+    // 1. Provision & start a persistent workspace bound to data_workspace B.
+    let (st_pw, pw_b) = h
+        .create_pw(owner_b, "Atelier B", Some(ws_b), Some("ws-b"))
+        .await;
+    assert_eq!(st_pw, StatusCode::CREATED, "pw_b={pw_b}");
+    let pw_b_id = Uuid::parse_str(pw_b["workspace_id"].as_str().unwrap()).unwrap();
+    let st_start = h
+        .client
+        .post(format!(
+            "{}/api/v1/installations/{}/persistent-workspaces/{pw_b_id}/start",
+            h.base_url, h.installation_id
+        ))
+        .bearer_auth(AIFM_OP_TOKEN)
+        .json(&json!({ "data_workspace_id": ws_b }))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(st_start.as_u16(), 200);
+    assert!(h.pw_backend.is_running(pw_b_id));
+
+    // 2. Launch an ephemeral mission sandbox bound to data_workspace B.
+    let op_b = Uuid::new_v4();
+    let mission_b = Uuid::new_v4();
+    let (st_m, m_body) = h
+        .submit_mission(op_b, mission_b, Some(ws_b), Some("ws-b"))
+        .await;
+    assert_eq!(st_m, StatusCode::ACCEPTED, "mission_b={m_body}");
+    assert_eq!(h.mission_backend.live_jobs().len(), 1);
+
+    let ks = KillSwitchCoordinator::new();
+    let mut ks_rx = ks.subscribe();
+    let only_ws_a = |id: Option<Uuid>, _slug: Option<&str>| id == Some(ws_a);
+    let only_ws_b = |id: Option<Uuid>, _slug: Option<&str>| id == Some(ws_b);
+
+    // 3. Admin scoped to {ws_a} MUST get 403 on kill (remove_volume=true) of ws_b workspace,
+    //    and workspace + volume + kill-switch MUST remain completely untouched.
+    let err_kill = h
+        .aifm
+        .kill_persistent_workspace_for_human(
+            h.tenant_id,
+            pw_b_id,
+            "admin-ws-a",
+            None,
+            "unauthorized_kill",
+            true,
+            &ks,
+            &only_ws_a,
+        )
+        .expect_err("admin scoped to ws_a must not kill ws_b workspace");
+    assert_eq!(err_kill.status_code(), StatusCode::FORBIDDEN);
+    assert!(h.pw_backend.is_running(pw_b_id));
+    assert!(!h.pw_backend.volume_was_removed(pw_b_id));
+    assert!(
+        ks_rx.try_recv().is_err(),
+        "unauthorized kill must not fire any kill-switch event"
+    );
+
+    // 4. Admin scoped to {ws_a} MUST get 403 on pause of ws_b workspace; server stays running.
+    let err_pause = h
+        .aifm
+        .pause_persistent_workspace_for_human(
+            h.tenant_id,
+            pw_b_id,
+            "admin-ws-a",
+            None,
+            "unauthorized_pause",
+            &only_ws_a,
+        )
+        .expect_err("admin scoped to ws_a must not pause ws_b workspace");
+    assert_eq!(err_pause.status_code(), StatusCode::FORBIDDEN);
+    assert!(h.pw_backend.is_running(pw_b_id));
+
+    // Even the nominal owner loses control if their OIDC data_workspace scope no longer includes ws_b.
+    let err_owner_pause = h
+        .aifm
+        .pause_persistent_workspace_for_human(
+            h.tenant_id,
+            pw_b_id,
+            owner_b,
+            Some(owner_b),
+            "revoked_owner_pause",
+            &only_ws_a,
+        )
+        .expect_err("owner revoked from ws_b must not pause ws_b workspace");
+    assert_eq!(err_owner_pause.status_code(), StatusCode::FORBIDDEN);
+    assert!(h.pw_backend.is_running(pw_b_id));
+
+    // 5. Admin scoped to {ws_a} MUST get 403 on kill_ephemeral_sandbox_for_human of ws_b mission,
+    //    with ZERO Mission kill-switch activation and ZERO Job deletion.
+    let err_eph = h
+        .aifm
+        .kill_ephemeral_sandbox_for_human(
+            h.tenant_id,
+            op_b,
+            "admin-ws-a",
+            "unauthorized_eph_kill",
+            &ks,
+            &only_ws_a,
+        )
+        .await
+        .expect_err("admin scoped to ws_a must not kill ws_b ephemeral sandbox");
+    assert_eq!(err_eph.status_code(), StatusCode::FORBIDDEN);
+    assert!(
+        ks_rx.try_recv().is_err(),
+        "unauthorized ephemeral kill must not activate Mission kill-switch"
+    );
+    assert!(h.mission_backend.deleted.lock().unwrap().is_empty());
+    assert_eq!(h.mission_backend.live_jobs().len(), 1);
+
+    // Confirm persistent workspace record is still RUNNING in durable storage.
+    let listed = h
+        .aifm
+        .list_persistent_workspaces_for_human_scoped(h.tenant_id, None, Some(ws_b))
+        .unwrap();
+    assert_eq!(listed.items.len(), 1);
+    assert_eq!(format!("{:?}", listed.items[0].state), "Running");
+
+    // 6. Positive control: an admin authorized for ws_b CAN pause, kill (remove_volume=true),
+    //    and emergency-kill the ws_b ephemeral sandbox.
+    let paused = h
+        .aifm
+        .pause_persistent_workspace_for_human(
+            h.tenant_id,
+            pw_b_id,
+            "admin-ws-b",
+            None,
+            "authorized_pause",
+            &only_ws_b,
+        )
+        .expect("admin authorized for ws_b can pause ws_b workspace");
+    assert_eq!(format!("{:?}", paused.state), "Paused");
+    assert!(!h.pw_backend.is_running(pw_b_id));
+
+    let killed = h
+        .aifm
+        .kill_persistent_workspace_for_human(
+            h.tenant_id,
+            pw_b_id,
+            "admin-ws-b",
+            None,
+            "authorized_kill",
+            true,
+            &ks,
+            &only_ws_b,
+        )
+        .expect("admin authorized for ws_b can kill ws_b workspace");
+    assert!(killed.volume_removed);
+    assert!(h.pw_backend.volume_was_removed(pw_b_id));
+
+    let eph_killed = h
+        .aifm
+        .kill_ephemeral_sandbox_for_human(
+            h.tenant_id,
+            op_b,
+            "admin-ws-b",
+            "authorized_eph_kill",
+            &ks,
+            &only_ws_b,
+        )
+        .await
+        .expect("admin authorized for ws_b can kill ws_b ephemeral sandbox");
+    assert!(eph_killed.terminal);
+    assert!(h.mission_backend.live_jobs().is_empty());
 }
