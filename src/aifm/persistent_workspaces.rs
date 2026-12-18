@@ -19,9 +19,15 @@
 //!   cryptographically to `(tenant_id, owner_principal_id, workspace_id, generation)`.
 
 use crate::egress::browser_profile::verify_worker_zero_llm_secrets;
-use crate::runtime::kubernetes::runtime_class::{
-    network_policy_has_public_ip_block, network_policy_has_wildcard_egress,
+use crate::runtime::kubernetes::{
+    ExecPodError, KubernetesAuthorityV1, KubernetesCredentials, KubernetesError, KubernetesResult,
+    MissionRequestPurpose, Transport,
+    runtime_class::{
+        is_qualified_kernel_isolation_handler, network_policy_has_public_ip_block,
+        network_policy_has_wildcard_egress,
+    },
 };
+use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -30,8 +36,11 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 
 pub const PERSISTENT_WORKSPACE_SCHEMA_V1: &str = "aifm.persistent-workspace.v1";
@@ -1720,11 +1729,18 @@ impl PersistentWorkspaceBackend for DockerPersistentWorkspaceBackend {
     }
 }
 
+const DEFAULT_K8S_POD_READY_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_K8S_POD_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const DEFAULT_K8S_POD_DELETE_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_K8S_CHECKPOINT_EXEC_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Real Kubernetes persistent workspace backend enforcing PSS `restricted`,
 /// `ReadWriteOncePod` PVC, strict `NetworkPolicy`, and verified `gvisor`/`kata*` RuntimeClass.
+///
+/// Communicates 100% natively over the pinned-TLS Rust Kubernetes API [`Transport`]
+/// (REST + `v5.channel.k8s.io` WebSocket exec for checkpoints) with zero `kubectl` binary.
 pub struct KubernetesPersistentWorkspaceBackend {
-    kubectl_program: PathBuf,
-    kube_context: Option<String>,
+    transport: Arc<Transport>,
     namespace: String,
     storage_class_name: String,
     service_account_name: String,
@@ -1733,13 +1749,13 @@ pub struct KubernetesPersistentWorkspaceBackend {
     ui_proxy_origin: Option<String>,
     gateway_namespace: String,
     aifm_namespace: String,
+    ready_timeout: Duration,
+    ready_poll_interval: Duration,
 }
 
 impl KubernetesPersistentWorkspaceBackend {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        kubectl_program: PathBuf,
-        kube_context: Option<String>,
+    pub(crate) fn from_transport(
+        transport: Arc<Transport>,
         namespace: String,
         storage_class_name: String,
         service_account_name: String,
@@ -1747,8 +1763,7 @@ impl KubernetesPersistentWorkspaceBackend {
         mtls_secret_name: Option<String>,
     ) -> Self {
         Self {
-            kubectl_program,
-            kube_context,
+            transport,
             namespace,
             storage_class_name,
             service_account_name,
@@ -1757,7 +1772,34 @@ impl KubernetesPersistentWorkspaceBackend {
             ui_proxy_origin: None,
             gateway_namespace: "ai-guard".to_owned(),
             aifm_namespace: "ovpt-aifm".to_owned(),
+            ready_timeout: DEFAULT_K8S_POD_READY_TIMEOUT,
+            ready_poll_interval: DEFAULT_K8S_POD_POLL_INTERVAL,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect(
+        binding: &KubernetesAuthorityV1,
+        credentials: KubernetesCredentials,
+        namespace: String,
+        storage_class_name: String,
+        service_account_name: String,
+        runtime_class_name: String,
+        mtls_secret_name: Option<String>,
+    ) -> KubernetesResult<Self> {
+        binding.validate()?;
+        if namespace != binding.namespace() {
+            return Err(KubernetesError::InvalidAuthority);
+        }
+        let transport = Arc::new(Transport::new(binding, credentials)?);
+        Ok(Self::from_transport(
+            transport,
+            namespace,
+            storage_class_name,
+            service_account_name,
+            runtime_class_name,
+            mtls_secret_name,
+        ))
     }
 
     pub fn with_ui_proxy_origin(mut self, ui_proxy_origin: Option<String>) -> Self {
@@ -1775,77 +1817,144 @@ impl KubernetesPersistentWorkspaceBackend {
         self
     }
 
-    fn kubectl_cmd(&self) -> Command {
-        let mut cmd = Command::new(&self.kubectl_program);
-        if let Some(ctx) = &self.kube_context {
-            cmd.args(["--context", ctx]);
-        }
-        cmd.args(["-n", &self.namespace]);
-        cmd
+    pub fn with_ready_timeouts(mut self, ready_timeout: Duration, poll_interval: Duration) -> Self {
+        self.ready_timeout = ready_timeout.max(Duration::from_millis(50));
+        self.ready_poll_interval = poll_interval.max(Duration::from_millis(5));
+        self
     }
 
-    fn apply_json(&self, manifest: &Value) -> Result<(), PersistentWorkspaceBackendError> {
-        let payload = serde_json::to_vec(manifest).map_err(|e| {
-            PersistentWorkspaceBackendError::new(
-                format!("serialize k8s manifest failed: {e}"),
-                false,
-            )
-        })?;
-        let mut child = self
-            .kubectl_cmd()
-            .args(["apply", "-f", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                PersistentWorkspaceBackendError::new(
-                    format!("spawn kubectl apply failed: {e}"),
-                    true,
-                )
-            })?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&payload).map_err(|e| {
-                PersistentWorkspaceBackendError::new(
-                    format!("write kubectl stdin failed: {e}"),
-                    true,
-                )
-            })?;
+    fn run_async<F>(&self, fut: F) -> F::Output
+    where
+        F: std::future::Future + Send,
+        F::Output: Send,
+    {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => match handle.runtime_flavor() {
+                tokio::runtime::RuntimeFlavor::MultiThread => {
+                    tokio::task::block_in_place(|| handle.block_on(fut))
+                }
+                _ => std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .expect("build kubernetes workspace runtime")
+                                .block_on(fut)
+                        })
+                        .join()
+                        .expect("kubernetes workspace async bridge thread")
+                }),
+            },
+            Err(_) => tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build kubernetes workspace runtime")
+                .block_on(fut),
         }
-        let out = child.wait_with_output().map_err(|e| {
-            PersistentWorkspaceBackendError::new(format!("wait kubectl apply failed: {e}"), true)
-        })?;
-        if !out.status.success() {
-            return Err(PersistentWorkspaceBackendError::new(
-                format!(
-                    "kubectl apply failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ),
+    }
+
+    async fn upsert_merge_resource(
+        &self,
+        collection_path: &str,
+        item_path: &str,
+        kind: &str,
+        manifest: &Value,
+    ) -> Result<(), PersistentWorkspaceBackendError> {
+        match self.transport.post_json(collection_path, manifest).await {
+            Ok((200..=202, _)) => Ok(()),
+            Ok((409, _)) => match self.transport.patch_merge_json(item_path, manifest).await {
+                Ok((200..=202, _)) => Ok(()),
+                Ok((status, _)) => Err(PersistentWorkspaceBackendError::new(
+                    format!("k8s patch {kind} returned HTTP {status}"),
+                    true,
+                )),
+                Err(e) => Err(map_k8s_backend_err(&format!("patch {kind}"), e)),
+            },
+            Ok((status, _)) => Err(PersistentWorkspaceBackendError::new(
+                format!("k8s create {kind} returned HTTP {status}"),
                 true,
-            ));
+            )),
+            Err(e) => Err(map_k8s_backend_err(&format!("create {kind}"), e)),
         }
-        Ok(())
     }
-}
 
-impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
-    fn start_workspace(
+    async fn ensure_pvc_exists(
+        &self,
+        pvc_name: &str,
+        manifest: &Value,
+    ) -> Result<(), PersistentWorkspaceBackendError> {
+        let collection_path = format!(
+            "/api/v1/namespaces/{}/persistentvolumeclaims",
+            self.namespace
+        );
+        let item_path = format!("{collection_path}/{pvc_name}");
+        match self.transport.post_json(&collection_path, manifest).await {
+            Ok((200..=202, _)) => Ok(()),
+            Ok((409, _)) => match self
+                .transport
+                .get_json(&item_path, MissionRequestPurpose::Mutation)
+                .await
+            {
+                Ok((200, _)) => Ok(()),
+                Ok((status, _)) => Err(PersistentWorkspaceBackendError::new(
+                    format!("k8s get existing pvc returned HTTP {status}"),
+                    true,
+                )),
+                Err(e) => Err(map_k8s_backend_err("get existing pvc", e)),
+            },
+            Ok((status, _)) => Err(PersistentWorkspaceBackendError::new(
+                format!("k8s create pvc returned HTTP {status}"),
+                true,
+            )),
+            Err(e) => Err(map_k8s_backend_err("create pvc", e)),
+        }
+    }
+
+    async fn delete_ignore_not_found(
+        &self,
+        item_path: &str,
+        kind: &str,
+        grace_period_seconds: Option<u64>,
+    ) -> Result<u16, PersistentWorkspaceBackendError> {
+        let mut body = json!({
+            "apiVersion": "v1",
+            "kind": "DeleteOptions"
+        });
+        if let Some(grace) = grace_period_seconds {
+            body["gracePeriodSeconds"] = json!(grace);
+        }
+        let status = self
+            .transport
+            .delete_json_with_body(item_path, &body)
+            .await
+            .map_err(|e| map_k8s_backend_err(&format!("delete {kind}"), e))?;
+        if matches!(status, 200 | 202 | 404) {
+            Ok(status)
+        } else {
+            Err(PersistentWorkspaceBackendError::new(
+                format!("k8s delete {kind} returned HTTP {status}"),
+                true,
+            ))
+        }
+    }
+
+    async fn start_workspace_async(
         &self,
         record: &PersistentWorkspaceRecordV1,
         proxy_hmac_key: &[u8],
     ) -> Result<String, PersistentWorkspaceBackendError> {
-        // Verify qualified RuntimeClass exists on cluster before launching Pod.
-        let rc_check = self
-            .kubectl_cmd()
-            .args(["get", "runtimeclass", &self.runtime_class_name])
-            .output()
-            .map_err(|e| {
-                PersistentWorkspaceBackendError::new(
-                    format!("kubectl get runtimeclass failed: {e}"),
-                    true,
-                )
-            })?;
-        if !rc_check.status.success() {
+        // 1. Verify qualified RuntimeClass exists on cluster with kernel-isolation handler.
+        let rc_path = format!(
+            "/apis/node.k8s.io/v1/runtimeclasses/{}",
+            self.runtime_class_name
+        );
+        let (rc_status, rc_doc) = self
+            .transport
+            .get_json(&rc_path, MissionRequestPurpose::Mutation)
+            .await
+            .map_err(|e| map_k8s_backend_err("get runtimeclass", e))?;
+        if rc_status == 404 {
             return Err(PersistentWorkspaceBackendError::new(
                 format!(
                     "RuntimeClass '{}' not found on cluster (fail-closed)",
@@ -1854,7 +1963,21 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
                 false,
             ));
         }
+        let handler = rc_doc["handler"].as_str().unwrap_or("").trim();
+        if !is_qualified_kernel_isolation_handler(handler) {
+            return Err(PersistentWorkspaceBackendError::new(
+                format!(
+                    "RuntimeClass '{}' handler '{handler}' is not a qualified gVisor/Kata runtime (fail-closed)",
+                    self.runtime_class_name
+                ),
+                false,
+            ));
+        }
+
+        // 2. Build manifests and verify OPUS-032 additive NetworkPolicy guard BEFORE any mutation.
         let secret_name = format!("{}-hmac", record.workload_name);
+        let encoded_key = base64::engine::general_purpose::STANDARD
+            .encode(hex::encode(proxy_hmac_key).as_bytes());
         let secret_manifest = json!({
             "apiVersion": "v1",
             "kind": "Secret",
@@ -1867,8 +1990,8 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
                 }
             },
             "type": "Opaque",
-            "stringData": {
-                "ui-proxy-hmac.key": hex::encode(proxy_hmac_key),
+            "data": {
+                "ui-proxy-hmac.key": encoded_key,
             }
         });
         let pvc = build_kubernetes_workspace_pvc(&self.namespace, record, &self.storage_class_name);
@@ -1888,104 +2011,169 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
             self.ui_proxy_origin.as_deref(),
         )
         .map_err(|e| PersistentWorkspaceBackendError::new(e, false))?;
-        let policies = self
-            .kubectl_cmd()
-            .args(["get", "networkpolicy", "-o", "json"])
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| serde_json::from_slice(&out.stdout).ok())
-            .unwrap_or(Value::Null);
+
+        let np_collection = format!(
+            "/apis/networking.k8s.io/v1/namespaces/{}/networkpolicies",
+            self.namespace
+        );
+        let (np_status, policies) = self
+            .transport
+            .get_json(&np_collection, MissionRequestPurpose::Mutation)
+            .await
+            .map_err(|e| map_k8s_backend_err("list networkpolicies", e))?;
+        if np_status != 200 {
+            return Err(PersistentWorkspaceBackendError::new(
+                format!("k8s list networkpolicies returned HTTP {np_status}"),
+                true,
+            ));
+        }
         verify_workspace_network_policies(&pod, &policies)
             .map_err(|e| PersistentWorkspaceBackendError::new(e, false))?;
 
-        self.apply_json(&secret_manifest)?;
-        self.apply_json(&pvc)?;
-        self.apply_json(&netpol)?;
-        let _ = self
-            .kubectl_cmd()
-            .args([
-                "delete",
-                "pod",
-                &record.workload_name,
-                "--ignore-not-found=true",
-            ])
-            .output();
-        self.apply_json(&pod)?;
+        // 3. Apply Secret, PVC, and per-workspace NetworkPolicy via POST / merge-PATCH.
+        let sec_collection = format!("/api/v1/namespaces/{}/secrets", self.namespace);
+        let sec_item = format!("{sec_collection}/{secret_name}");
+        self.upsert_merge_resource(&sec_collection, &sec_item, "secret", &secret_manifest)
+            .await?;
 
-        let pod_ref = format!("pod/{}", record.workload_name);
-        let ready = self
-            .kubectl_cmd()
-            .args(["wait", "--for=condition=Ready", &pod_ref, "--timeout=60s"])
-            .output()
-            .map_err(|e| {
-                PersistentWorkspaceBackendError::new(format!("kubectl wait pod failed: {e}"), true)
-            })?;
-        if !ready.status.success() {
+        self.ensure_pvc_exists(&record.volume_name, &pvc).await?;
+
+        let np_name = format!("{}-netpol", record.workload_name);
+        let np_item = format!("{np_collection}/{np_name}");
+        self.upsert_merge_resource(&np_collection, &np_item, "networkpolicy", &netpol)
+            .await?;
+
+        // 4. Delete any stale Pod of the same workload name and wait until gone before recreating.
+        let pod_collection = format!("/api/v1/namespaces/{}/pods", self.namespace);
+        let pod_item = format!("{pod_collection}/{}", record.workload_name);
+        let del_status = self
+            .delete_ignore_not_found(&pod_item, "pod", Some(0))
+            .await?;
+        if del_status != 404 {
+            let wait_gone_deadline =
+                tokio::time::Instant::now() + DEFAULT_K8S_POD_DELETE_WAIT_TIMEOUT;
+            loop {
+                let (st, _) = self
+                    .transport
+                    .get_json(&pod_item, MissionRequestPurpose::Mutation)
+                    .await
+                    .map_err(|e| map_k8s_backend_err("wait pod deleted", e))?;
+                if st == 404 {
+                    break;
+                }
+                if tokio::time::Instant::now() >= wait_gone_deadline {
+                    return Err(PersistentWorkspaceBackendError::new(
+                        "previous workspace pod still terminating",
+                        true,
+                    ));
+                }
+                tokio::time::sleep(self.ready_poll_interval).await;
+            }
+        }
+
+        // Create Pod (brief retry if apiserver reports 409 immediately after delete).
+        let mut created = false;
+        for attempt in 0..4 {
+            match self.transport.post_json(&pod_collection, &pod).await {
+                Ok((200..=202, _)) => {
+                    created = true;
+                    break;
+                }
+                Ok((409, _)) if attempt < 3 => {
+                    tokio::time::sleep(self.ready_poll_interval).await;
+                }
+                Ok((status, _)) => {
+                    return Err(PersistentWorkspaceBackendError::new(
+                        format!("k8s create pod returned HTTP {status}"),
+                        true,
+                    ));
+                }
+                Err(e) => return Err(map_k8s_backend_err("create pod", e)),
+            }
+        }
+        if !created {
             return Err(PersistentWorkspaceBackendError::new(
-                format!(
-                    "workspace pod not Ready: {}",
-                    String::from_utf8_lossy(&ready.stderr).trim()
-                ),
+                "k8s create pod conflicted repeatedly",
                 true,
             ));
         }
-        let ip_out = self
-            .kubectl_cmd()
-            .args([
-                "get",
-                "pod",
-                &record.workload_name,
-                "-o",
-                "jsonpath={.status.podIP}",
-            ])
-            .output()
-            .map_err(|e| {
-                PersistentWorkspaceBackendError::new(format!("kubectl get podIP failed: {e}"), true)
-            })?;
-        let ip = String::from_utf8_lossy(&ip_out.stdout).trim().to_owned();
-        if ip.is_empty() {
-            return Err(PersistentWorkspaceBackendError::new(
-                "workspace pod started without podIP yet",
-                true,
-            ));
+
+        // 5. OPUS-038: Wait until Pod condition Ready=True AND a valid `.status.podIP` is assigned.
+        let ready_deadline = tokio::time::Instant::now() + self.ready_timeout;
+        loop {
+            let (st, pod_doc) = self
+                .transport
+                .get_json(&pod_item, MissionRequestPurpose::Observation)
+                .await
+                .map_err(|e| map_k8s_backend_err("get pod status", e))?;
+            if st == 200 {
+                let phase = pod_doc["status"]["phase"].as_str().unwrap_or("");
+                if matches!(phase, "Failed" | "Succeeded") {
+                    return Err(PersistentWorkspaceBackendError::new(
+                        format!("workspace pod terminated unexpectedly in phase '{phase}'"),
+                        true,
+                    ));
+                }
+                let is_ready = pod_doc["status"]["conditions"]
+                    .as_array()
+                    .is_some_and(|conds| {
+                        conds.iter().any(|c| {
+                            c["type"].as_str() == Some("Ready")
+                                && c["status"].as_str() == Some("True")
+                        })
+                    });
+                let pod_ip = pod_doc["status"]["podIP"].as_str().unwrap_or("").trim();
+                if is_ready && !pod_ip.is_empty() && pod_ip.parse::<IpAddr>().is_ok() {
+                    return Ok(format!(
+                        "http://{pod_ip}:{}",
+                        record.c14_relay_config.internal_ui_port
+                    ));
+                }
+            }
+            if tokio::time::Instant::now() >= ready_deadline {
+                return Err(PersistentWorkspaceBackendError::new(
+                    "workspace pod not Ready with podIP before timeout",
+                    true,
+                ));
+            }
+            tokio::time::sleep(self.ready_poll_interval).await;
         }
-        Ok(format!(
-            "http://{ip}:{}",
-            record.c14_relay_config.internal_ui_port
-        ))
+    }
+}
+
+fn map_k8s_backend_err(op: &str, err: KubernetesError) -> PersistentWorkspaceBackendError {
+    let retryable = !matches!(
+        err,
+        KubernetesError::InvalidAuthority
+            | KubernetesError::InvalidCredentials
+            | KubernetesError::ApiRejected(400 | 401 | 403 | 404 | 422)
+    );
+    PersistentWorkspaceBackendError::new(format!("k8s {op} failed: {err}"), retryable)
+}
+
+impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
+    fn start_workspace(
+        &self,
+        record: &PersistentWorkspaceRecordV1,
+        proxy_hmac_key: &[u8],
+    ) -> Result<String, PersistentWorkspaceBackendError> {
+        self.run_async(self.start_workspace_async(record, proxy_hmac_key))
     }
 
     fn pause_workspace(
         &self,
         record: &PersistentWorkspaceRecordV1,
     ) -> Result<(), PersistentWorkspaceBackendError> {
-        let out = self
-            .kubectl_cmd()
-            .args([
-                "delete",
-                "pod",
-                &record.workload_name,
-                "--grace-period=5",
-                "--ignore-not-found=true",
-            ])
-            .output()
-            .map_err(|e| {
-                PersistentWorkspaceBackendError::new(
-                    format!("kubectl delete pod failed: {e}"),
-                    true,
-                )
-            })?;
-        if !out.status.success() {
-            return Err(PersistentWorkspaceBackendError::new(
-                format!(
-                    "kubectl delete pod failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ),
-                true,
-            ));
-        }
-        Ok(())
+        let pod_item = format!(
+            "/api/v1/namespaces/{}/pods/{}",
+            self.namespace, record.workload_name
+        );
+        self.run_async(async {
+            let _ = self
+                .delete_ignore_not_found(&pod_item, "pod", Some(5))
+                .await?;
+            Ok(())
+        })
     }
 
     fn checkpoint_workspace(
@@ -1993,29 +2181,40 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
         record: &PersistentWorkspaceRecordV1,
         output_path: &Path,
     ) -> Result<(String, u64), PersistentWorkspaceBackendError> {
-        let mut child = self
-            .kubectl_cmd()
-            .args([
-                "exec",
-                &record.workload_name,
-                "--",
-                "tar",
-                "-czf",
-                "-",
-                "-C",
-                "/workspace",
-                ".",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| {
-                PersistentWorkspaceBackendError::new(
-                    format!("kubectl exec checkpoint failed: {e}"),
-                    true,
+        self.run_async(async {
+            self.transport
+                .exec_pod_stdout_to_file(
+                    &self.namespace,
+                    &record.workload_name,
+                    "unleash-worker-ui",
+                    &["tar", "-czf", "-", "-C", "/workspace", "."],
+                    output_path,
+                    MAX_WORKSPACE_SNAPSHOT_BYTES,
+                    DEFAULT_K8S_CHECKPOINT_EXEC_TIMEOUT,
                 )
-            })?;
-        finish_checkpoint(&mut child, output_path)
+                .await
+                .map_err(|err| match err {
+                    ExecPodError::ExceedsLimit => PersistentWorkspaceBackendError::new(
+                        "checkpoint exceeds 64 MiB limit",
+                        false,
+                    ),
+                    ExecPodError::NonZeroExit => {
+                        PersistentWorkspaceBackendError::new("checkpoint tar exited non-zero", true)
+                    }
+                    ExecPodError::InvalidRequest => PersistentWorkspaceBackendError::new(
+                        "invalid checkpoint exec request",
+                        false,
+                    ),
+                    ExecPodError::OutputCreate(msg) | ExecPodError::Io(msg) => {
+                        PersistentWorkspaceBackendError::new(format!("checkpoint I/O: {msg}"), true)
+                    }
+                    ExecPodError::Protocol(msg) => PersistentWorkspaceBackendError::new(
+                        format!("checkpoint exec protocol: {msg}"),
+                        true,
+                    ),
+                    ExecPodError::Transport(e) => map_k8s_backend_err("exec checkpoint", e),
+                })
+        })
     }
 
     fn kill_workspace(
@@ -2023,87 +2222,39 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
         record: &PersistentWorkspaceRecordV1,
         remove_volume: bool,
     ) -> Result<bool, PersistentWorkspaceBackendError> {
-        let pod_out = self
-            .kubectl_cmd()
-            .args([
-                "delete",
-                "pod",
-                record.workload_name.as_str(),
-                "--grace-period=0",
-                "--force",
-                "--ignore-not-found=true",
-            ])
-            .output()
-            .map_err(|e| {
-                PersistentWorkspaceBackendError::new(
-                    format!("kubectl delete pod spawn failed: {e}"),
-                    true,
-                )
-            })?;
-        if !pod_out.status.success() {
-            return Err(PersistentWorkspaceBackendError::new(
-                format!(
-                    "kubectl delete pod failed: {}",
-                    String::from_utf8_lossy(&pod_out.stderr).trim()
-                ),
-                true,
-            ));
-        }
-        let np_name = format!("{}-netpol", record.workload_name);
-        let sec_name = format!("{}-hmac", record.workload_name);
-        for (kind, name) in [
-            ("networkpolicy", np_name.as_str()),
-            ("secret", sec_name.as_str()),
-        ] {
-            let out = self
-                .kubectl_cmd()
-                .args(["delete", kind, name, "--ignore-not-found=true"])
-                .output()
-                .map_err(|e| {
-                    PersistentWorkspaceBackendError::new(
-                        format!("kubectl delete {kind} spawn failed: {e}"),
-                        true,
-                    )
-                })?;
-            if !out.status.success() {
-                return Err(PersistentWorkspaceBackendError::new(
-                    format!(
-                        "kubectl delete {kind} failed: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ),
-                    true,
-                ));
+        let pod_item = format!(
+            "/api/v1/namespaces/{}/pods/{}",
+            self.namespace, record.workload_name
+        );
+        let np_item = format!(
+            "/apis/networking.k8s.io/v1/namespaces/{}/networkpolicies/{}-netpol",
+            self.namespace, record.workload_name
+        );
+        let sec_item = format!(
+            "/api/v1/namespaces/{}/secrets/{}-hmac",
+            self.namespace, record.workload_name
+        );
+        let pvc_item = format!(
+            "/api/v1/namespaces/{}/persistentvolumeclaims/{}",
+            self.namespace, record.volume_name
+        );
+        self.run_async(async {
+            let _ = self
+                .delete_ignore_not_found(&pod_item, "pod", Some(0))
+                .await?;
+            let _ = self
+                .delete_ignore_not_found(&np_item, "networkpolicy", None)
+                .await?;
+            let _ = self
+                .delete_ignore_not_found(&sec_item, "secret", None)
+                .await?;
+            let mut removed = false;
+            if remove_volume {
+                let _ = self.delete_ignore_not_found(&pvc_item, "pvc", None).await?;
+                removed = true;
             }
-        }
-        let mut removed = false;
-        if remove_volume {
-            let out = self
-                .kubectl_cmd()
-                .args([
-                    "delete",
-                    "pvc",
-                    &record.volume_name,
-                    "--ignore-not-found=true",
-                ])
-                .output()
-                .map_err(|e| {
-                    PersistentWorkspaceBackendError::new(
-                        format!("kubectl delete pvc failed: {e}"),
-                        true,
-                    )
-                })?;
-            if !out.status.success() {
-                return Err(PersistentWorkspaceBackendError::new(
-                    format!(
-                        "kubectl delete pvc failed: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ),
-                    true,
-                ));
-            }
-            removed = true;
-        }
-        Ok(removed)
+            Ok(removed)
+        })
     }
 }
 

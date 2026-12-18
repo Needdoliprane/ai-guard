@@ -1,0 +1,83 @@
+# Isolate persistent Unleash workspaces strictly within Stack 2 Airgap (DEV).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ai-guard-persistent-workspaces-manager
+  namespace: ai-guard
+subjects:
+  - kind: ServiceAccount
+    name: ai-guard-gateway
+    namespace: ai-guard-airgap
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-guard-persistent-unleash-workspaces
+  namespace: ai-guard
+spec:
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ai-guard-airgap
+          podSelector:
+            matchLabels:
+              app: gateway
+      ports:
+        - protocol: TCP
+          port: 3000
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ai-guard-airgap
+          podSelector:
+            matchLabels:
+              app: gateway
+      ports:
+        - protocol: TCP
+          port: 8443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ovpt-aifm-airgap
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: engine-v1
+      ports:
+        - protocol: TCP
+          port: 8447
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ai-guard-workspace-ui
+  namespace: ai-guard
+spec:
+  tls:
+    - hosts:
+        - "*.ws.ai-guard-airgap.dev.k8s.home.arpa"
+      secretName: ai-guard-ws-ui-tls
+  rules:
+    - host: "*.ws.ai-guard-airgap.dev.k8s.home.arpa"
+      http:
+        paths:
+          - path: /ui-proxy/workspaces
+            pathType: Prefix
+            backend:
+              service:
+                name: gateway
+                port:
+                  number: 8787

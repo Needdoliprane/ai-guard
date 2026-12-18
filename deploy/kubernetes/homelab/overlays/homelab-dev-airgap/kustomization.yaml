@@ -11,10 +11,12 @@ resources:
   - k8s-api-egress.yaml
 components:
   - ../../components/airgap-local-llm
+  - ../../components/persistent-unleash-workspaces
 patches:
   - path: dashboard-patch.yaml
   - path: ingress-patch.yaml
   - path: pull-secrets-patch.yaml
+  - path: persistent-workspaces-patch.yaml
   - path: ingress-trusted-forwarder-patch.yaml
     target:
       kind: Deployment

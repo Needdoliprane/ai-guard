@@ -59,7 +59,7 @@ impl Transport {
         self.read_permits.close();
     }
 
-    pub(super) fn new(
+    pub(crate) fn new(
         binding: &KubernetesAuthorityV1,
         credentials: KubernetesCredentials,
     ) -> KubernetesResult<Self> {
@@ -409,6 +409,52 @@ impl Transport {
         Ok((status, value))
     }
 
+    /// Bounded JSON Merge Patch (`application/merge-patch+json`) for fixed Kubernetes paths
+    /// (uses `mutation_permits` and RBAC `"patch"` verb — never requires `"update"`).
+    /// Returns `(200|201|202, Value)` or `(404|409, Value::Null)`; rejects other statuses.
+    pub(crate) async fn patch_merge_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> KubernetesResult<(u16, serde_json::Value)> {
+        if !valid_fixed_api_path(path) {
+            return Err(KubernetesError::InvalidAuthority);
+        }
+        let bytes = serde_json::to_vec(body).map_err(|_| KubernetesError::InvalidResponse)?;
+        if bytes.is_empty() || bytes.len() > MAX_PREFLIGHT_REQUEST_BYTES {
+            return Err(KubernetesError::InvalidResponse);
+        }
+        let _permit = Self::acquire_pool_permit(&self.mutation_permits).await?;
+        self.credentials.revalidate()?;
+        let response = self
+            .client
+            .patch(format!("{}{path}", self.endpoint))
+            .header("accept", "application/json")
+            .header("content-type", "application/merge-patch+json")
+            .body(bytes)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        let status = response.status().as_u16();
+        if matches!(
+            response.status(),
+            reqwest::StatusCode::CONFLICT | reqwest::StatusCode::NOT_FOUND
+        ) {
+            let _ = read_response_bytes(response).await;
+            return Ok((status, serde_json::Value::Null));
+        }
+        if !matches!(
+            response.status(),
+            reqwest::StatusCode::OK | reqwest::StatusCode::CREATED | reqwest::StatusCode::ACCEPTED
+        ) {
+            return Err(KubernetesError::ApiRejected(status));
+        }
+        let response_bytes = read_response_bytes(response).await?;
+        let value = crate::json::decode_unique(&response_bytes, 64)
+            .map_err(|_| KubernetesError::InvalidResponse)?;
+        Ok((status, value))
+    }
+
     /// Bounded JSON DELETE with preconditions body for fixed Kubernetes paths (uses `mutation_permits`).
     /// Returns `200|202|404|409|412`; rejects other statuses.
     pub(crate) async fn delete_json_with_body(
@@ -442,6 +488,269 @@ impl Transport {
             Err(KubernetesError::ApiRejected(status))
         }
     }
+
+    /// Execute a fixed non-interactive command inside one container over the Kubernetes
+    /// `v5.channel.k8s.io` WebSocket exec subprotocol, streaming stdout (channel 1) directly
+    /// into a newly created file while draining stderr (channel 2) and verifying `v1.Status`
+    /// `Success` on channel 3. Never invokes `kubectl`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn exec_pod_stdout_to_file(
+        &self,
+        namespace: &str,
+        pod_name: &str,
+        container: &str,
+        command: &[&str],
+        output_path: &std::path::Path,
+        max_bytes: u64,
+        overall_timeout: Duration,
+    ) -> Result<(String, u64), ExecPodError> {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use reqwest::header::{
+            CONNECTION, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL, SEC_WEBSOCKET_VERSION, UPGRADE,
+        };
+        use sha2::{Digest as _, Sha256};
+        use std::io::Write as _;
+        use tokio_tungstenite::{
+            WebSocketStream,
+            tungstenite::protocol::{Message, Role, WebSocketConfig},
+        };
+
+        if !super::valid_dns_label(namespace)
+            || !super::valid_dns_label(pod_name)
+            || !super::valid_dns_label(container)
+            || command.is_empty()
+            || command
+                .iter()
+                .any(|arg| arg.is_empty() || arg.bytes().any(|b| b < 0x20 || b == 0x7f))
+        {
+            return Err(ExecPodError::InvalidRequest);
+        }
+
+        let mut query = format!(
+            "container={}&stdout=true&stderr=true",
+            percent_encode_query_component(container)
+        );
+        for arg in command {
+            query.push_str("&command=");
+            query.push_str(&percent_encode_query_component(arg));
+        }
+        let path = format!("/api/v1/namespaces/{namespace}/pods/{pod_name}/exec?{query}");
+        if !valid_fixed_api_path(&path) {
+            return Err(ExecPodError::InvalidRequest);
+        }
+
+        // Create output file exclusively before hitting the cluster so an existing file is
+        // never clobbered and partial artifacts are always cleaned up on failure.
+        let mut file = std::fs::File::create_new(output_path)
+            .map_err(|e| ExecPodError::OutputCreate(format!("{e}")))?;
+
+        let cleanup_file = |path: &std::path::Path| {
+            let _ = std::fs::remove_file(path);
+        };
+
+        let _permit = match Self::acquire_pool_permit(&self.attach_permits).await {
+            Ok(p) => p,
+            Err(e) => {
+                drop(file);
+                cleanup_file(output_path);
+                return Err(ExecPodError::Transport(e));
+            }
+        };
+        if let Err(e) = self.credentials.revalidate() {
+            drop(file);
+            cleanup_file(output_path);
+            return Err(ExecPodError::Transport(e));
+        }
+        let key = match super::session_attach::websocket_key() {
+            Ok(k) => k,
+            Err(_) => {
+                drop(file);
+                cleanup_file(output_path);
+                return Err(ExecPodError::Protocol(
+                    "websocket key generation failed".into(),
+                ));
+            }
+        };
+
+        let deadline = tokio::time::Instant::now() + overall_timeout;
+        let response = match tokio::time::timeout_at(
+            deadline,
+            self.client
+                .get(format!("{}{path}", self.endpoint))
+                .header(CONNECTION, "Upgrade")
+                .header(UPGRADE, "websocket")
+                .header(SEC_WEBSOCKET_VERSION, "13")
+                .header(SEC_WEBSOCKET_KEY, key.as_str())
+                .header(
+                    SEC_WEBSOCKET_PROTOCOL,
+                    super::session_attach::ATTACH_SUBPROTOCOL,
+                )
+                .send(),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                drop(file);
+                cleanup_file(output_path);
+                return Err(ExecPodError::Transport(transport_error(e)));
+            }
+            Err(_) => {
+                drop(file);
+                cleanup_file(output_path);
+                return Err(ExecPodError::Transport(KubernetesError::Timeout));
+            }
+        };
+
+        if super::session_attach::validate_attach_upgrade(
+            response.status().as_u16(),
+            response.headers(),
+            &key,
+        )
+        .is_err()
+        {
+            let status = response.status().as_u16();
+            drop(file);
+            cleanup_file(output_path);
+            return Err(ExecPodError::Protocol(format!(
+                "exec websocket upgrade rejected (HTTP {status})"
+            )));
+        }
+
+        let upgraded = match tokio::time::timeout_at(deadline, response.upgrade()).await {
+            Ok(Ok(u)) => u,
+            Ok(Err(e)) => {
+                drop(file);
+                cleanup_file(output_path);
+                return Err(ExecPodError::Protocol(format!("exec upgrade failed: {e}")));
+            }
+            Err(_) => {
+                drop(file);
+                cleanup_file(output_path);
+                return Err(ExecPodError::Transport(KubernetesError::Timeout));
+            }
+        };
+
+        let ws_cfg = WebSocketConfig::default()
+            .max_message_size(Some(2 * 1024 * 1024))
+            .max_frame_size(Some(2 * 1024 * 1024))
+            .accept_unmasked_frames(false);
+        let mut ws = WebSocketStream::from_raw_socket(upgraded, Role::Client, Some(ws_cfg)).await;
+
+        let mut hasher = Sha256::new();
+        let mut total_bytes: u64 = 0;
+        let mut status_ok: Option<bool> = None;
+
+        let stream_res: Result<(), ExecPodError> = async {
+            loop {
+                let next_msg = tokio::time::timeout_at(deadline, ws.next())
+                    .await
+                    .map_err(|_| ExecPodError::Transport(KubernetesError::Timeout))?;
+                let Some(frame_res) = next_msg else {
+                    break;
+                };
+                let msg = frame_res
+                    .map_err(|e| ExecPodError::Protocol(format!("exec websocket read: {e}")))?;
+                match msg {
+                    Message::Binary(payload) => {
+                        if payload.is_empty() {
+                            continue;
+                        }
+                        let channel = payload[0];
+                        let data = &payload[1..];
+                        match channel {
+                            1 => {
+                                let new_total = total_bytes.saturating_add(data.len() as u64);
+                                if new_total > max_bytes {
+                                    return Err(ExecPodError::ExceedsLimit);
+                                }
+                                file.write_all(data)
+                                    .map_err(|e| ExecPodError::Io(format!("{e}")))?;
+                                hasher.update(data);
+                                total_bytes = new_total;
+                            }
+                            2 => {
+                                // Drain stderr freely without blocking (ASTRA-179).
+                            }
+                            3 => {
+                                if data.len() > 8192 {
+                                    return Err(ExecPodError::Protocol(
+                                        "exec status payload too large".into(),
+                                    ));
+                                }
+                                let parsed: serde_json::Value = serde_json::from_slice(data)
+                                    .map_err(|_| {
+                                        ExecPodError::Protocol("invalid exec status JSON".into())
+                                    })?;
+                                status_ok = Some(parsed["status"].as_str() == Some("Success"));
+                            }
+                            255 => {
+                                // v5 channel close frame; keep draining until status/EOF.
+                            }
+                            _ => {}
+                        }
+                    }
+                    Message::Ping(ping) => {
+                        let _ =
+                            tokio::time::timeout_at(deadline, ws.send(Message::Pong(ping))).await;
+                    }
+                    Message::Pong(_) => {}
+                    Message::Close(_) => break,
+                    Message::Text(_) | Message::Frame(_) => {
+                        return Err(ExecPodError::Protocol(
+                            "unexpected non-binary frame on v5.channel.k8s.io exec".into(),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        let _ = ws.close(None).await;
+        if let Err(err) = stream_res {
+            drop(file);
+            cleanup_file(output_path);
+            return Err(err);
+        }
+        if status_ok != Some(true) {
+            drop(file);
+            cleanup_file(output_path);
+            return Err(ExecPodError::NonZeroExit);
+        }
+        if let Err(e) = file.sync_all() {
+            drop(file);
+            cleanup_file(output_path);
+            return Err(ExecPodError::Io(format!("{e}")));
+        }
+        Ok((
+            format!("sha256:{}", hex::encode(hasher.finalize())),
+            total_bytes,
+        ))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ExecPodError {
+    InvalidRequest,
+    OutputCreate(String),
+    ExceedsLimit,
+    NonZeroExit,
+    Io(String),
+    Protocol(String),
+    Transport(KubernetesError),
+}
+
+fn percent_encode_query_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 fn valid_fixed_api_path(path: &str) -> bool {

@@ -1050,9 +1050,95 @@ fn mandate_88_airgap_stack2_overlays_are_isolated_mtls_and_zero_internet() {
     assert!(cert.contains("gateway-mtls.ai-guard-airgap.svc.cluster.local"));
     assert!(!cert.contains("gateway-mtls.ai-guard.svc"));
 
-    // Cluster-read RBAC must stay scoped to kube-system + ai-guard-airgap (never Stack 1 ai-guard).
+    // Cluster-read RBAC must stay scoped to kube-system + ai-guard-airgap (never Stack 1 ai-guard
+    // and never any Secret access at cluster scope).
     let rbac = strip_comments(&manifest("components/airgap-local-llm/rbac.yaml"));
-    assert!(rbac.contains("name: ai-guard-airgap-gateway-cluster-read"));
-    assert!(rbac.contains("resourceNames: [\"kube-system\", \"ai-guard-airgap\"]"));
-    assert!(!rbac.contains("\"secrets\""));
+    let cluster_role_doc = rbac
+        .split("\n---")
+        .find(|doc| doc.contains("kind: ClusterRole\n"))
+        .expect("airgap ClusterRole");
+    assert!(cluster_role_doc.contains("name: ai-guard-airgap-gateway-cluster-read"));
+    assert!(cluster_role_doc.contains("resourceNames: [\"kube-system\", \"ai-guard-airgap\"]"));
+    assert!(!cluster_role_doc.contains("\"secrets\""));
+}
+
+/// Mini-Mandat 101 (`AIGUARD-PERSISTENT-WS-503`): all four Homelab overlays (DEV/QA × Cloud/Airgap)
+/// enable `components/persistent-unleash-workspaces`, complete least-privilege namespace-scoped RBAC
+/// on `Role/ai-guard-gateway-missions` (zero cluster elevation, zero `secrets` list/watch), and
+/// keep Stack 2 Airgap peers/Ingress/RoleBinding strictly isolated from Stack 1 Cloud.
+#[test]
+fn mandate_101_persistent_unleash_workspaces_enabled_in_all_four_homelab_overlays() {
+    let manifest = |rel: &str| read_manifest(&format!("deploy/kubernetes/homelab/{rel}"));
+    let strip_comments = |raw: &str| -> String {
+        raw.lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    for overlay in ["dev", "qa", "homelab-dev-airgap", "homelab-qa-airgap"] {
+        let kust = strip_comments(&manifest(&format!("overlays/{overlay}/kustomization.yaml")));
+        assert!(
+            kust.lines()
+                .any(|l| l.trim() == "- ../../components/persistent-unleash-workspaces"),
+            "M101: overlays/{overlay}/kustomization.yaml must include components/persistent-unleash-workspaces"
+        );
+    }
+
+    for rel in [
+        "components/interconnect-aifm-guardport/rbac.yaml",
+        "components/airgap-local-llm/rbac.yaml",
+    ] {
+        let rbac = strip_comments(&manifest(rel));
+        let role_doc = rbac
+            .split("\n---")
+            .find(|doc| {
+                doc.contains("kind: Role\n") && doc.contains("name: ai-guard-gateway-missions")
+            })
+            .unwrap_or_else(|| panic!("{rel} missing Role/ai-guard-gateway-missions"));
+        for required in [
+            "\"pods\", \"persistentvolumeclaims\"",
+            "\"get\", \"list\", \"watch\", \"create\", \"patch\", \"delete\"",
+            "\"secrets\"",
+            "\"get\", \"create\", \"patch\", \"delete\"",
+            "\"pods/exec\"",
+            "\"jobs\"",
+            "\"networkpolicies\"",
+        ] {
+            assert!(
+                role_doc.contains(required),
+                "M101: {rel} Role/ai-guard-gateway-missions missing {required}"
+            );
+        }
+        assert!(
+            !role_doc.contains("kind: ClusterRole"),
+            "M101: Role/ai-guard-gateway-missions must remain namespace-scoped"
+        );
+    }
+
+    let qa_ing = strip_comments(&manifest("overlays/qa/workspace-ui-ingress-patch.yaml"));
+    assert!(qa_ing.contains("*.ws.ai-guard.qa.k8s.home.arpa"));
+
+    for (env_name, expected_host) in [
+        ("dev", "*.ws.ai-guard-airgap.dev.k8s.home.arpa"),
+        ("qa", "*.ws.ai-guard-airgap.qa.k8s.home.arpa"),
+    ] {
+        let patch = strip_comments(&manifest(&format!(
+            "overlays/homelab-{env_name}-airgap/persistent-workspaces-patch.yaml"
+        )));
+        for required in [
+            "kind: RoleBinding",
+            "namespace: ai-guard-airgap",
+            "kubernetes.io/metadata.name: ai-guard-airgap",
+            "kubernetes.io/metadata.name: ovpt-aifm-airgap",
+            expected_host,
+        ] {
+            assert!(
+                patch.contains(required),
+                "M101: homelab-{env_name}-airgap/persistent-workspaces-patch.yaml missing {required}"
+            );
+        }
+        assert!(!patch.contains("kubernetes.io/metadata.name: ai-guard\n"));
+        assert!(!patch.contains("kubernetes.io/metadata.name: ovpt-aifm\n"));
+    }
 }

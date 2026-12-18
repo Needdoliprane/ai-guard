@@ -74,7 +74,8 @@ pub use runtime_class::RuntimeClassObservation;
 pub use session_attach::{DEFAULT_MAX_CONCURRENT_ATTACH, MAX_CONFIGURABLE_ATTACH_SLOTS};
 pub use session_claim::KubernetesSessionStorageRequestV2;
 pub use session_instance::KubernetesSessionWorkspaceClaimV2;
-use transport::{StandaloneTokenReviewTransport, Transport};
+use transport::StandaloneTokenReviewTransport;
+pub(crate) use transport::{ExecPodError, Transport};
 
 enum TokenReviewBackend {
     Authority(Transport),
