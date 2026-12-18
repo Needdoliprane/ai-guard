@@ -970,6 +970,10 @@ pub fn build_kubernetes_workspace_network_policy(
 /// Same strict `NetworkPolicy` as [`build_kubernetes_workspace_network_policy`], parameterized by
 /// the server-authoritative gateway and AIFM peer namespaces so isolated stacks (e.g.
 /// `ai-guard-airgap` / `ovpt-aifm-airgap`) never receive cross-stack selectors.
+///
+/// CLD-011: Stack 2 Airgap namespaces (`*-airgap`) omit the L4 UDP/TCP 53 `kube-dns` egress rule
+/// so CiliumClusterwideNetworkPolicy `ovtp-airgap-dns-l7` strictly governs internal DNS
+/// (`**.cluster.local`, `*.*.k8s.home.arpa`) without an L4 wildcard bypass.
 pub fn build_kubernetes_workspace_network_policy_for_peers(
     namespace: &str,
     record: &PersistentWorkspaceRecordV1,
@@ -977,6 +981,9 @@ pub fn build_kubernetes_workspace_network_policy_for_peers(
     aifm_namespace: &str,
 ) -> Value {
     let ui_port = record.c14_relay_config.internal_ui_port;
+    let is_airgap = namespace.ends_with("-airgap")
+        || gateway_namespace.ends_with("-airgap")
+        || aifm_namespace.ends_with("-airgap");
     let mut np_labels = serde_json::Map::from_iter([
         ("app.kubernetes.io/managed-by".into(), json!("ai-guard")),
         (
@@ -989,6 +996,68 @@ pub fn build_kubernetes_workspace_network_policy_for_peers(
             "ovpt.io/data-workspace-id".into(),
             json!(dws_id.to_string()),
         );
+    }
+    let mut egress = vec![
+        json!({
+            "to": [
+                {
+                    "namespaceSelector": {
+                        "matchLabels": {
+                            "kubernetes.io/metadata.name": gateway_namespace
+                        }
+                    },
+                    "podSelector": {
+                        "matchLabels": {
+                            "app": "gateway"
+                        }
+                    }
+                }
+            ],
+            "ports": [
+                { "protocol": "TCP", "port": 8443 }
+            ]
+        }),
+        json!({
+            "to": [
+                {
+                    "namespaceSelector": {
+                        "matchLabels": {
+                            "kubernetes.io/metadata.name": aifm_namespace
+                        }
+                    },
+                    "podSelector": {
+                        "matchLabels": {
+                            "app.kubernetes.io/name": "engine-v1"
+                        }
+                    }
+                }
+            ],
+            "ports": [
+                { "protocol": "TCP", "port": 8447 }
+            ]
+        }),
+    ];
+    if !is_airgap {
+        egress.push(json!({
+            "to": [
+                {
+                    "namespaceSelector": {
+                        "matchLabels": {
+                            "kubernetes.io/metadata.name": "kube-system"
+                        }
+                    },
+                    "podSelector": {
+                        "matchLabels": {
+                            "k8s-app": "kube-dns"
+                        }
+                    }
+                }
+            ],
+            "ports": [
+                { "protocol": "UDP", "port": 53 },
+                { "protocol": "TCP", "port": 53 }
+            ]
+        }));
     }
     json!({
         "apiVersion": "networking.k8s.io/v1",
@@ -1026,66 +1095,7 @@ pub fn build_kubernetes_workspace_network_policy_for_peers(
                     ]
                 }
             ],
-            "egress": [
-                {
-                    "to": [
-                        {
-                            "namespaceSelector": {
-                                "matchLabels": {
-                                    "kubernetes.io/metadata.name": gateway_namespace
-                                }
-                            },
-                            "podSelector": {
-                                "matchLabels": {
-                                    "app": "gateway"
-                                }
-                            }
-                        }
-                    ],
-                    "ports": [
-                        { "protocol": "TCP", "port": 8443 }
-                    ]
-                },
-                {
-                    "to": [
-                        {
-                            "namespaceSelector": {
-                                "matchLabels": {
-                                    "kubernetes.io/metadata.name": aifm_namespace
-                                }
-                            },
-                            "podSelector": {
-                                "matchLabels": {
-                                    "app.kubernetes.io/name": "engine-v1"
-                                }
-                            }
-                        }
-                    ],
-                    "ports": [
-                        { "protocol": "TCP", "port": 8447 }
-                    ]
-                },
-                {
-                    "to": [
-                        {
-                            "namespaceSelector": {
-                                "matchLabels": {
-                                    "kubernetes.io/metadata.name": "kube-system"
-                                }
-                            },
-                            "podSelector": {
-                                "matchLabels": {
-                                    "k8s-app": "kube-dns"
-                                }
-                            }
-                        }
-                    ],
-                    "ports": [
-                        { "protocol": "UDP", "port": 53 },
-                        { "protocol": "TCP", "port": 53 }
-                    ]
-                }
-            ]
+            "egress": egress
         }
     })
 }
@@ -2592,5 +2602,15 @@ mod proxy_key_rotation_tests {
         let serialized = np.to_string();
         assert!(!serialized.contains("\"kubernetes.io/metadata.name\":\"ovpt-aifm\""));
         assert!(!serialized.contains("\"kubernetes.io/metadata.name\":\"ai-guard\""));
+        // CLD-011: Airgap per-workspace NetworkPolicy omits L4 port 53 so CCNP
+        // `ovtp-airgap-dns-l7` governs internal DNS without wildcard bypass.
+        assert_eq!(np["spec"]["egress"].as_array().unwrap().len(), 2);
+        assert!(!serialized.contains("kube-dns"));
+        assert!(!serialized.contains("\"port\":53"));
+
+        // Stack 1 Cloud preserves CoreDNS L4 egress unchanged (OPUS-107).
+        let cloud_np = build_kubernetes_workspace_network_policy("ai-guard", &rec);
+        assert_eq!(cloud_np["spec"]["egress"].as_array().unwrap().len(), 3);
+        assert!(cloud_np.to_string().contains("kube-dns"));
     }
 }

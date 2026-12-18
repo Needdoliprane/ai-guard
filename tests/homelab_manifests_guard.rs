@@ -1142,3 +1142,42 @@ fn mandate_101_persistent_unleash_workspaces_enabled_in_all_four_homelab_overlay
         assert!(!patch.contains("kubernetes.io/metadata.name: ovpt-aifm\n"));
     }
 }
+
+/// Mandat 113 (`CLD-011`): Stack 2 Airgap NetworkPolicies MUST NOT declare L4 port 53
+/// egress rules (which would union-bypass `CiliumClusterwideNetworkPolicy/ovtp-airgap-dns-l7`
+/// into wildcard recursive DNS), while Stack 1 Cloud manifests keep their explicit CoreDNS rules.
+#[test]
+fn mandate_113_cld_011_airgap_networkpolicies_omit_l4_dns_port_53_while_cloud_keeps_it() {
+    let manifest = |rel: &str| read_manifest(&format!("deploy/kubernetes/homelab/{rel}"));
+    let strip_comments = |raw: &str| -> String {
+        raw.lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    for airgap_file in [
+        "components/airgap-local-llm/networkpolicies.yaml",
+        "overlays/homelab-dev-airgap/persistent-workspaces-patch.yaml",
+        "overlays/homelab-qa-airgap/persistent-workspaces-patch.yaml",
+    ] {
+        let body = strip_comments(&manifest(airgap_file));
+        assert!(
+            !body.contains("port: 53") && !body.contains("kube-dns"),
+            "CLD-011: Airgap manifest {airgap_file} must not declare L4 DNS port 53 / kube-dns"
+        );
+    }
+
+    for cloud_file in [
+        "components/aifm-worker-v2-egress/networkpolicies.yaml",
+        "components/persistent-unleash-workspaces/networkpolicy.yaml",
+        "components/web-egress-mediator/networkpolicies.yaml",
+    ] {
+        let body = strip_comments(&manifest(cloud_file));
+        assert!(
+            body.contains("kube-dns")
+                && (body.contains("port: 53") || body.contains("\"port\": 53")),
+            "CLD-011: Stack 1 Cloud manifest {cloud_file} must preserve its CoreDNS rule"
+        );
+    }
+}
