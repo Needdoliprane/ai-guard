@@ -227,6 +227,7 @@ export function SessionsView({
   const [selectedTargetId, setSelectedTargetId] = useState("");
   const [useConversation, setUseConversation] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [adminPersonalDeckOpen, setAdminPersonalDeckOpen] = useState(false);
   const [manualTargetId, setManualTargetId] = useState("");
   const [manualRevision, setManualRevision] = useState("");
   const [prepareReceipt, setPrepareReceipt] = useState<SessionPrepareReceipt | null>(null);
@@ -1433,7 +1434,14 @@ export function SessionsView({
         </Card>
       ) : null}
 
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+      {/* In administration mode without nominative launch capability and 0 active sessions,
+          keep the disabled personal launch + conversation deck tucked behind a 1-click disclosure
+          so admins see Ephemeral Sandboxes & Persistent Workspaces cleanly above the fold. */}
+      {(() => {
+        const collapsePersonalDeck =
+          context.mode === "administration" && !offers.prepare && sessions.length === 0;
+        const deckBody = (
+          <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
         {/* Left Column: Create New Nominative Session */}
         <Card className="xl:col-span-5 flex flex-col">
           <CardHeader
@@ -1907,6 +1915,48 @@ export function SessionsView({
           </div>
         </Card>
       </div>
+        );
+        if (!collapsePersonalDeck) return deckBody;
+        return (
+          <Card data-testid="sessions-personal-launch-disclosure" className="overflow-hidden">
+            <button
+              type="button"
+              aria-expanded={adminPersonalDeckOpen}
+              data-testid="sessions-personal-launch-toggle"
+              onClick={() => setAdminPersonalDeckOpen((open) => !open)}
+              className="flex w-full items-center justify-between gap-3 px-5 py-3.5 text-left transition-colors hover:bg-[var(--surface-hover)] cursor-pointer"
+            >
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-semibold text-[var(--ink)]">
+                    {locale === "fr"
+                      ? "Sessions nominatives & canal de consignes"
+                      : "Nominative sessions & instruction channel"}
+                  </span>
+                  <Badge tone="neutral">
+                    {locale === "fr" ? "Espace personnel" : "Personal workspace"}
+                  </Badge>
+                </div>
+                <p className="mt-0.5 text-xs text-[var(--ink-muted)]">
+                  {locale === "fr"
+                    ? "Le lancement d’une session IA nominative s’effectue depuis votre espace personnel ; déployer pour inspecter ou basculer."
+                    : "Nominative AI session launches happen from your personal workspace; expand to inspect or switch."}
+                </p>
+              </div>
+              <ChevronDown
+                className={cn(
+                  "h-4 w-4 shrink-0 text-[var(--ink-muted)] transition-transform",
+                  adminPersonalDeckOpen && "rotate-180",
+                )}
+                aria-hidden="true"
+              />
+            </button>
+            {adminPersonalDeckOpen ? (
+              <div className="border-t border-[var(--border)] p-5">{deckBody}</div>
+            ) : null}
+          </Card>
+        );
+      })()}
 
       {/* Unified Active Workers Summary (when authorized) */}
       {canWorkers && workers.length > 0 ? (

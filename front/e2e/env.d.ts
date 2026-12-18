@@ -17,6 +17,7 @@ declare class Buffer extends Uint8Array {
   static byteLength(data: string | Uint8Array, encoding?: "utf8"): number;
   readUInt16BE(offset?: number): number;
   writeUInt16BE(value: number, offset?: number): number;
+  indexOf(value: string | number | Uint8Array, byteOffset?: number): number;
   toString(encoding?: "utf8" | "hex" | "base64" | "base64url"): string;
 }
 
@@ -162,6 +163,8 @@ declare module "node:http" {
   }
   export interface ClientRequest {
     on(event: "error", listener: (err: Error) => void): this;
+    on(event: "timeout", listener: () => void): this;
+    destroy(error?: Error): this;
     write(chunk: string): boolean;
     end(): void;
   }
@@ -171,6 +174,7 @@ declare module "node:http" {
     path?: string;
     method?: string;
     headers?: Record<string, string>;
+    timeout?: number;
   }
   export interface DuplexSocket {
     write(data: string | Uint8Array): boolean;
@@ -200,6 +204,7 @@ declare module "node:http" {
 declare module "node:https" {
   import type { ClientRequest, IncomingMessage, RequestOptions, ServerResponse } from "node:http";
   export interface HttpsRequestOptions extends RequestOptions {
+    ca?: string | Buffer;
     rejectUnauthorized?: boolean;
   }
   export interface HttpsServer {

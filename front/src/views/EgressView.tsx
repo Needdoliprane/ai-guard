@@ -11,6 +11,7 @@ import {
   FileText,
   Globe,
   GlobeLock,
+  MoreHorizontal,
   Plus,
   Search,
   ShieldAlert,
@@ -55,7 +56,7 @@ import { EmptyState } from "../ui/EmptyState.tsx";
 import { TableSkeleton } from "../ui/Skeleton.tsx";
 import { RelativeTime } from "../ui/RelativeTime.tsx";
 import { InspectionDrawer } from "../ui/InspectionDrawer.tsx";
-import { Tabs } from "../ui/RadixPrimitives.tsx";
+import { DropdownMenu, Tabs } from "../ui/RadixPrimitives.tsx";
 import {
   EgressPolicyWizardModal,
   type EgressWizardInitialDraft,
@@ -777,7 +778,7 @@ export function EgressView({
 
         {!endpointPending && canApproveEgress ? (
           <Button
-            variant="primary"
+            variant="accent"
             size="sm"
             data-testid="egress-open-wizard"
             onClick={() => {
@@ -891,7 +892,7 @@ export function EgressView({
                     action={
                       canApproveEgress ? (
                         <Button
-                          variant="primary"
+                          variant="secondary"
                           size="sm"
                           data-testid="egress-empty-open-wizard"
                           onClick={() => {
@@ -1036,7 +1037,7 @@ export function EgressView({
 
                             <div className="flex flex-wrap items-center gap-2 shrink-0">
                               <Button
-                                variant="ghost"
+                                variant="secondary"
                                 size="sm"
                                 data-testid="egress-inspect-btn"
                                 onClick={() => setInspectDetail({ kind: "policy", item: policy })}
@@ -1045,44 +1046,64 @@ export function EgressView({
                                 <span>{t("inspect")}</span>
                               </Button>
 
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                data-testid="egress-export-btn"
-                                onClick={() => handleExportJson(policy)}
-                              >
-                                <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span>{locale === "fr" ? "Exporter" : "Export"}</span>
-                              </Button>
+                              <DropdownMenu.Root modal={false}>
+                                <DropdownMenu.Trigger asChild>
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    data-testid="egress-policy-actions-menu"
+                                    aria-label={locale === "fr" ? "Autres actions de la règle" : "More rule actions"}
+                                  >
+                                    <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
+                                  </Button>
+                                </DropdownMenu.Trigger>
+                                <DropdownMenu.Portal>
+                                  <DropdownMenu.Content
+                                    align="end"
+                                    sideOffset={6}
+                                    className="z-50 min-w-[200px] rounded-xl border border-[var(--border-strong)] bg-[var(--surface-raised)] p-1 shadow-[var(--shadow-md)]"
+                                  >
+                                    {canApproveEgress ? (
+                                      <DropdownMenu.Item
+                                        data-testid="egress-duplicate-btn"
+                                        onSelect={() => handleDuplicate(policy)}
+                                        className="flex cursor-pointer select-none items-center gap-2.5 rounded-lg px-3 py-2 text-xs font-medium text-[var(--ink)] outline-none data-[highlighted]:bg-[var(--surface-hover)]"
+                                      >
+                                        <Copy className="h-3.5 w-3.5 text-[var(--ink-secondary)]" aria-hidden="true" />
+                                        <span>{t("duplicateRule")}</span>
+                                      </DropdownMenu.Item>
+                                    ) : null}
 
-                              {canApproveEgress ? (
-                                <Button
-                                  variant="secondary"
-                                  size="sm"
-                                  data-testid="egress-duplicate-btn"
-                                  onClick={() => handleDuplicate(policy)}
-                                >
-                                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                                  <span>{t("duplicateRule")}</span>
-                                </Button>
-                              ) : null}
+                                    <DropdownMenu.Item
+                                      data-testid="egress-export-btn"
+                                      onSelect={() => handleExportJson(policy)}
+                                      className="flex cursor-pointer select-none items-center gap-2.5 rounded-lg px-3 py-2 text-xs font-medium text-[var(--ink)] outline-none data-[highlighted]:bg-[var(--surface-hover)]"
+                                    >
+                                      <Download className="h-3.5 w-3.5 text-[var(--ink-secondary)]" aria-hidden="true" />
+                                      <span>{locale === "fr" ? "Exporter en JSON" : "Export JSON"}</span>
+                                    </DropdownMenu.Item>
 
-                              {canRevokeEgress && policy.can_manage && policy.status === "active" ? (
-                                <Button
-                                  variant="secondary"
-                                  size="sm"
-                                  data-testid="egress-revoke-btn"
-                                  onClick={() =>
-                                    setRevokeTarget({
-                                      selector: egressSelectorFromSessionId(policy.session_id),
-                                      label: humanGuardScopeLabel(policy.session_label, locale),
-                                    })
-                                  }
-                                >
-                                  <Trash2 className="h-3.5 w-3.5 text-[var(--rose-solid)]" aria-hidden="true" />
-                                  <span>{t("revokePolicy")}</span>
-                                </Button>
-                              ) : null}
+                                    {canRevokeEgress && policy.can_manage && policy.status === "active" ? (
+                                      <>
+                                        <DropdownMenu.Separator className="my-1 h-px bg-[var(--border)]" />
+                                        <DropdownMenu.Item
+                                          data-testid="egress-revoke-btn"
+                                          onSelect={() =>
+                                            setRevokeTarget({
+                                              selector: egressSelectorFromSessionId(policy.session_id),
+                                              label: humanGuardScopeLabel(policy.session_label, locale),
+                                            })
+                                          }
+                                          className="flex cursor-pointer select-none items-center gap-2.5 rounded-lg px-3 py-2 text-xs font-medium text-[var(--rose-ink)] outline-none data-[highlighted]:bg-[var(--rose-bg)]"
+                                        >
+                                          <Trash2 className="h-3.5 w-3.5 text-[var(--rose-solid)]" aria-hidden="true" />
+                                          <span>{t("revokePolicy")}</span>
+                                        </DropdownMenu.Item>
+                                      </>
+                                    ) : null}
+                                  </DropdownMenu.Content>
+                                </DropdownMenu.Portal>
+                              </DropdownMenu.Root>
                             </div>
                           </div>
 

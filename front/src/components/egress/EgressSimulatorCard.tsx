@@ -4,6 +4,7 @@ import type { HumanApiClient } from "../../human-api.ts";
 import { HumanSuperseded } from "../../human-api.ts";
 import type { EgressSimulateResultV1 } from "../../egress-model.ts";
 import { humanEgressOutcome, humanEgressReason } from "../../human-display.ts";
+import { validateEgressPortInput, validateEgressTargetInput } from "../../egress-input-validation.ts";
 import { translateControlError } from "../../human-messages.ts";
 import { useI18n } from "../../i18n/index.tsx";
 import { Card } from "../../ui/Card.tsx";
@@ -33,14 +34,16 @@ export function EgressSimulatorCard({
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (running) return;
-    const trimmedHost = host.trim();
-    const parsedPort = Number(port);
-    if (!trimmedHost) {
-      setError(locale === "fr" ? "Saisissez un nom de domaine ou une cible." : "Enter a host name or target.");
+    const hostCheck = validateEgressTargetInput(host, locale);
+    if (!hostCheck.valid) {
+      onResult(null);
+      setError(hostCheck.message);
       return;
     }
-    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
-      setError(locale === "fr" ? "Port invalide (1–65535)." : "Invalid port (1–65535).");
+    const portCheck = validateEgressPortInput(port, locale);
+    if (!portCheck.valid) {
+      onResult(null);
+      setError(portCheck.message);
       return;
     }
 
@@ -48,8 +51,8 @@ export function EgressSimulatorCard({
     setError(null);
     try {
       const res = await api.egressSimulate({
-        host: trimmedHost,
-        port: parsedPort,
+        host: hostCheck.normalized,
+        port: portCheck.port,
         protocol,
         session_id: sessionId || null,
       });
@@ -84,7 +87,7 @@ export function EgressSimulatorCard({
         </div>
       </div>
 
-      <form onSubmit={(e) => void handleSubmit(e)} className="grid grid-cols-1 gap-3 sm:grid-cols-12">
+      <form onSubmit={(e) => void handleSubmit(e)} noValidate className="grid grid-cols-1 gap-3 sm:grid-cols-12">
         <label className="sm:col-span-4 space-y-1">
           <span className="block text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
             {t("hostLabel")}
@@ -92,7 +95,12 @@ export function EgressSimulatorCard({
           <input
             type="text"
             value={host}
-            onChange={(e) => setHost(e.target.value)}
+            onChange={(e) => {
+              setHost(e.target.value);
+              if (error) setError(null);
+            }}
+            aria-invalid={error !== null}
+            aria-describedby={error ? "egress-sim-error-msg" : undefined}
             data-testid="egress-sim-host-input"
             placeholder={t("egressSimHostPlaceholder")}
             className="h-9 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg)] px-3 text-sm text-[var(--ink)] placeholder:text-[var(--ink-muted)]"
@@ -104,11 +112,15 @@ export function EgressSimulatorCard({
             {t("portLabel")}
           </span>
           <input
-            type="number"
-            min={1}
-            max={65535}
+            type="text"
+            inputMode="numeric"
             value={port}
-            onChange={(e) => setPort(e.target.value)}
+            onChange={(e) => {
+              setPort(e.target.value);
+              if (error) setError(null);
+            }}
+            aria-invalid={error !== null}
+            aria-describedby={error ? "egress-sim-error-msg" : undefined}
             data-testid="egress-sim-port-input"
             className="h-9 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--bg)] px-3 text-sm text-[var(--ink)] tabular-nums"
           />
@@ -166,6 +178,7 @@ export function EgressSimulatorCard({
 
       {error ? (
         <div
+          id="egress-sim-error-msg"
           role="alert"
           data-testid="egress-sim-error"
           className="rounded-xl border border-[var(--rose-border)] bg-[var(--rose-bg)] px-3.5 py-2.5 text-xs text-[var(--rose-ink)]"

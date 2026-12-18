@@ -308,7 +308,11 @@ test.describe("Mandat 54/56 Live E2E — Local OSS Clean Chrome vs Enterprise Qu
       expect(mdText).toContain("RH SIRH");
       expect(mdText).not.toContain(stack.adminToken);
 
-      await page.getByTestId("nav-configuration").click();
+      const directCfg = page.getByTestId("nav-configuration");
+      if (!(await directCfg.isVisible().catch(() => false))) {
+        await page.getByTestId("nav-admin-menu").click();
+      }
+      await directCfg.click();
       await expect(page.getByTestId("config-verify-integrity-btn")).toBeVisible({ timeout: 15_000 });
       await page.getByTestId("config-verify-integrity-btn").click();
       await expect(page.getByTestId("config-integrity-result")).toBeVisible({ timeout: 15_000 });

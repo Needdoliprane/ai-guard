@@ -107,6 +107,7 @@ test.describe("Egress Wizard, Live Simulation, Opt-In AI Fix, Duplicate, Revoke 
       await page.getByTestId("egress-proto-all").click();
       await expect(page.getByTestId("egress-proto-all")).toHaveAttribute("aria-pressed", "true");
       const egressExportPromise = page.waitForEvent("download");
+      await page.getByTestId("egress-policy-actions-menu").first().click();
       await page.getByTestId("egress-export-btn").first().click();
       const egressExport = await egressExportPromise;
       expect(egressExport.suggestedFilename()).toMatch(/^ai-guard-egress-rev-\d+\.json$/);
@@ -119,6 +120,7 @@ test.describe("Egress Wizard, Live Simulation, Opt-In AI Fix, Duplicate, Revoke 
       await page.keyboard.press("Escape");
 
       // 1-Click Duplicate Rule pre-fills wizard
+      await page.getByTestId("egress-policy-actions-menu").first().click();
       await page.getByTestId("egress-duplicate-btn").first().click();
       await expect(page.getByTestId("egress-wizard-step-1")).toBeVisible();
       await expect(page.getByTestId("egress-wizard-modal").getByText("api.github.com:443")).toBeVisible();
@@ -132,15 +134,19 @@ test.describe("Egress Wizard, Live Simulation, Opt-In AI Fix, Duplicate, Revoke 
       await expect(page.getByText("api.github.com")).toBeVisible({ timeout: 15_000 });
 
       // Idempotent cleanup: Revoke the test policy so consecutive E2E runs start cleanly!
-      const revokeBtn = page.getByTestId("egress-revoke-btn").first();
-      if (await revokeBtn.isVisible().catch(() => false)) {
-        await revokeBtn.click();
-        await expect(page.getByTestId("egress-revoke-dialog")).toBeVisible();
-        await Promise.all([
-          page.waitForResponse((res) => res.url().endsWith("/api/v1/egress/policies/revoke") && res.status() === 200),
-          page.getByTestId("egress-revoke-dialog-confirm").click(),
-        ]);
-        await expect(page.getByTestId("egress-revoke-dialog")).toBeHidden();
+      const actionsMenu = page.getByTestId("egress-policy-actions-menu").first();
+      if (await actionsMenu.isVisible().catch(() => false)) {
+        await actionsMenu.click();
+        const revokeBtn = page.getByTestId("egress-revoke-btn").first();
+        if (await revokeBtn.isVisible().catch(() => false)) {
+          await revokeBtn.click();
+          await expect(page.getByTestId("egress-revoke-dialog")).toBeVisible();
+          await Promise.all([
+            page.waitForResponse((res) => res.url().endsWith("/api/v1/egress/policies/revoke") && res.status() === 200),
+            page.getByTestId("egress-revoke-dialog-confirm").click(),
+          ]);
+          await expect(page.getByTestId("egress-revoke-dialog")).toBeHidden();
+        }
       }
 
       await watchdog.assertClean();

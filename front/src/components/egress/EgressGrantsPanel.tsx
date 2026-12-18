@@ -151,7 +151,7 @@ export function EgressGrantsPanel({
           description={mode === "grants" ? t("egressGrantsEmptyDesc") : t("egressRevocationsEmptyDesc")}
           action={
             mode === "grants" && canApprove ? (
-              <Button variant="primary" size="sm" onClick={onOpenWizard}>
+              <Button variant="secondary" size="sm" onClick={onOpenWizard}>
                 <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{t("egressNewTempGrantBtn")}</span>
               </Button>
