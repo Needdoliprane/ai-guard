@@ -12,10 +12,10 @@
 use super::*;
 use crate::audit::human::{
     guard_telemetry::{
-        GuardTelemetryResponseV1, HumanApprovalsResponseV1, HumanEgressAttemptsQueryV1,
-        HumanEgressAttemptsResponseV1, HumanEgressCoverageResponseV1, HumanEgressGrantsQueryV1,
-        HumanEgressGrantsResponseV1, HumanEgressPoliciesResponseV1, HumanEgressSimulateInputV1,
-        HumanEgressSimulateResponseV1, HumanEgressSummaryResponseV1,
+        GuardKillSwitchItemV1, GuardTelemetryResponseV1, HumanApprovalsResponseV1,
+        HumanEgressAttemptsQueryV1, HumanEgressAttemptsResponseV1, HumanEgressCoverageResponseV1,
+        HumanEgressGrantsQueryV1, HumanEgressGrantsResponseV1, HumanEgressPoliciesResponseV1,
+        HumanEgressSimulateInputV1, HumanEgressSimulateResponseV1, HumanEgressSummaryResponseV1,
     },
     trends::TrendWindow,
 };
@@ -118,8 +118,27 @@ pub(super) async fn guard_telemetry(
             .guard_v1
             .kill_switch()
             .active_records(Some(&tenant.tenant_id));
-        let body =
-            owned.guard_telemetry(index, store, &scope, window, &live_ks, &proof.redactor)?;
+        // CLD-047: kill-switches of other data workspaces, missions and subjects
+        // (UUID, reason, actor) stay hidden from a workspace-scoped admin; filtered
+        // before the counters and the `recent` window.
+        let allowed = proof.authorized_data_workspaces();
+        let ks_visible = |k: &GuardKillSwitchItemV1| {
+            k.subject_kind == "tenant"
+                || (k.subject_kind == "data_workspace"
+                    && allowed.is_some_and(|a| {
+                        a.allows_str(k.subject_key.strip_prefix("data_workspace:"), None)
+                    }))
+        };
+        let ks_filter = allowed.map(|_| &ks_visible as &dyn Fn(&GuardKillSwitchItemV1) -> bool);
+        let body = owned.guard_telemetry(
+            index,
+            store,
+            &scope,
+            window,
+            &live_ks,
+            ks_filter,
+            &proof.redactor,
+        )?;
         reauthenticate(&state, &proof)?;
         let (current, _, _) = selected_context(&state, &proof, &headers)?;
         if current.id != context.id

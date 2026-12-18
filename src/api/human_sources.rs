@@ -1151,6 +1151,7 @@ impl OwnedHumanGateway {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn guard_telemetry(
         &self,
         index: usize,
@@ -1158,10 +1159,20 @@ impl OwnedHumanGateway {
         scope: &AuthorizedScopeV1,
         window: crate::audit::human::trends::TrendWindow,
         live_kill_switches: &[crate::guard_v1::kill_switch::KillSwitchRecord],
+        ks_visible: Option<
+            &dyn Fn(&crate::audit::human::guard_telemetry::GuardKillSwitchItemV1) -> bool,
+        >,
         redactor: &Redactor,
     ) -> ApiResult<crate::audit::human::guard_telemetry::GuardTelemetryResponseV1> {
         self.read(index, store, |access| {
-            store.modern_guard_telemetry(access, scope, window, live_kill_switches, redactor)
+            store.modern_guard_telemetry(
+                access,
+                scope,
+                window,
+                live_kill_switches,
+                ks_visible,
+                redactor,
+            )
         })
     }
 

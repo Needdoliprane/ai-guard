@@ -510,6 +510,7 @@ impl Store {
         scope: &AuthorizedScopeV1,
         window: TrendWindow,
         live_kill_switches: &[KillSwitchRecord],
+        ks_visible: Option<&dyn Fn(&GuardKillSwitchItemV1) -> bool>,
         redactor: &Redactor,
     ) -> anyhow::Result<GuardTelemetryResponseV1> {
         self.with_modern_read(access, |tx| {
@@ -757,6 +758,10 @@ impl Store {
                 }
             }
             let mut ks_vec: Vec<(i64, GuardKillSwitchItemV1)> = ks_by_id.into_values().collect();
+            // CLD-047: scope filter before the counters and the `recent` window.
+            if let Some(visible) = ks_visible {
+                ks_vec.retain(|(_, item)| visible(item));
+            }
             ks_vec.sort_by(|a, b| {
                 b.0.cmp(&a.0)
                     .then_with(|| a.1.revocation_id.cmp(&b.1.revocation_id))
