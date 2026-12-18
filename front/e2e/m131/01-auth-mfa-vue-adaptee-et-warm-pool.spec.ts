@@ -39,16 +39,19 @@ test("01 — Auth OIDC PKCE, vue adaptée par profil, Warm-Pool K8s & badges d'i
     const k8sPodsRaw = runHomelabKubectl(profile, ["get", "pods", "-o", "json"]);
     const k8sPods = JSON.parse(k8sPodsRaw) as {
       items: Array<{
-        metadata: { name: string };
+        metadata: { name: string; deletionTimestamp?: string };
         status: { phase?: string; containerStatuses?: Array<{ ready: boolean; imageID?: string }> };
         spec: { securityContext?: { runAsNonRoot?: boolean }; runtimeClassName?: string };
       }>;
     };
     const nsLabelsRaw = runHomelabKubectl(profile, ["get", "ns", profile.namespace, "-o", "jsonpath={.metadata.labels}"]);
-    const allPodsReady = k8sPods.items.every((p) =>
+    const activePods = k8sPods.items.filter((p) => !p.metadata.deletionTimestamp);
+    const terminatingPods = k8sPods.items.length - activePods.length;
+    expect(activePods.length, `No active pods found in ${profile.namespace}`).toBeGreaterThanOrEqual(3);
+    const allPodsReady = activePods.every((p) =>
       p.status.phase === "Running" && (p.status.containerStatuses ?? []).every((c) => c.ready),
     );
-    expect(allPodsReady, `Not all pods ready in ${profile.namespace}`).toBe(true);
+    expect(allPodsReady, `Not all active pods ready in ${profile.namespace}`).toBe(true);
 
     // 2. Open System Health Modal
     const healthBtn = page.getByTestId("system-health-btn");
@@ -96,9 +99,11 @@ test("01 — Auth OIDC PKCE, vue adaptée par profil, Warm-Pool K8s & badges d'i
     try {
       await u1Ctx.addCookies(u1Handover.cookies);
       await u1Ctx.addInitScript((token: string) => {
-        const win = window as unknown as { __m131U1?: boolean };
-        if (!win.__m131U1 && window.location.pathname === "/auth/oidc/complete") {
-          win.__m131U1 = true;
+        if (
+          window.location.pathname === "/auth/oidc/complete" &&
+          !window.sessionStorage.getItem("__m131_u1_redeemed")
+        ) {
+          window.sessionStorage.setItem("__m131_u1_redeemed", "1");
           window.sessionStorage.setItem("aiguard.oidc.correlation_token", token);
         }
       }, u1Handover.correlationToken);
@@ -149,7 +154,8 @@ test("01 — Auth OIDC PKCE, vue adaptée par profil, Warm-Pool K8s & badges d'i
       },
       layer3_physical: {
         namespace: profile.namespace,
-        pods_total: k8sPods.items.length,
+        pods_active: activePods.length,
+        pods_terminating_ghosts: terminatingPods,
         all_pods_ready: allPodsReady,
         namespace_labels: nsLabelsRaw,
         build_revision: statusJson.build?.revision ?? "unknown",
@@ -164,7 +170,7 @@ test("01 — Auth OIDC PKCE, vue adaptée par profil, Warm-Pool K8s & badges d'i
 
     await session.finish({
       title: "01 — Auth OIDC PKCE, Vue Adaptée & Warm-Pool K8s",
-      summary: `Connexion OIDC PKCE réelle sur ${profile.label}, vérification de la barre de navigation simplifiée (5 onglets + menu Administration), santé système, flotte K8s (${k8sPods.items.length}/${k8sPods.items.length} pods Ready) et isolation de la vue personnelle user-1 (HTTP 403 sur /admin/configuration).`,
+      summary: `Connexion OIDC PKCE réelle sur ${profile.label}, vérification de la barre de navigation simplifiée (5 onglets + menu Administration), santé système, flotte K8s (${activePods.length}/${activePods.length} pods actifs Ready) et isolation de la vue personnelle user-1 (HTTP 403 sur /admin/configuration).`,
     });
   } catch (err) {
     await session.context.close().catch(() => {});

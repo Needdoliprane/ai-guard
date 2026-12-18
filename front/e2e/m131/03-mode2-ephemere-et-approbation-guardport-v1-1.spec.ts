@@ -3,9 +3,11 @@ import {
   loadActiveProfile,
   loadHandoffUser,
   mintApiBearerStrict,
+  pickComboboxValue,
   runHomelabKubectl,
   startCampaignSession,
   strictHttpsRequest,
+  waitForJsonResponse,
 } from "./helpers/campaign-kit.ts";
 
 test("03 — Mode 2 éphémère, preuves d'isolation & approbation GuardPort v1.1", async ({ browser }) => {
@@ -20,12 +22,13 @@ test("03 — Mode 2 éphémère, preuves d'isolation & approbation GuardPort v1.
     const { page } = session;
 
     // 1. Navigate to Sessions & Workers — verify collapsed personal launch disclosure in admin mode!
-    const [ephRes] = await Promise.all([
-      page.waitForResponse((r) => r.url().includes("/api/v1/human/ephemeral-sandboxes")),
-      page.getByTestId("nav-sessions").click(),
-    ]);
-    expect(ephRes.status()).toBe(200);
-    const ephJson = (await ephRes.json()) as { enabled?: boolean; items?: unknown[] };
+    const ephRes = await waitForJsonResponse<{ enabled?: boolean; items?: unknown[] }>(
+      page,
+      (r) => r.request().method() === "GET" && r.url().includes("/api/v1/human/ephemeral-sandboxes"),
+      () => page.getByTestId("nav-sessions").click(),
+    );
+    expect(ephRes.status).toBe(200);
+    const ephJson = ephRes.body;
     await expect(page.getByTestId("sessions-view")).toBeVisible({ timeout: 20_000 });
     await session.pause(1200);
     await session.captureStep(
@@ -46,12 +49,13 @@ test("03 — Mode 2 éphémère, preuves d'isolation & approbation GuardPort v1.
     }
 
     // 2. Navigate to Validations (GuardPort v1.1 human approvals)
-    const [apprRes] = await Promise.all([
-      page.waitForResponse((r) => r.url().includes("/api/v1/human/approvals")),
-      page.getByTestId("nav-approvals").click(),
-    ]);
-    expect(apprRes.status()).toBe(200);
-    const apprJson = (await apprRes.json()) as { items?: Array<{ approval_id: string; status: string }> };
+    const apprRes = await waitForJsonResponse<{ items?: Array<{ approval_id: string; status: string }> }>(
+      page,
+      (r) => r.request().method() === "GET" && r.url().includes("/api/v1/human/approvals"),
+      () => page.getByTestId("nav-approvals").click(),
+    );
+    expect(apprRes.status).toBe(200);
+    const apprJson = apprRes.body;
     await expect(page.getByTestId("approvals-view")).toBeVisible({ timeout: 20_000 });
     await session.pause(1000);
     await session.captureStep(
@@ -66,16 +70,20 @@ test("03 — Mode 2 éphémère, preuves d'isolation & approbation GuardPort v1.
     await page.getByTestId("open-action-simulator").click();
     await expect(page.getByTestId("action-simulator-modal")).toBeVisible({ timeout: 10_000 });
 
-    const targetInput = page.getByTestId("action-simulator-target-input");
-    await targetInput.fill("169.254.169.254:80");
-    const t0 = Date.now();
-    const [simRes] = await Promise.all([
-      page.waitForResponse((r) => r.url().endsWith("/api/v1/human/policy/simulate")),
-      page.getByTestId("action-simulator-run-btn").click(),
-    ]);
-    const simLatencyMs = Date.now() - t0;
-    expect(simRes.status()).toBe(200);
-    const simBody = (await simRes.json()) as { verdict?: string; reason_code?: string };
+    const comboTarget = page.getByTestId("simulator-target-combobox");
+    if (await comboTarget.isVisible({ timeout: 2_000 }).catch(() => false)) {
+      await pickComboboxValue(page, "simulator-target-combobox", "169.254.169.254:80");
+    } else {
+      await page.getByTestId("simulator-target-input").fill("169.254.169.254:80");
+    }
+    const simRes = await waitForJsonResponse<{ verdict?: string; reason_code?: string }>(
+      page,
+      (r) => r.request().method() === "POST" && r.url().endsWith("/api/v1/human/policy/simulate"),
+      () => page.getByTestId("simulator-run-btn").click(),
+    );
+    const simLatencyMs = simRes.latencyMs;
+    expect(simRes.status).toBe(200);
+    const simBody = simRes.body;
     expect(simBody.verdict).toBe("deny");
     await session.pause(1000);
     await session.captureStep(
@@ -133,9 +141,9 @@ test("03 — Mode 2 éphémère, preuves d'isolation & approbation GuardPort v1.
       layer2_http: {
         method: "POST",
         path: "/api/v1/human/policy/simulate",
-        status: simRes.status(),
+        status: simRes.status,
         latency_ms: simLatencyMs,
-        request_id: simRes.headers()["x-request-id"] ?? null,
+        request_id: simRes.headers["x-request-id"] ?? null,
       },
       layer3_physical: {
         ephemeral_sandboxes_enabled: Boolean(ephJson.enabled),

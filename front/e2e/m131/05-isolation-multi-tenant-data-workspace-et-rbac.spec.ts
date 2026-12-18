@@ -4,6 +4,7 @@ import {
   loadHandoffUser,
   mintApiBearerStrict,
   openAdminNav,
+  pickComboboxValue,
   preAuthenticateOidcStrict,
   startCampaignSession,
   strictHttpsRequest,
@@ -40,10 +41,24 @@ test("05 — Isolation multi-tenant (Entreprise A vs B), scoping data_workspace 
     // 2. Entreprise A creates a distinct tenant egress rule manually (`registry.npmjs.org:443`)
     await page.getByTestId("nav-egress").click();
     await expect(page.getByTestId("egress-view")).toBeVisible({ timeout: 20_000 });
+    // Ensure clean starting state before creating our private tenant rule
+    const preMenu = page.getByTestId("egress-policy-actions-menu").first();
+    if (await preMenu.isVisible({ timeout: 1_500 }).catch(() => false)) {
+      await preMenu.click();
+      const preRevoke = page.getByTestId("egress-revoke-btn").first();
+      if (await preRevoke.isVisible({ timeout: 1_500 }).catch(() => false)) {
+        await preRevoke.click();
+        await expect(page.getByTestId("egress-revoke-dialog")).toBeVisible();
+        await page.getByTestId("egress-revoke-dialog-confirm").click();
+        await expect(page.getByTestId("egress-revoke-dialog")).toBeHidden({ timeout: 15_000 });
+        await session.pause(600);
+      } else {
+        await page.keyboard.press("Escape");
+      }
+    }
     await page.getByTestId("egress-open-wizard").click();
     await expect(page.getByTestId("egress-wizard-step-1")).toBeVisible({ timeout: 10_000 });
-    const hostInput = page.getByTestId("egress-wizard-host-combobox").locator("input").first();
-    await hostInput.fill("registry.npmjs.org");
+    await pickComboboxValue(page, "egress-wizard-host-combobox", "registry.npmjs.org");
     await page.getByTestId("egress-wizard-port-input").fill("443");
     await page.getByTestId("egress-wizard-add-dest").click();
     await page.getByTestId("egress-wizard-simulate-btn").click();
@@ -54,6 +69,8 @@ test("05 — Isolation multi-tenant (Entreprise A vs B), scoping data_workspace 
       page.getByTestId("egress-wizard-confirm-btn").click(),
     ]);
     expect(commitRes.status()).toBe(200);
+    await expect(page.getByTestId("egress-wizard-modal")).toBeHidden({ timeout: 20_000 });
+    await expect(page.getByTestId("egress-policy-card").first()).toBeVisible({ timeout: 15_000 });
     await expect(page.getByText("registry.npmjs.org")).toBeVisible({ timeout: 15_000 });
     await session.captureStep(
       "entreprise-a-private-rule",
@@ -70,9 +87,11 @@ test("05 — Isolation multi-tenant (Entreprise A vs B), scoping data_workspace 
     try {
       await ctxB.addCookies(handoverB.cookies);
       await ctxB.addInitScript((token: string) => {
-        const win = window as unknown as { __m131B?: boolean };
-        if (!win.__m131B && window.location.pathname === "/auth/oidc/complete") {
-          win.__m131B = true;
+        if (
+          window.location.pathname === "/auth/oidc/complete" &&
+          !window.sessionStorage.getItem("__m131_b_redeemed")
+        ) {
+          window.sessionStorage.setItem("__m131_b_redeemed", "1");
           window.sessionStorage.setItem("aiguard.oidc.correlation_token", token);
         }
       }, handoverB.correlationToken);
