@@ -1275,6 +1275,9 @@ pub fn build_kubernetes_workspace_pod(
         );
     }
 
+    let cpu_request_m = record.resources.cpu_millicores.min(100);
+    let memory_request_mi = record.resources.memory_mib.min(256);
+
     Ok(json!({
         "apiVersion": "v1",
         "kind": "Pod",
@@ -1308,6 +1311,15 @@ pub fn build_kubernetes_workspace_pod(
                             "protocol": "TCP"
                         }
                     ],
+                    "readinessProbe": {
+                        "tcpSocket": {
+                            "port": record.c14_relay_config.internal_ui_port
+                        },
+                        "initialDelaySeconds": 1,
+                        "periodSeconds": 1,
+                        "timeoutSeconds": 2,
+                        "failureThreshold": 45
+                    },
                     "env": env_list,
                     "securityContext": {
                         "allowPrivilegeEscalation": false,
@@ -1316,8 +1328,8 @@ pub fn build_kubernetes_workspace_pod(
                     },
                     "resources": {
                         "requests": {
-                            "cpu": format!("{}m", record.resources.cpu_millicores),
-                            "memory": format!("{}Mi", record.resources.memory_mib)
+                            "cpu": format!("{cpu_request_m}m"),
+                            "memory": format!("{memory_request_mi}Mi")
                         },
                         "limits": {
                             "cpu": format!("{}m", record.resources.cpu_millicores),
@@ -2612,5 +2624,93 @@ mod proxy_key_rotation_tests {
         let cloud_np = build_kubernetes_workspace_network_policy("ai-guard", &rec);
         assert_eq!(cloud_np["spec"]["egress"].as_array().unwrap().len(), 3);
         assert!(cloud_np.to_string().contains("kube-dns"));
+    }
+
+    #[test]
+    fn crb_001_kubernetes_workspace_pod_uses_burstable_requests_and_tcp_readiness_probe() {
+        let mut rec = PersistentWorkspaceRecordV1 {
+            schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.into(),
+            workspace_id: Uuid::new_v4(),
+            installation_id: Uuid::new_v4(),
+            tenant_id: Uuid::new_v4(),
+            data_workspace_id: None,
+            data_workspace_slug: None,
+            owner_principal_id: "alice@asterive".into(),
+            owner_display_name: "Alice Martin".into(),
+            label: "CRB-001 Burstable QoS test".into(),
+            state: PersistentWorkspaceStateV1::Stopped,
+            generation: 1,
+            runtime_kind: PersistentWorkspaceRuntimeKindV1::Kubernetes,
+            image_digest: format!("sha256:{}", "c".repeat(64)),
+            image_ref: "docker.io/dolicorp/unleash@sha256:cccc".into(),
+            volume_name: "aig-pw-vol-crb001".into(),
+            workload_name: "aig-pw-ws-crb001".into(),
+            internal_ui_endpoint: None,
+            ui_base_path: format!("/ui-proxy/workspaces/{}", Uuid::new_v4()),
+            resources: PersistentWorkspaceResourcesV1 {
+                cpu_millicores: 2000,
+                memory_mib: 2048,
+                storage_gib: 10,
+                pids_limit: 256,
+            },
+            idle_sleep_secs: 1800,
+            ttl_secs: 86400,
+            c14_relay_config: PersistentWorkspaceC14RelayConfigV1 {
+                relay_url: "https://engine-v1.ovpt-aifm.svc.cluster.local:8447".into(),
+                model_profile_id: "sovereign-default".into(),
+                mtls_secret_name: Some("unleash-worker-mtls".into()),
+                guardport_url: "https://gateway-mtls.ai-guard.svc.cluster.local:8443".into(),
+                return_url: Some("https://aifm.dev.k8s.home.arpa".into()),
+                internal_ui_port: 3000,
+            },
+            latest_checkpoint_sha256: None,
+            latest_checkpoint_bytes: None,
+            storage_bytes_used: 0,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+            last_active_at: 1_700_000_000,
+            expires_at: 1_700_086_400,
+            killed_at: None,
+            kill_reason: None,
+        };
+        let pod = build_kubernetes_workspace_pod(
+            "ai-guard",
+            &rec,
+            "ai-guard-unleash-workspace-worker",
+            "gvisor",
+            Some("unleash-worker-mtls"),
+            "aig-pw-ws-crb001-hmac",
+            Some("https://ws-ai-guard.dev.k8s.home.arpa"),
+        )
+        .expect("k8s workspace pod");
+        let container = &pod["spec"]["containers"][0];
+        assert_eq!(container["resources"]["requests"]["cpu"], "100m");
+        assert_eq!(container["resources"]["requests"]["memory"], "256Mi");
+        assert_eq!(container["resources"]["limits"]["cpu"], "2000m");
+        assert_eq!(container["resources"]["limits"]["memory"], "2048Mi");
+        assert_eq!(
+            container["resources"]["limits"]["ephemeral-storage"],
+            "512Mi"
+        );
+        assert_eq!(container["readinessProbe"]["tcpSocket"]["port"], 3000);
+
+        // Smaller ceilings must never produce requests greater than limits.
+        rec.resources.cpu_millicores = 64;
+        rec.resources.memory_mib = 128;
+        let small_pod = build_kubernetes_workspace_pod(
+            "ai-guard",
+            &rec,
+            "ai-guard-unleash-workspace-worker",
+            "gvisor",
+            Some("unleash-worker-mtls"),
+            "aig-pw-ws-crb001-hmac",
+            Some("https://ws-ai-guard.dev.k8s.home.arpa"),
+        )
+        .expect("small k8s workspace pod");
+        let small_c = &small_pod["spec"]["containers"][0];
+        assert_eq!(small_c["resources"]["requests"]["cpu"], "64m");
+        assert_eq!(small_c["resources"]["requests"]["memory"], "128Mi");
+        assert_eq!(small_c["resources"]["limits"]["cpu"], "64m");
+        assert_eq!(small_c["resources"]["limits"]["memory"], "128Mi");
     }
 }
