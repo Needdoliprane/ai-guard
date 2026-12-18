@@ -4,5 +4,6 @@ resources:
   - mtls-service.yaml
   - mtls-certificate.yaml
   - mtls-networkpolicy.yaml
+  - rbac.yaml
 patches:
   - path: gateway-mtls-patch.yaml

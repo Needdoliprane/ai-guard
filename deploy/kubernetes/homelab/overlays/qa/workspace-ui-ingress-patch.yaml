@@ -1,0 +1,21 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ai-guard-workspace-ui
+  namespace: ai-guard
+spec:
+  tls:
+    - hosts:
+        - "*.ws.ai-guard.qa.k8s.home.arpa"
+      secretName: ai-guard-ws-ui-tls
+  rules:
+    - host: "*.ws.ai-guard.qa.k8s.home.arpa"
+      http:
+        paths:
+          - path: /ui-proxy/workspaces
+            pathType: Prefix
+            backend:
+              service:
+                name: gateway
+                port:
+                  number: 8787

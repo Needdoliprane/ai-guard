@@ -8,11 +8,13 @@ components:
   - ../../components/interconnect-aifm-guardport
   - ../../components/aifm-worker-v2-egress
   - ../../components/web-egress-mediator
+  - ../../components/persistent-unleash-workspaces
 patches:
   - path: dashboard-patch.yaml
   - path: ingress-patch.yaml
   - path: ingress-ha-patch.yaml
   - path: web-egress-ha-patch.yaml
+  - path: workspace-ui-ingress-patch.yaml
   - path: gateway-pvc-patch.yaml
   - path: ingress-trusted-forwarder-patch.yaml
     target:

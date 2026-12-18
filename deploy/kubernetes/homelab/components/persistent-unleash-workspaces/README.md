@@ -1,10 +1,8 @@
 # Homelab Component — Persistent Unleash Workspaces (`aifm.persistent-workspace.v1`)
 
-This optional Kustomize component defines RBAC and network policies for persistent workspaces. DEV and QA leave it disabled. The manager role is bound to the `ai-guard-gateway` ServiceAccount, the API identity that ovtp-ops provisions for the gateway; the component does not create it and never grants rights to the namespace `default` ServiceAccount. The role can read, create, patch and delete a named Secret but cannot list or watch Secrets. Before enabling the component, connect the gateway's workspace backend and qualify storage and the sandbox runtime.
+This Kustomize component defines least-privilege RBAC, network policies, and wildcard workspace UI Ingress for persistent Unleash workspaces. It is enabled in all four Homelab overlays (`overlays/dev`, `overlays/qa`, `overlays/homelab-dev-airgap`, and `overlays/homelab-qa-airgap`, with Stack 2 Airgap overlays patching the peer namespaces to `ai-guard-airgap`/`ovpt-aifm-airgap` and environment wildcard hosts). The manager role is bound to the `ai-guard-gateway` ServiceAccount, the API identity that ovtp-ops provisions for the gateway; the component never grants rights to the namespace `default` ServiceAccount. The role can read, create, patch and delete a named Secret but cannot list or watch Secrets.
 
-The DEV platform isolates Pods labelled `ai-guard.ovpt.io/component=persistent-unleash-workspace` by default. Keep the component disabled in QA until the equivalent baseline is approved and verified there.
-
-NetworkPolicies add up: the gateway refuses to start a workspace while another policy that may select its Pod opens wildcard egress. The Ops QA `ovtp-app-baseline` does, so starts fail there until workspace Pods are excluded as in DEV.
+Both DEV and QA platforms (`ovtp-app-baseline` / `ovtp-airgap-baseline`) exclude Pods labelled `ai-guard.ovpt.io/component=persistent-unleash-workspace` from wildcard egress. NetworkPolicies add up: the gateway still verifies every NetworkPolicy in the namespace fail-closed via the native Rust Kubernetes API client before launching any workspace Pod.
 
 ## Intended traffic and Pod settings
 

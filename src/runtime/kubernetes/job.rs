@@ -24,7 +24,7 @@ use super::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{fmt, future::Future, pin::Pin};
+use std::{fmt, future::Future, pin::Pin, sync::Arc};
 use uuid::Uuid;
 
 pub type BackendFuture<'a, T> =
@@ -1202,7 +1202,7 @@ pub trait MissionRuntimeBackend: Send + Sync {
 pub struct KubernetesJobBackend {
     cluster_id: String,
     binding: KubernetesAuthorityV1,
-    transport: Transport,
+    transport: Arc<Transport>,
 }
 
 impl fmt::Debug for KubernetesJobBackend {
@@ -1227,7 +1227,7 @@ impl KubernetesJobBackend {
             return Err(KubernetesError::InvalidAuthority);
         }
         binding.validate()?;
-        let transport = Transport::new(&binding, credentials)?;
+        let transport = Arc::new(Transport::new(&binding, credentials)?);
         Ok(Self {
             cluster_id,
             binding,
@@ -1237,6 +1237,10 @@ impl KubernetesJobBackend {
 
     pub fn binding(&self) -> &KubernetesAuthorityV1 {
         &self.binding
+    }
+
+    pub(crate) fn transport(&self) -> Arc<Transport> {
+        Arc::clone(&self.transport)
     }
 }
 
