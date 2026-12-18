@@ -447,14 +447,10 @@ function WorkspaceApp() {
   }, [locale, toast]);
 
   const deploymentMode: DeploymentMode = runtimeCaps?.deployment_mode ?? "local_compose";
-  // Keep sleek 5-tab + compact "Administration" dropdown in local_compose even when multi_tenant_enabled is true;
-  // expand the top nav bar only for enterprise / kubernetes deployments.
-  const isExtendedMode =
-    deploymentMode === "enterprise" ||
-    deploymentMode === "kubernetes" ||
-    Boolean(runtimeCaps?.features.kubernetes_enabled);
 
-  // Adaptive RBAC Navigation driven STRICTLY by Rust's `context.operations` + `capabilities.deployment_mode`!
+  // Adaptive RBAC Navigation driven STRICTLY by Rust's `context.operations` + `capabilities.deployment_mode`.
+  // Always keep the 5 primary operational tabs + a compact "Administration" dropdown for the 4 secondary
+  // admin views across local_compose, kubernetes, and enterprise (zero header crowding, zero post-load shift).
   const { primaryNavItems, adminNavItems, allNavItems } = useMemo(() => {
     if (!context) {
       return { primaryNavItems: [] as NavItem[], adminNavItems: [] as NavItem[], allNavItems: [] as NavItem[] };
@@ -558,16 +554,12 @@ function WorkspaceApp() {
       });
     }
 
-    if (isExtendedMode) {
-      const merged = [...primary, ...secondaryAdmin];
-      return { primaryNavItems: merged, adminNavItems: [] as NavItem[], allNavItems: merged };
-    }
     return {
       primaryNavItems: primary,
       adminNavItems: secondaryAdmin,
       allNavItems: [...primary, ...secondaryAdmin],
     };
-  }, [context, isExtendedMode, pendingApprovals, runtimeCaps, t]);
+  }, [context, pendingApprovals, runtimeCaps, t]);
 
   // If context switches to one where current view is no longer authorized, fall back immediately!
   useEffect(() => {

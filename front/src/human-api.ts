@@ -150,13 +150,15 @@ export class HumanApiClient {
   // most 2 concurrent non-streaming client requests guarantees 0 × 429 even during Overview
   // mount + rapid period switches without weakening backend DoS protection.
   static readonly #maxConcurrentRequests = 2;
-  // UX-15: Backend `Lane::Read` (cap 4) never cancels a running SQLite `spawn_blocking`
+  // UX-15 / M131: Backend `Lane::Read` (cap 4) never cancels a running SQLite `spawn_blocking`
   // task immediately on client disconnect (`src/api/store_io.rs:1`). Holding an aborted
-  // request's client slot for an adaptive unwind grace (bounded 300ms..4000ms based on
-  // observed completed GET latency minus elapsed fetch time) prevents rapid tab switches
-  // from piling fresh reads onto unwinding server slots and causing spurious HTTP 429s.
+  // request's client slot for an adaptive unwind grace (bounded 800ms..4000ms based on
+  // observed completed or aborted GET latency) and applying bounded backoff retries strictly
+  // on transient `429 capacity_exhausted` (`retry_action: "retry"`) GET reads prevents rapid
+  // tab switches on K8s from flashing spurious HTTP 429 banners.
   static readonly #abortUnwindGraceMs = 300;
   static readonly #maxAbortUnwindGraceMs = 4000;
+  static readonly #transientCapacityRetryDelaysMs = [400, 900] as const;
   #token: string;
   #fetcher: typeof fetch;
   #handlers: Handlers;
@@ -304,6 +306,31 @@ export class HumanApiClient {
       next?.wake();
     }
   }
+  #sleepAbortable(ms: number, signal: AbortSignal, snapshot: Snapshot): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const abortReason = () =>
+        !this.#current(snapshot) || this.#lifetime.signal.aborted
+          ? new HumanSuperseded()
+          : (signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+      if (signal.aborted) {
+        reject(abortReason());
+        return;
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        this.#abortTimers.delete(timer);
+        reject(abortReason());
+      };
+      const timer = setTimeout(() => {
+        this.#abortTimers.delete(timer);
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      }, ms);
+      (timer as { unref?: () => void }).unref?.();
+      this.#abortTimers.add(timer);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
   /** `body` makes the request a POST of that JSON text: a delegated change, never a read. */
   async #request(path: string, snapshot: Snapshot, signal?: AbortSignal, stream = false, body?: string): Promise<Response> {
     this.#assert(snapshot);
@@ -353,105 +380,128 @@ export class HumanApiClient {
     if (signal) baseSignals.push(signal);
     const queueSignal = AbortSignal.any(baseSignals);
     const fetcher = this.#fetcher;
-    let response: Response;
-    if (!stream) {
-      // Acquire synchronously when below concurrency limit (no extra microtask); queue when saturated.
-      if (this.#inFlightRequests < HumanApiClient.#maxConcurrentRequests) {
-        this.#inFlightRequests += 1;
-      } else {
-        await this.#waitForRequestSlot(queueSignal, snapshot, body !== undefined || path === "/api/v1/human/capabilities");
-      }
-      // Start the 15s network timeout AFTER acquiring a slot so queueing behind heavy reads never starves a request.
-      const combinedSignal = AbortSignal.any([...baseSignals, AbortSignal.timeout(15000)]);
-      let abortedDuringFetch = false;
-      const fetchStartedAt = Date.now();
-      try {
-        this.#assert(snapshot);
-        if (this.#readBudgetStopped && body === undefined && !snapshot.operatorRetry) {
-          throw new HumanApiError(429, "audit_read_budget_exhausted", "Lecture automatique suspendue : budget durable de lecture atteint. Contactez l’opérateur.", "contact_operator");
+    const isRetryableRead = !stream && body === undefined;
+    let attempt = 0;
+    for (;;) {
+      let response: Response;
+      if (!stream) {
+        // Acquire synchronously when below concurrency limit (no extra microtask); queue when saturated.
+        if (this.#inFlightRequests < HumanApiClient.#maxConcurrentRequests) {
+          this.#inFlightRequests += 1;
+        } else {
+          await this.#waitForRequestSlot(queueSignal, snapshot, body !== undefined || path === "/api/v1/human/capabilities");
         }
-        const headers: Record<string, string> = { Authorization: `Bearer ${this.#token}`, Accept: "application/json",
+        // Start the 15s network timeout AFTER acquiring a slot so queueing behind heavy reads never starves a request.
+        const combinedSignal = AbortSignal.any([...baseSignals, AbortSignal.timeout(15000)]);
+        let abortedDuringFetch = false;
+        const fetchStartedAt = Date.now();
+        try {
+          this.#assert(snapshot);
+          if (this.#readBudgetStopped && body === undefined && !snapshot.operatorRetry) {
+            throw new HumanApiError(429, "audit_read_budget_exhausted", "Lecture automatique suspendue : budget durable de lecture atteint. Contactez l’opérateur.", "contact_operator");
+          }
+          const headers: Record<string, string> = { Authorization: `Bearer ${this.#token}`, Accept: "application/json",
+            ...(hasNonEmptyBody ? { "Content-Type": "application/json" } : {}) };
+          if (snapshot.context) headers["X-AiGuard-Context"] = snapshot.context.id;
+          response = await fetcher(path, { method: body === undefined ? "GET" : "POST", headers, ...(hasNonEmptyBody ? { body } : {}),
+            credentials: "omit", cache: "no-store", redirect: "error", signal: combinedSignal });
+          if (body === undefined && response.ok) {
+            const elapsed = Math.max(0, Date.now() - fetchStartedAt);
+            this.#observedReadMs = this.#observedReadMs === 0
+              ? elapsed
+              : Math.round(this.#observedReadMs * 0.5 + elapsed * 0.5);
+          }
+        } catch (err) {
+          if (combinedSignal.aborted) {
+            abortedDuringFetch = true;
+            const elapsed = Math.max(0, Date.now() - fetchStartedAt);
+            if (body === undefined && elapsed > this.#observedReadMs) {
+              this.#observedReadMs = Math.min(HumanApiClient.#maxAbortUnwindGraceMs, elapsed);
+            }
+          }
+          throw err;
+        } finally {
+          if (abortedDuringFetch && !this.#lifetime.signal.aborted) {
+            const expectedTotalMs = Math.max(HumanApiClient.#abortUnwindGraceMs, Math.round(this.#observedReadMs * 1.15));
+            const remainingMs = Math.max(HumanApiClient.#abortUnwindGraceMs, expectedTotalMs - Math.max(0, Date.now() - fetchStartedAt));
+            const graceMs = Math.min(HumanApiClient.#maxAbortUnwindGraceMs, remainingMs);
+            const timer = setTimeout(() => {
+              this.#abortTimers.delete(timer);
+              this.#releaseRequestSlot();
+            }, graceMs);
+            (timer as { unref?: () => void }).unref?.();
+            this.#abortTimers.add(timer);
+          } else {
+            this.#releaseRequestSlot();
+          }
+        }
+      } else {
+        const headers: Record<string, string> = { Authorization: `Bearer ${this.#token}`, Accept: "text/event-stream",
           ...(hasNonEmptyBody ? { "Content-Type": "application/json" } : {}) };
         if (snapshot.context) headers["X-AiGuard-Context"] = snapshot.context.id;
         response = await fetcher(path, { method: body === undefined ? "GET" : "POST", headers, ...(hasNonEmptyBody ? { body } : {}),
-          credentials: "omit", cache: "no-store", redirect: "error", signal: combinedSignal });
-        if (body === undefined && response.ok) {
-          const elapsed = Math.max(0, Date.now() - fetchStartedAt);
-          this.#observedReadMs = this.#observedReadMs === 0
-            ? elapsed
-            : Math.round(this.#observedReadMs * 0.5 + elapsed * 0.5);
-        }
-      } catch (err) {
-        if (combinedSignal.aborted) abortedDuringFetch = true;
-        throw err;
-      } finally {
-        if (abortedDuringFetch && !this.#lifetime.signal.aborted) {
-          const expectedTotalMs = Math.max(HumanApiClient.#abortUnwindGraceMs, Math.round(this.#observedReadMs * 1.15));
-          const remainingMs = Math.max(HumanApiClient.#abortUnwindGraceMs, expectedTotalMs - Math.max(0, Date.now() - fetchStartedAt));
-          const graceMs = Math.min(HumanApiClient.#maxAbortUnwindGraceMs, remainingMs);
-          const timer = setTimeout(() => {
-            this.#abortTimers.delete(timer);
-            this.#releaseRequestSlot();
-          }, graceMs);
-          (timer as { unref?: () => void }).unref?.();
-          this.#abortTimers.add(timer);
-        } else {
-          this.#releaseRequestSlot();
-        }
+          credentials: "omit", cache: "no-store", redirect: "error", signal: queueSignal });
       }
-    } else {
-      const headers: Record<string, string> = { Authorization: `Bearer ${this.#token}`, Accept: "text/event-stream",
-        ...(hasNonEmptyBody ? { "Content-Type": "application/json" } : {}) };
-      if (snapshot.context) headers["X-AiGuard-Context"] = snapshot.context.id;
-      response = await fetcher(path, { method: body === undefined ? "GET" : "POST", headers, ...(hasNonEmptyBody ? { body } : {}),
-        credentials: "omit", cache: "no-store", redirect: "error", signal: queueSignal });
+      if (!this.#token || this.#lifetime.signal.aborted) {
+        void response.body?.cancel().catch(() => {}); throw new HumanSuperseded();
+      }
+      // Credential refusal applies to this client even when its context changed during the request.
+      // Purge before touching the body; neither its bytes nor its cancellation may delay logout.
+      if (response.status === 401) {
+        const error = new HumanApiError(401, "authentication_required", "Credential personnel refusé ou expiré. Reconnectez-vous.", "authenticate");
+        this.close(); this.#handlers.onAuthentication(error);
+        void response.body?.cancel().catch(() => {}); throw error;
+      }
+      if (!this.#current(snapshot)) { void response.body?.cancel().catch(() => {}); throw new HumanSuperseded(); }
+      const profiles = this.#identity?.read_profiles;
+      const ownedWorkers = profiles?.worker_registry === OWNED_WORKER_PROFILE && path.startsWith("/api/v1/human/workers?");
+      const journalTrends = path.startsWith("/api/v1/human/journal/trends?");
+      const exportOrContent = path.startsWith("/api/v1/human/export?") ||
+        (path.startsWith("/api/v1/human/events") && new URLSearchParams(path.split("?")[1]).get("view") === "content");
+      const ownedQuotaUsage = body === undefined && /^\/api\/v1\/human\/admin\/(?:quota|usage)(?:\?|$)/.test(path);
+      const messageReceipt = body === undefined && /^\/api\/v1\/human\/owned\/sessions\/messages\/[0-9a-f-]{36}$/.test(path);
+      const registrySearch = body === undefined && /[?&]q=/.test(path) &&
+        /^\/api\/v1\/human\/(?:resources|workers|owned\/brokers|admin\/memberships)\?/.test(path);
+      const guardHumanReads = body === undefined && (
+        /^\/api\/v1\/human\/guard\/telemetry(?:\?|$)/.test(path) ||
+        path === "/api/v1/human/approvals" ||
+        path === "/api/v1/human/egress/policies" ||
+        /^\/api\/v1\/human\/egress\/(?:attempts|grants)(?:\?|$)/.test(path) ||
+        path === "/api/v1/human/egress/coverage" ||
+        path === "/api/v1/human/egress/summary" ||
+        path === "/api/v1/human/capabilities" ||
+        path === "/api/v1/human/persistent-sessions" ||
+        path === persistentWorkspaceUrls.list()
+      );
+      if (response.status === 403 && (messageReceipt || journalTrends || exportOrContent || registrySearch || ownedWorkers || ownedQuotaUsage || guardHumanReads || path === "/api/v1/human/identity" ||
+          /^\/api\/v1\/human\/owned\/brokers(?:\?|$)/.test(path))) {
+        // These reads must retire displayed data as soon as refusal headers arrive.
+        // No error body or cancellation acknowledgement may delay that refusal.
+        // Other routes keep their existing structured context and stream errors.
+        const error = new HumanApiError(403, "permission_denied",
+          "Consultation refusée par le contrôle (HTTP 403). Le motif détaillé n’a pas été lu. Relisez vos accès ou faites vérifier vos permissions.", "review_permissions");
+        void response.body?.cancel().catch(() => {}); this.#reject(error, messageReceipt || journalTrends || exportOrContent || ownedQuotaUsage || registrySearch || guardHumanReads);
+      }
+      if (!response.ok) {
+        let value: unknown = null;
+        try { value = (await this.#json(response, snapshot)).value; } catch { this.#assert(snapshot); }
+        const parsedError = this.#parseError(value, response.status);
+        const retryDelayMs = HumanApiClient.#transientCapacityRetryDelaysMs[attempt];
+        if (
+          isRetryableRead &&
+          retryDelayMs !== undefined &&
+          parsedError.status === 429 &&
+          parsedError.code === "capacity_exhausted" &&
+          parsedError.retryAction === "retry"
+        ) {
+          attempt += 1;
+          await this.#sleepAbortable(retryDelayMs, queueSignal, snapshot);
+          continue;
+        }
+        this.#reject(parsedError);
+      }
+      return response;
     }
-    if (!this.#token || this.#lifetime.signal.aborted) {
-      void response.body?.cancel().catch(() => {}); throw new HumanSuperseded();
-    }
-    // Credential refusal applies to this client even when its context changed during the request.
-    // Purge before touching the body; neither its bytes nor its cancellation may delay logout.
-    if (response.status === 401) {
-      const error = new HumanApiError(401, "authentication_required", "Credential personnel refusé ou expiré. Reconnectez-vous.", "authenticate");
-      this.close(); this.#handlers.onAuthentication(error);
-      void response.body?.cancel().catch(() => {}); throw error;
-    }
-    if (!this.#current(snapshot)) { void response.body?.cancel().catch(() => {}); throw new HumanSuperseded(); }
-    const profiles = this.#identity?.read_profiles;
-    const ownedWorkers = profiles?.worker_registry === OWNED_WORKER_PROFILE && path.startsWith("/api/v1/human/workers?");
-    const journalTrends = path.startsWith("/api/v1/human/journal/trends?");
-    const exportOrContent = path.startsWith("/api/v1/human/export?") ||
-      (path.startsWith("/api/v1/human/events") && new URLSearchParams(path.split("?")[1]).get("view") === "content");
-    const ownedQuotaUsage = body === undefined && /^\/api\/v1\/human\/admin\/(?:quota|usage)(?:\?|$)/.test(path);
-    const messageReceipt = body === undefined && /^\/api\/v1\/human\/owned\/sessions\/messages\/[0-9a-f-]{36}$/.test(path);
-    const registrySearch = body === undefined && /[?&]q=/.test(path) &&
-      /^\/api\/v1\/human\/(?:resources|workers|owned\/brokers|admin\/memberships)\?/.test(path);
-    const guardHumanReads = body === undefined && (
-      /^\/api\/v1\/human\/guard\/telemetry(?:\?|$)/.test(path) ||
-      path === "/api/v1/human/approvals" ||
-      path === "/api/v1/human/egress/policies" ||
-      /^\/api\/v1\/human\/egress\/(?:attempts|grants)(?:\?|$)/.test(path) ||
-      path === "/api/v1/human/egress/coverage" ||
-      path === "/api/v1/human/egress/summary" ||
-      path === "/api/v1/human/capabilities" ||
-      path === "/api/v1/human/persistent-sessions" ||
-      path === persistentWorkspaceUrls.list()
-    );
-    if (response.status === 403 && (messageReceipt || journalTrends || exportOrContent || registrySearch || ownedWorkers || ownedQuotaUsage || guardHumanReads || path === "/api/v1/human/identity" ||
-        /^\/api\/v1\/human\/owned\/brokers(?:\?|$)/.test(path))) {
-      // These reads must retire displayed data as soon as refusal headers arrive.
-      // No error body or cancellation acknowledgement may delay that refusal.
-      // Other routes keep their existing structured context and stream errors.
-      const error = new HumanApiError(403, "permission_denied",
-        "Consultation refusée par le contrôle (HTTP 403). Le motif détaillé n’a pas été lu. Relisez vos accès ou faites vérifier vos permissions.", "review_permissions");
-      void response.body?.cancel().catch(() => {}); this.#reject(error, messageReceipt || journalTrends || exportOrContent || ownedQuotaUsage || registrySearch || guardHumanReads);
-    }
-    if (!response.ok) {
-      let value: unknown = null;
-      try { value = (await this.#json(response, snapshot)).value; } catch { this.#assert(snapshot); }
-      this.#reject(this.#parseError(value, response.status));
-    }
-    return response;
   }
   #validatePage<T extends { context_id: string; authorization_version: string }>(page: T, snapshot: Snapshot): T {
     this.#assert(snapshot);

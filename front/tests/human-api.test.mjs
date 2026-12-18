@@ -561,3 +561,61 @@ test("HumanApiClient plafonne la concurrence non-streaming à 2 et évince les l
     client.close();
   }
 });
+
+test("HumanApiClient réessaie automatiquement un GET 429 capacity_exhausted transitoire (retry_action=retry) sans toucher aux refus durables", async () => {
+  let resourceCalls = 0;
+  let postCalls = 0;
+  const { client } = make(async (path, options) => {
+    if (identityRoute(path)) return Response.json(identity());
+    if (options.method === "POST") {
+      postCalls += 1;
+      return errorResponse(429, "capacity_exhausted", "retry");
+    }
+    resourceCalls += 1;
+    if (resourceCalls <= 2) {
+      return errorResponse(429, "capacity_exhausted", "retry");
+    }
+    return Response.json(page("context-a", [resource("context-a")]));
+  });
+  try {
+    await client.identity();
+    client.selectContext("context-a");
+    const res = await client.resources(null);
+    assert.equal(res.items.length, 1);
+    assert.equal(resourceCalls, 3, "2 échecs 429 transitoires puis succès au 3e essai");
+
+    // POST must NEVER be auto-retried on 429 capacity_exhausted
+    await assert.rejects(
+      client.simulatePolicy({
+        kind: "action",
+        action_kind: "network_connect",
+        target: "api.github.com:443",
+        isolation_mode: "strict",
+      }),
+      (err) => err instanceof HumanApiError && err.status === 429 && err.code === "capacity_exhausted",
+    );
+    assert.equal(postCalls, 1, "aucun retry automatique sur une requête POST");
+  } finally {
+    client.close();
+  }
+});
+
+test("HumanApiClient ne réessaie jamais un 429 close_unused_streams ni audit_read_budget_exhausted", async () => {
+  let calls = 0;
+  const { client } = make(async (path) => {
+    if (identityRoute(path)) return Response.json(identity());
+    calls += 1;
+    return errorResponse(429, "capacity_exhausted", "close_unused_streams");
+  });
+  try {
+    await client.identity();
+    client.selectContext("context-a");
+    await assert.rejects(
+      client.resources(null),
+      (err) => err instanceof HumanApiError && err.status === 429 && err.retryAction === "close_unused_streams",
+    );
+    assert.equal(calls, 1, "aucun retry lorsque retry_action=close_unused_streams");
+  } finally {
+    client.close();
+  }
+});

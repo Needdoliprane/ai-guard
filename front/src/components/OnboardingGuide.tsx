@@ -139,7 +139,7 @@ export function OnboardingGuide({
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <Button
-                variant={step.done ? "secondary" : "primary"}
+                variant={step.done || step.id === "try" ? "secondary" : "primary"}
                 size="sm"
                 data-testid={step.testId}
                 onClick={step.onClick}
