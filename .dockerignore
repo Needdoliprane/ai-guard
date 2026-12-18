@@ -96,5 +96,6 @@ front/tests
 front/e2e
 front/playwright.config.ts
 front/playwright.demos.config.ts
+front/playwright.m131.config.ts
 front/tsconfig.e2e.json
 front/.gitignore
