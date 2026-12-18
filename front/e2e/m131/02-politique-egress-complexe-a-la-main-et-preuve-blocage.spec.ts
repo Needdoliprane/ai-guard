@@ -3,9 +3,11 @@ import { readFileSync } from "node:fs";
 import {
   loadActiveProfile,
   loadHandoffUser,
-  preAuthenticateOidcStrict,
+  pickComboboxValue,
+  reAuthenticateAfterReload,
   runHomelabKubectl,
   startCampaignSession,
+  waitForJsonResponse,
 } from "./helpers/campaign-kit.ts";
 
 test("02 — Politique Egress complexe créée à la main, simulateur, preuve blocage & révocation live", async ({
@@ -65,16 +67,16 @@ test("02 — Politique Egress complexe créée à la main, simulateur, preuve bl
       await page.getByTestId("egress-sim-host-input").fill(target.host);
       await page.getByTestId("egress-sim-port-input").fill(target.port);
       await page.getByTestId("egress-sim-protocol-select").selectOption(target.proto);
-      const t0 = Date.now();
-      const [res] = await Promise.all([
-        page.waitForResponse((r) => r.url().endsWith("/api/v1/human/egress/simulate")),
-        page.getByTestId("egress-sim-submit-btn").click(),
-      ]);
-      expect(res.status()).toBe(200);
-      const body = (await res.json()) as { verdict: string; ssrf_blocked: boolean; reason_code: string };
+      const res = await waitForJsonResponse<{ verdict: string; ssrf_blocked: boolean; reason_code: string }>(
+        page,
+        (r) => r.request().method() === "POST" && r.url().endsWith("/api/v1/human/egress/simulate"),
+        () => page.getByTestId("egress-sim-submit-btn").click(),
+      );
+      expect(res.status).toBe(200);
+      const body = res.body;
       expect(body.verdict).toBe("deny");
       if (target.expectSsrf) expect(body.ssrf_blocked).toBe(true);
-      simVerdicts[`${target.host}:${target.port}`] = `${body.verdict} (${body.reason_code}, ${Date.now() - t0}ms)`;
+      simVerdicts[`${target.host}:${target.port}`] = `${body.verdict} (${body.reason_code}, ${res.latencyMs}ms)`;
     }
     await session.captureStep(
       "simulator-blocked-ssrf-and-unknown",
@@ -87,13 +89,12 @@ test("02 — Politique Egress complexe créée à la main, simulateur, preuve bl
     await expect(page.getByTestId("egress-wizard-step-1")).toBeVisible({ timeout: 10_000 });
 
     // Type destination 1: api.github.com:443
-    const hostInput = page.getByTestId("egress-wizard-host-combobox").locator("input").first();
-    await hostInput.fill("api.github.com");
+    await pickComboboxValue(page, "egress-wizard-host-combobox", "api.github.com");
     await page.getByTestId("egress-wizard-port-input").fill("443");
     await page.getByTestId("egress-wizard-add-dest").click();
 
     // Type destination 2: crates.io:443
-    await hostInput.fill("crates.io");
+    await pickComboboxValue(page, "egress-wizard-host-combobox", "crates.io");
     await page.getByTestId("egress-wizard-port-input").fill("443");
     await page.getByTestId("egress-wizard-add-dest").click();
 
@@ -142,12 +143,13 @@ test("02 — Politique Egress complexe créée à la main, simulateur, preuve bl
     await page.getByTestId("egress-sim-host-input").fill("api.github.com");
     await page.getByTestId("egress-sim-port-input").fill("443");
     await page.getByTestId("egress-sim-protocol-select").selectOption("https");
-    const [allowRes] = await Promise.all([
-      page.waitForResponse((r) => r.url().endsWith("/api/v1/human/egress/simulate")),
-      page.getByTestId("egress-sim-submit-btn").click(),
-    ]);
-    expect(allowRes.status()).toBe(200);
-    const allowBody = (await allowRes.json()) as { verdict: string };
+    const allowRes = await waitForJsonResponse<{ verdict: string }>(
+      page,
+      (r) => r.request().method() === "POST" && r.url().endsWith("/api/v1/human/egress/simulate"),
+      () => page.getByTestId("egress-sim-submit-btn").click(),
+    );
+    expect(allowRes.status).toBe(200);
+    const allowBody = allowRes.body;
     expect(allowBody.verdict).toBe("allow");
 
     // 5. Inspect Drawer + `...` Menu JSON Export (0 secrets)
@@ -217,19 +219,7 @@ test("02 — Politique Egress complexe créée à la main, simulateur, preuve bl
 
     // 8. Layer 5 — F5 Reload Persistence Check BEFORE Revocation!
     const user = loadHandoffUser(profile, "admin-entreprise-a");
-    await page.reload({ waitUntil: "domcontentloaded" });
-    const reAuth = await preAuthenticateOidcStrict(profile, user);
-    await session.context.addCookies(reAuth.cookies);
-    await page.evaluate((tok) => {
-      window.sessionStorage.setItem("aiguard.oidc.correlation_token", tok);
-    }, reAuth.correlationToken);
-    await page.goto(`${profile.baseUrl}/auth/oidc/complete`, { waitUntil: "domcontentloaded" });
-    await page.waitForSelector('[data-testid="primary-nav"], [data-testid="context-enter-administration"]', {
-      timeout: 25_000,
-    });
-    const enterBtn = page.getByTestId("context-enter-administration").first();
-    if (await enterBtn.isVisible({ timeout: 2_000 }).catch(() => false)) await enterBtn.click();
-    await expect(page.getByTestId("primary-nav")).toBeVisible({ timeout: 20_000 });
+    await reAuthenticateAfterReload(session, user, "administration");
     await page.getByTestId("nav-egress").click();
     await expect(page.getByText("api.github.com")).toBeVisible({ timeout: 20_000 });
     await session.captureStep(
@@ -253,12 +243,13 @@ test("02 — Politique Egress complexe créée à la main, simulateur, preuve bl
     // Verify api.github.com is DENIED again immediately after revocation!
     await page.getByTestId("egress-sim-host-input").fill("api.github.com");
     await page.getByTestId("egress-sim-port-input").fill("443");
-    const [postRevokeSim] = await Promise.all([
-      page.waitForResponse((r) => r.url().endsWith("/api/v1/human/egress/simulate")),
-      page.getByTestId("egress-sim-submit-btn").click(),
-    ]);
-    expect(postRevokeSim.status()).toBe(200);
-    const postRevokeBody = (await postRevokeSim.json()) as { verdict: string };
+    const postRevokeSim = await waitForJsonResponse<{ verdict: string }>(
+      page,
+      (r) => r.request().method() === "POST" && r.url().endsWith("/api/v1/human/egress/simulate"),
+      () => page.getByTestId("egress-sim-submit-btn").click(),
+    );
+    expect(postRevokeSim.status).toBe(200);
+    const postRevokeBody = postRevokeSim.body;
     expect(postRevokeBody.verdict).toBe("deny");
     await session.captureStep(
       "revoked-and-reblocked",

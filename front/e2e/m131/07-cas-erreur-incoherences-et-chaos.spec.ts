@@ -2,6 +2,7 @@ import { expect, test } from "@playwright/test";
 import {
   loadActiveProfile,
   openAdminNav,
+  pickComboboxValue,
   runHomelabKubectl,
   startCampaignSession,
   strictHttpsRequest,
@@ -47,16 +48,15 @@ test("07 — Cas d'erreur, validation inline, navigation rapide (zéro 429), rep
     // Wizard duplicate + malformed input check
     await page.getByTestId("egress-open-wizard").click();
     await expect(page.getByTestId("egress-wizard-step-1")).toBeVisible({ timeout: 10_000 });
-    const hostInput = page.getByTestId("egress-wizard-host-combobox").locator("input").first();
-    await hostInput.fill("999.999.0.1/24");
+    await pickComboboxValue(page, "egress-wizard-host-combobox", "999.999.0.1/24");
     await page.getByTestId("egress-wizard-add-dest").click();
     await expect(page.getByTestId("egress-wizard-inline-error")).toBeVisible({ timeout: 5_000 });
 
     // Valid host added once, then duplicate rejected inline!
-    await hostInput.fill("api.github.com");
+    await pickComboboxValue(page, "egress-wizard-host-combobox", "api.github.com");
     await page.getByTestId("egress-wizard-port-input").fill("443");
     await page.getByTestId("egress-wizard-add-dest").click();
-    await hostInput.fill("api.github.com");
+    await pickComboboxValue(page, "egress-wizard-host-combobox", "api.github.com");
     await page.getByTestId("egress-wizard-port-input").fill("443");
     await page.getByTestId("egress-wizard-add-dest").click();
     await expect(page.getByTestId("egress-wizard-inline-error")).toBeVisible({ timeout: 5_000 });
@@ -122,22 +122,35 @@ test("07 — Cas d'erreur, validation inline, navigation rapide (zéro 429), rep
       "Retour complet à la normale après rétablissement de la connexion.",
     );
 
-    // 5. Layer 3 HA Proof on QA (`qa-cloud` & `qa-airgap`): verify >=2 Ready replicas on gateway + dashboard & live pod-kill with ZERO 5xx!
+    // 5. Layer 3 HA Proof on QA (`qa-cloud` & `qa-airgap`): verify >=2 Ready replicas on stateless HA dashboard & live pod-kill with ZERO 5xx!
     let haProof: Record<string, unknown> = { mode: "dev-single-replica", checked: true };
     if (profile.runPodKillHa) {
-      const gwPodsRaw = runHomelabKubectl(profile, [
+      const dashPodsRaw = runHomelabKubectl(profile, [
         "get",
         "pods",
         "-l",
-        "app.kubernetes.io/component=gateway",
+        "app.kubernetes.io/component=dashboard",
         "-o",
-        "jsonpath={.items[*].metadata.name}",
+        "json",
       ]);
-      const gwPods = gwPodsRaw.split(/\s+/).filter(Boolean);
-      expect(gwPods.length, `QA HA requires >=2 gateway replicas in ${profile.namespace}`).toBeGreaterThanOrEqual(2);
+      const dashPodsJson = JSON.parse(dashPodsRaw) as {
+        items: Array<{
+          metadata: { name: string; deletionTimestamp?: string };
+          status: { phase?: string; containerStatuses?: Array<{ ready: boolean }> };
+        }>;
+      };
+      const dashPods = dashPodsJson.items
+        .filter(
+          (p) =>
+            !p.metadata.deletionTimestamp &&
+            p.status.phase === "Running" &&
+            (p.status.containerStatuses ?? []).every((c) => c.ready),
+        )
+        .map((p) => p.metadata.name);
+      expect(dashPods.length, `QA HA requires >=2 live Ready dashboard replicas in ${profile.namespace}`).toBeGreaterThanOrEqual(2);
 
-      // Delete 1 gateway replica while firing live status probes -> 0 HTTP 5xx!
-      const victim = gwPods[0]!;
+      // Delete 1 dashboard replica while firing live status probes -> 0 HTTP 5xx!
+      const victim = dashPods[0]!;
       runHomelabKubectl(profile, ["delete", "pod", victim, "--grace-period=5", "--wait=false"]);
       let probesOk = 0;
       let probes5xx = 0;
@@ -149,9 +162,10 @@ test("07 — Cas d'erreur, validation inline, navigation rapide (zéro 429), rep
       }
       expect(probes5xx, `QA HA --pod-kill saw ${probes5xx} HTTP 5xx!`).toBe(0);
       // Wait for replacement pod to return Ready so cluster stays 100% healthy!
-      runHomelabKubectl(profile, ["rollout", "status", "deploy/ai-guard-gateway", "--timeout=120s"], 130_000);
+      runHomelabKubectl(profile, ["rollout", "status", "deploy/dashboard", "--timeout=120s"], 130_000);
       haProof = {
         mode: "qa-ha-pod-kill",
+        target_deployment: "deploy/dashboard",
         deleted_pod: victim,
         probes_200_during_kill: probesOk,
         probes_5xx_during_kill: probes5xx,

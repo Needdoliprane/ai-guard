@@ -4,6 +4,7 @@ import {
   runHomelabKubectl,
   startCampaignSession,
   strictHttpsRequest,
+  waitForJsonResponse,
 } from "./helpers/campaign-kit.ts";
 
 test("04 — Workspaces persistants Unleash, proxy UI ws-ai-guard & Kill-Switch", async ({ browser }) => {
@@ -18,14 +19,14 @@ test("04 — Workspaces persistants Unleash, proxy UI ws-ai-guard & Kill-Switch"
     const { page } = session;
 
     // 1. Navigate to Sessions & Workers -> capture GET /api/v1/human/persistent-workspaces
-    const t0 = Date.now();
-    const [pwRes] = await Promise.all([
-      page.waitForResponse((r) => r.url().includes("/api/v1/human/persistent-workspaces")),
-      page.getByTestId("nav-sessions").click(),
-    ]);
-    const pwLatencyMs = Date.now() - t0;
-    expect(pwRes.status()).toBe(200);
-    const pwJson = (await pwRes.json()) as { items?: Array<{ workspace_id: string; state: string; label: string }> };
+    const pwRes = await waitForJsonResponse<{ items?: Array<{ workspace_id: string; state: string; label: string }> }>(
+      page,
+      (r) => r.request().method() === "GET" && r.url().includes("/api/v1/human/persistent-workspaces"),
+      () => page.getByTestId("nav-sessions").click(),
+    );
+    const pwLatencyMs = pwRes.latencyMs;
+    expect(pwRes.status).toBe(200);
+    const pwJson = pwRes.body;
     await expect(page.getByTestId("sessions-view")).toBeVisible({ timeout: 20_000 });
     await session.pause(1200);
     await session.captureStep(
@@ -42,7 +43,7 @@ test("04 — Workspaces persistants Unleash, proxy UI ws-ai-guard & Kill-Switch"
       "get",
       "pods",
       "-l",
-      "app.kubernetes.io/component=ui-proxy",
+      "app.kubernetes.io/component=ingress",
       "-o",
       "json",
     ]);
@@ -104,9 +105,9 @@ test("04 — Workspaces persistants Unleash, proxy UI ws-ai-guard & Kill-Switch"
       layer2_http: {
         method: "GET",
         path: "/api/v1/human/persistent-workspaces",
-        status: pwRes.status(),
+        status: pwRes.status,
         latency_ms: pwLatencyMs,
-        request_id: pwRes.headers()["x-request-id"] ?? null,
+        request_id: pwRes.headers["x-request-id"] ?? null,
       },
       layer3_physical: {
         rbac_has_pvc_rules: hasPvcRbac,

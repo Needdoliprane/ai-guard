@@ -301,17 +301,20 @@ export async function mintApiBearerStrict(
 ): Promise<{ bearer: string; contexts: { id: string; mode: string; tenant_id: string; tenant_name?: string | null; operations?: Record<string, string> }[] }> {
   const handover = await preAuthenticateOidcStrict(profile, user);
   const cookieStr = handover.cookies.map((c) => `${c.name}=${c.value}`).join("; ");
-  const redeem = await strictHttpsRequest(`${profile.baseUrl}/auth/oidc/redeem`, profile.caFile, {
+  const redeem = await strictHttpsRequest(`${profile.baseUrl}/auth/oidc/tokens`, profile.caFile, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
+      Accept: "application/json",
       Origin: new URL(profile.baseUrl).origin,
+      Referer: `${profile.baseUrl}/auth/oidc/complete`,
+      "Sec-Fetch-Site": "same-origin",
       Cookie: cookieStr,
     },
     body: JSON.stringify({ version: 1, correlation_token: handover.correlationToken }),
   });
   if (redeem.status !== 200) {
-    throw new Error(`OIDC redeem failed for ${user.username}: HTTP ${redeem.status}`);
+    throw new Error(`OIDC /tokens failed for ${user.username}: HTTP ${redeem.status}`);
   }
   const redeemed = JSON.parse(redeem.body) as { access_token: string };
   const idRes = await strictHttpsRequest(`${profile.baseUrl}/api/v1/human/identity`, profile.caFile, {
@@ -575,15 +578,84 @@ function fmtChapter(sec: number): string {
   return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 }
 
+export async function pickComboboxValue(page: Page, testId: string, value: string): Promise<void> {
+  await page.getByTestId(testId).click();
+  const searchInput = page.getByTestId(`${testId}-search`);
+  await expect(searchInput).toBeVisible({ timeout: 8_000 });
+  await searchInput.fill(value);
+  await searchInput.press("Enter");
+}
+
+/**
+ * Wait for a JSON response and read its body immediately on arrival (before Playwright `slowMo` finishes),
+ * avoiding Chromium CDP `Network.getResponseBody: No data found` eviction under human-paced `slowMo`.
+ */
+export async function waitForJsonResponse<T = unknown>(
+  page: Page,
+  predicate: (res: PwResponse) => boolean,
+  action: () => Promise<unknown>,
+  timeout = 25_000,
+): Promise<{ status: number; headers: Record<string, string>; body: T; latencyMs: number }> {
+  const started = Date.now();
+  const captured = page
+    .waitForResponse((r) => predicate(r), { timeout })
+    .then(async (r) => ({
+      status: r.status(),
+      headers: r.headers(),
+      body: (await r.json()) as T,
+      latencyMs: Date.now() - started,
+    }));
+  const [res] = await Promise.all([captured, action()]);
+  return res;
+}
+
 export async function openAdminNav(page: Page, targetTestId: string): Promise<void> {
   const direct = page.getByTestId(targetTestId);
   if (await direct.isVisible().catch(() => false)) {
     await direct.click();
     return;
   }
+  const dropdownId = targetTestId.startsWith("nav-admin-")
+    ? targetTestId
+    : targetTestId.replace(/^nav-/, "nav-admin-");
   await page.getByTestId("nav-admin-menu").click();
-  await expect(direct).toBeVisible({ timeout: 8_000 });
-  await direct.click();
+  const dropdownItem = page.getByTestId(dropdownId);
+  await expect(dropdownItem).toBeVisible({ timeout: 8_000 });
+  await dropdownItem.click();
+}
+
+/**
+ * After a full F5 reload (which intentionally clears the in-memory OIDC bearer per AGENTS.md),
+ * re-run real OIDC PKCE handover in the same BrowserContext without reusing expired initial tokens.
+ */
+export async function reAuthenticateAfterReload(
+  session: CampaignSession,
+  user: HandoffUser,
+  preferredMode: "administration" | "personal" = "administration",
+): Promise<void> {
+  const { page, profile, context } = session;
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await context.clearCookies();
+  const reAuth = await preAuthenticateOidcStrict(profile, user);
+  await context.addCookies(reAuth.cookies);
+  await page.evaluate((tok: string) => {
+    window.sessionStorage.setItem("__m131_initial_redeemed", "1");
+    window.sessionStorage.setItem("aiguard.oidc.correlation_token", tok);
+  }, reAuth.correlationToken);
+  await page.goto(`${profile.baseUrl}/auth/oidc/complete`, { waitUntil: "domcontentloaded" });
+  await page.waitForSelector(
+    `[data-testid="primary-nav"], [data-testid="context-enter-${preferredMode}"], [data-testid="context-enter-personal"]`,
+    { timeout: 30_000 },
+  );
+  const enterBtn = page.getByTestId(`context-enter-${preferredMode}`).first();
+  if (await enterBtn.isVisible({ timeout: 2_000 }).catch(() => false)) {
+    await enterBtn.click();
+  }
+  await expect(page.getByTestId("primary-nav")).toBeVisible({ timeout: 25_000 });
+  const dismiss = page.getByTestId("onboarding-dismiss");
+  if (await dismiss.isVisible({ timeout: 1_000 }).catch(() => false)) {
+    await dismiss.click();
+  }
 }
 
 export async function startCampaignSession(
@@ -617,9 +689,11 @@ export async function startCampaignSession(
     const handover = await preAuthenticateOidcStrict(profile, user);
     await context.addCookies(handover.cookies);
     await context.addInitScript((token: string) => {
-      const win = window as unknown as { __m131Redeemed?: boolean };
-      if (!win.__m131Redeemed && window.location.pathname === "/auth/oidc/complete") {
-        win.__m131Redeemed = true;
+      if (
+        window.location.pathname === "/auth/oidc/complete" &&
+        !window.sessionStorage.getItem("__m131_initial_redeemed")
+      ) {
+        window.sessionStorage.setItem("__m131_initial_redeemed", "1");
         window.sessionStorage.setItem("aiguard.oidc.correlation_token", token);
       }
     }, handover.correlationToken);
