@@ -19,5 +19,5 @@ patches:
 images:
   - name: ghcr.io/needdoliprane/ai-guard-control
     newName: registry.k8s.home.arpa/dev/ai-guard-control
-    newTag: sha-2d1f27158c54
-    digest: sha256:d797cd9ffb60940f6d5a76f3425e668761e78e2256b31fe2df4044bb0c0328cd
+    newTag: sha-f66f0928e647
+    digest: sha256:4a28b27cd6b5fc373b62c2c53d3df8b29aa2140b8ed762adc598c463a3e491c9
