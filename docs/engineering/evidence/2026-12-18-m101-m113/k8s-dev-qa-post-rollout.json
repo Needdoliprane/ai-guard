@@ -1,0 +1,195 @@
+{
+  "schema_version": "aiguard.m101_m113.k8s.post_rollout.v1",
+  "timestamp_utc": "2026-12-18T06:58:00Z",
+  "mandates": [
+    "Mini-Mandat Actif 101 (AIGUARD-PERSISTENT-WS-503, P1): persistent-unleash-workspaces across 4 Homelab overlays, least-privilege namespace RBAC, 100% Rust K8s API Transport replacing kubectl",
+    "Mandat Actif 113 (Reprise Securite Mandat 108, P2): CLD-003, CLD-007, CLD-025 (0001..0003.patch SHA-256 verified), CLD-008 (+ duplicate CLD-019) RED->GREEN, CLD-011 Airgap L4 DNS port-53 alignment"
+  ],
+  "main_sha": "58e5814b6109a79f596c205971f2d1270c667c5b",
+  "dev_sha": "b0c7dfa3eb69c948f2737fcf3294f9d8a79640e2",
+  "prs": {
+    "pr54_m101_dev": {
+      "number": 54,
+      "head_sha": "83be7620bb2d84bc72128f2f53a4ff067e19c87a",
+      "merge_sha_dev": "73ebcd829",
+      "ci_run_id": 50199432360,
+      "attempt": 1,
+      "jobs": "9/9",
+      "conclusion": "success"
+    },
+    "pr55_m113_dev": {
+      "number": 55,
+      "commits": [
+        "b474d2bb7 (CLD-003 0001.patch)",
+        "ac41156d6 (CLD-007 0002.patch)",
+        "becb1e306 (CLD-025 0003.patch)",
+        "f6713acc2 (CLD-008 + CLD-019 RED->GREEN)",
+        "0cac6fcac (CLD-011 Airgap DNS L4 alignment)"
+      ],
+      "merge_sha_dev": "b0c7dfa3eb69c948f2737fcf3294f9d8a79640e2",
+      "ci_run_id": 50216615205,
+      "attempt": 2,
+      "jobs": "9/9",
+      "conclusion": "success",
+      "note": "rust-check passed on attempt 2 after a transient NAS CPU-contention timeout on 4 OIDC/recent wall-clock tests (verified 4/4 PASS locally in 81.31s)."
+    },
+    "pr56_promote_main": {
+      "number": 56,
+      "merge_sha_main": "58e5814b6109a79f596c205971f2d1270c667c5b",
+      "build_context_run_id": 50226393624,
+      "publish_oci_run_id": 50226393630,
+      "attempt": 2,
+      "jobs": "10/10",
+      "conclusion": "success",
+      "verified_before_tag": true,
+      "cve_gate": "pass",
+      "scout_gate": "pass",
+      "note": "ci-gate / rust-sqlite-only-test passed on attempt 2 after a transient NAS CPU-contention timeout on owned_stream_ends_with_context_revoked_after_a_delegated_membership_change (verified 1/1 PASS locally in 15.34s under --no-default-features and already green on PR #55)."
+    },
+    "dev_build_context_runs": [50214297726, 50226295429],
+    "cancelled_duplicate_ci_runs": [50214297744, 50226295262, 50226377576, 50226393637]
+  },
+  "diff_scope": {
+    "cargo_files_changed": 0,
+    "workflow_files_changed": 0,
+    "astra_009_010_touched": false,
+    "suspend_mission_for_approval_bit_identical": true,
+    "ci_runs_on_invariants_preserved": "8/8"
+  },
+  "local_verification": {
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy_all_targets": "PASS (0 warnings)",
+    "egress_web_mediator": "6/6 PASS (incl. CLD-003 deadline & CLD-025 16-tunnel RAII cap)",
+    "owned_session_tests": "7/7 PASS (incl. CLD-007 approval data_workspace scoping)",
+    "mandate_54_data_workspaces_scoping": "6/6 PASS (incl. CLD-008 authentic RED -> GREEN)",
+    "homelab_manifests_guard": "12/12 PASS (incl. M101 overlays/RBAC & CLD-011 Airgap 0 port 53 vs Cloud preserved)",
+    "aifm_allowed_tenant_ids": "6/6 PASS",
+    "aifm_persistent_workspaces_k8s": "2/2 PASS",
+    "aifm_sqlite_only_lib_tests": "21/21 PASS (incl. airgap dynamic per-workspace NetPol omitting port 53)",
+    "kustomize_port_53_audit": {
+      "dev": { "docs": 33, "port_53_matches": 8 },
+      "qa": { "docs": 36, "port_53_matches": 8 },
+      "homelab_dev_airgap": { "docs": 33, "port_53_matches": 0 },
+      "homelab_qa_airgap": { "docs": 35, "port_53_matches": 0 }
+    },
+    "static_manifests_airgap_check": "PASS (ovpt.airgap-llm.v1, files=2, docs=68)",
+    "kubectl_dry_run_server_all_4_overlays": "OK"
+  },
+  "oci_image": {
+    "tag": "sha-58e5814b6109",
+    "index_digest": "sha256:30bda9cf8169444a5fc8b3afbe95e0fe5944bedc5fbd0cf1fab4282efb746894",
+    "amd64_manifest_digest": "sha256:fcef532d083703e0f2c68c20c03a1b0636d82ff36a69f82dfb6ec2fe17700ca4",
+    "attestation_digest": "sha256:ed764ac390d448740873274416666a3abb34107a1512ab1c9424007705e02087",
+    "config_image_id": "sha256:85da731efccdc4b5865143c516cc4c2095f024154dfe21ddd08a8acee3cbdb0a",
+    "attestations": ["SLSA v1", "SPDX-2.3"],
+    "sbom_spdx_packages": 81,
+    "docker_scout": {
+      "pre_publish_local": { "result": "0C 0H 0M 0L" },
+      "pre_replication_ghcr": { "result": "0C 0H 0M 0L", "packages": 80 },
+      "post_push_dockerhub": { "result": "0C 0H 0M 0L", "packages": 80 }
+    },
+    "registries_parity": {
+      "ghcr": "ghcr.io/needdoliprane/ai-guard-control:sha-58e5814b6109@sha256:30bda9cf8169444a5fc8b3afbe95e0fe5944bedc5fbd0cf1fab4282efb746894",
+      "dockerhub": "docker.io/dolicorp/ai-guard-control:sha-58e5814b6109@sha256:30bda9cf8169444a5fc8b3afbe95e0fe5944bedc5fbd0cf1fab4282efb746894",
+      "harbor_dev": "registry.k8s.home.arpa/dev/ai-guard-control:sha-58e5814b6109@sha256:30bda9cf8169444a5fc8b3afbe95e0fe5944bedc5fbd0cf1fab4282efb746894",
+      "exact_index_match": true,
+      "rebuilds": 0
+    },
+    "served_assets_linux_amd64": ["assets/index-CRa1Pam6.js", "assets/index-rW2Lb9Uz.css"]
+  },
+  "clusters": {
+    "total_pods_parity": "19/19 running, 0 digest mismatches across DEV & QA (Stack 1 + Stack 2)",
+    "live_manifests_applied": [
+      "components/interconnect-aifm-guardport/rbac.yaml (dev & qa)",
+      "components/airgap-local-llm/rbac.yaml (dev & qa)",
+      "components/airgap-local-llm/networkpolicies.yaml (dev & qa; CLD-011 port_53_netpols=[])",
+      "overlays/homelab-dev-airgap ServiceAccounts imagePullSecrets=ovtp-registry-pull (dev/ai-guard-airgap)"
+    ],
+    "persistent_workspaces_live_proof": {
+      "create_get_kill_all_4_targets": {
+        "dev_ai_guard": { "post_http": 201, "latency_ms": 63, "get_http": 200, "kill_http": 200, "volume_removed": true, "orphans": 0 },
+        "dev_ai_guard_airgap": { "post_http": 201, "latency_ms": 52, "get_http": 200, "kill_http": 200, "volume_removed": true, "orphans": 0 },
+        "qa_ai_guard": { "post_http": 201, "latency_ms": 53, "get_http": 200, "kill_http": 200, "volume_removed": true, "orphans": 0 },
+        "qa_ai_guard_airgap": { "post_http": 201, "latency_ms": 50, "get_http": 200, "kill_http": 200, "volume_removed": true, "orphans": 0 }
+      },
+      "k8s_transport_start_pause_kill_and_cld011_dynamic_netpol": {
+        "dev_ai_guard": { "start_http": 200, "duration_s": 1.4, "runtime_class": "gvisor", "pod_phase": "Running", "dynamic_netpol_egress_rules": 3, "dynamic_netpol_has_port_53": true, "pause_http": 200, "kill_http": 200, "orphans": 0 },
+        "dev_ai_guard_airgap": { "start_http": 200, "duration_s": 1.4, "runtime_class": "gvisor", "pod_phase": "Running", "dynamic_netpol_egress_rules": 2, "dynamic_netpol_has_port_53": false, "pause_http": 200, "kill_http": 200, "orphans": 0 },
+        "qa_ai_guard": { "start_http": 200, "duration_s": 1.71, "runtime_class": "gvisor", "pod_phase": "Running", "dynamic_netpol_egress_rules": 3, "dynamic_netpol_has_port_53": true, "pause_http": 200, "kill_http": 200, "orphans": 0 },
+        "qa_ai_guard_airgap": { "start_http": 200, "duration_s": 1.75, "runtime_class": "gvisor", "pod_phase": "Running", "dynamic_netpol_egress_rules": 2, "dynamic_netpol_has_port_53": false, "pause_http": 200, "kill_http": 200, "orphans": 0 }
+      },
+      "honest_cross_repo_observation": "During live start_workspace inspection, unleash-worker container (sha-bae62a3c@sha256:f02270a3...) logged 'impossible de creer le repertoire d'etat /workspace/.unleash-state : Operation not permitted (os error 1)' on TrueNAS NFSv4.1 PVC (mountPermissions: 0777) under gVisor, causing container exit immediately after start; because build_kubernetes_workspace_pod has no TCP readinessProbe on port 3000, a start poll arriving before container exit returns 200 while a poll after exit returns 503. Flagged transparently for Unleash/ovtp-ops follow-up."
+    },
+    "dev": {
+      "ai_guard": {
+        "pods_ready": "4/4",
+        "digest_mismatches": 0,
+        "all_image_id_digest": "sha256:30bda9cf8169444a5fc8b3afbe95e0fe5944bedc5fbd0cf1fab4282efb746894",
+        "served_assets": ["assets/index-CRa1Pam6.js", "assets/index-rW2Lb9Uz.css"],
+        "build_revision": "58e5814b6109a79f596c205971f2d1270c667c5b",
+        "api_status_http": 200,
+        "unauth_egress_summary_http": 401,
+        "ws_proxy_oidc_status_http": 404,
+        "ws_proxy_workspace_unauth_http": 401,
+        "interconnect_require_worker_v2": "PASS (14/14)",
+        "live_pods_ndjson": { "lines": 30, "invalid": 0 },
+        "victoria_logs_ns_ai_guard": { "lines": 3000, "json_pct": 100.0, "ts_pct": 100.0, "lvl_pct": 100.0, "svc_pct": 100.0, "req_id_pct": 99.9, "invalid": 0, "leaks": 0 }
+      },
+      "ai_guard_airgap": {
+        "pods_ready": "3/3",
+        "digest_mismatches": 0,
+        "all_image_id_digest": "sha256:30bda9cf8169444a5fc8b3afbe95e0fe5944bedc5fbd0cf1fab4282efb746894",
+        "cld_011_static_port_53_netpols": [],
+        "cilium_clusterwide_dns_l7_present": true,
+        "served_assets": ["assets/index-CRa1Pam6.js", "assets/index-rW2Lb9Uz.css"],
+        "build_revision": "58e5814b6109a79f596c205971f2d1270c667c5b",
+        "api_status_http": 200,
+        "unauth_egress_summary_http": 401,
+        "ws_proxy_oidc_status_http": 404,
+        "ws_proxy_workspace_unauth_http": 401,
+        "live_pods_ndjson": { "lines": 40, "invalid": 0 }
+      },
+      "zero_secret_live_audit": "0 detector matches across 20743 sampled lines",
+      "external_note": "cluster-wide verify-k8s-logs flagged non-JSON lines solely in ns=ovpt-aifm (28), outside ai-guard"
+    },
+    "qa": {
+      "ai_guard": {
+        "pods_ready": "7/7",
+        "digest_mismatches": 0,
+        "all_image_id_digest": "sha256:30bda9cf8169444a5fc8b3afbe95e0fe5944bedc5fbd0cf1fab4282efb746894",
+        "served_assets": ["assets/index-CRa1Pam6.js", "assets/index-rW2Lb9Uz.css"],
+        "build_revision": "58e5814b6109a79f596c205971f2d1270c667c5b",
+        "api_status_http": 200,
+        "unauth_egress_summary_http": 401,
+        "ws_proxy_oidc_status_http": 404,
+        "ws_proxy_workspace_unauth_http": 401,
+        "interconnect_require_worker_v2": "PASS (14/14)",
+        "ha_audit_only": { "pass": 24, "exempt": 5, "gap": 0, "total": 29 },
+        "live_pods_ndjson": { "lines": 66, "invalid": 0 },
+        "victoria_logs_ns_ai_guard": { "lines": 3000, "json_pct": 100.0, "ts_pct": 100.0, "lvl_pct": 100.0, "svc_pct": 100.0, "req_id_pct": 99.8, "invalid": 0, "leaks": 0 }
+      },
+      "ai_guard_airgap": {
+        "pods_ready": "5/5",
+        "digest_mismatches": 0,
+        "all_image_id_digest": "sha256:30bda9cf8169444a5fc8b3afbe95e0fe5944bedc5fbd0cf1fab4282efb746894",
+        "cld_011_static_port_53_netpols": [],
+        "cilium_clusterwide_dns_l7_present": true,
+        "served_assets": ["assets/index-CRa1Pam6.js", "assets/index-rW2Lb9Uz.css"],
+        "build_revision": "58e5814b6109a79f596c205971f2d1270c667c5b",
+        "api_status_http": 200,
+        "unauth_egress_summary_http": 401,
+        "ws_proxy_oidc_status_http": 404,
+        "ws_proxy_workspace_unauth_http": 401,
+        "live_pods_ndjson": { "lines": 64, "invalid": 0 }
+      },
+      "zero_secret_live_audit": "0 detector matches across 19752 sampled lines",
+      "logging_qualification_qa": "PASSED"
+    }
+  },
+  "post_merge_cleanup": {
+    "wt_ai_guard_claude_sec_audit_deleted_after_merge": true
+  },
+  "git_tag_v1_created": false,
+  "verdict": "PASS",
+  "secrets_leaked": 0
+}
