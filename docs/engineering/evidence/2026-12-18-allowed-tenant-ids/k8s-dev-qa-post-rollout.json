@@ -1,0 +1,164 @@
+{
+  "schema_version": "aifm_allowed_tenant_ids.k8s.post_rollout.v1",
+  "timestamp_utc": "2026-12-18T00:43:00Z",
+  "mandate": "Micro-Mandat ai-guard — Support allowed_tenant_ids sur AifmConfigV1 (Déblocage DS-07 Hector <-> AI-Guard sans 403)",
+  "main_sha": "d3eddeee1aa60ecd317c4a6d115f809e41eb6d39",
+  "dev_sha": "1567aa2ab1d185c99c9f479b807c7af61e66aac5",
+  "pr_dev": 49,
+  "pr_main": 50,
+  "pr49_head_sha": "8328168f08b2a54d8920c0b08e0dabad201986d8",
+  "diff_scope": {
+    "code_and_doc_files_changed": 9,
+    "cargo_files_changed": 0,
+    "workflow_files_changed": 0,
+    "astra_009_010_touched": false,
+    "suspend_mission_for_approval_bit_identical": true,
+    "ci_runs_on_invariants_preserved": "8/8"
+  },
+  "ci_runs": {
+    "pr49_ci": {
+      "id": 50147951401,
+      "attempt": 1,
+      "jobs": "9/9",
+      "conclusion": "success"
+    },
+    "dev_build_context": {
+      "id": 50164616958,
+      "conclusion": "success"
+    },
+    "main_build_context": {
+      "id": 50164704172,
+      "conclusion": "success"
+    },
+    "main_publish_oci": {
+      "id": 50164704069,
+      "attempt": 2,
+      "jobs": "10/10",
+      "conclusion": "success",
+      "verified_before_tag": true,
+      "cve_gate": "pass",
+      "scout_gate": "pass",
+      "note": "ci-gate / rust-integration-tests (0) passed in 4m57s on attempt 2 after a transient 20s NAS CPU-contention timeout on two unrelated tests/runtime_program.rs CLI context-pinning tests on attempt 1 (verified 2/2 PASS locally in 5.04s and already green on PR #49 50147951401)."
+    },
+    "cancelled_duplicate_ci_runs": [50164616911, 50164696622, 50164703976]
+  },
+  "local_verification": {
+    "cargo_fmt_check": "PASS",
+    "cargo_clippy_all_targets": "PASS (0 warnings)",
+    "aifm_allowed_tenant_ids_suite": "6/6 PASS (authentic RED verified before implementation)",
+    "aifm_auth_unit_tests": "1/1 PASS",
+    "aifm_sqlite_only_lib_tests": "21/21 PASS",
+    "homelab_manifests_guard": "10/10 PASS",
+    "regression_suites_pass": [
+      "aifm_023_integration (40/40)",
+      "astra_group3_blocking_plans (5/5)",
+      "mandate_41_persistent_unleash_ui (27/27, 1 ignored)",
+      "mandate_54_data_workspaces_scoping (5/5)",
+      "mandate_lot2_approval_killswitch (7/7)",
+      "dashboard_guide_links (1/1)",
+      "opus_033_ui_proxy_origin (4/4)",
+      "backend_v1_certification_remediation (PASS)",
+      "audit_wave_adversarial_resilience (PASS)",
+      "runtime_program (2/2 in 5.04s)"
+    ],
+    "static_manifests_airgap_check": "PASS (ovpt.airgap-llm.v1, files=2, docs=54)"
+  },
+  "oci_image": {
+    "tag": "sha-d3eddeee1aa6",
+    "index_digest": "sha256:1089fc4e5544b429799f5714e4b7cb29b233278ad5fc687ac7788a7842b8a1ff",
+    "amd64_manifest_digest": "sha256:60528ca2ca84ddeb1accecb6c40c3b5fed947d2b57136cc68623759f702d9812",
+    "attestation_digest": "sha256:4fd69352c0f85d8ca95943b7f65e71c03e7081b0d60f5826581df24f3e6bdeb9",
+    "config_image_id": "sha256:38dab7d1ad7df2b1afee2d8a779ee8ea86ddef58f26677ae9a1a75f43db33f7b",
+    "attestations": ["SLSA v1", "SPDX-2.3"],
+    "sbom_spdx_packages": 81,
+    "docker_scout": {
+      "pre_publish_local": { "result": "0C 0H 0M 0L", "packages": 112 },
+      "pre_replication_ghcr": { "result": "0C 0H 0M 0L", "packages": 80 },
+      "post_push_dockerhub": { "result": "0C 0H 0M 0L", "packages": 80 }
+    },
+    "registries_parity": {
+      "ghcr": "ghcr.io/needdoliprane/ai-guard-control:sha-d3eddeee1aa6@sha256:1089fc4e5544b429799f5714e4b7cb29b233278ad5fc687ac7788a7842b8a1ff",
+      "dockerhub": "docker.io/dolicorp/ai-guard-control:sha-d3eddeee1aa6@sha256:1089fc4e5544b429799f5714e4b7cb29b233278ad5fc687ac7788a7842b8a1ff",
+      "harbor_dev": "registry.k8s.home.arpa/dev/ai-guard-control:sha-d3eddeee1aa6@sha256:1089fc4e5544b429799f5714e4b7cb29b233278ad5fc687ac7788a7842b8a1ff",
+      "exact_index_match": true,
+      "rebuilds": 0
+    },
+    "served_assets_linux_amd64": ["assets/index-BfiQ1bXX.js", "assets/index-rW2Lb9Uz.css"]
+  },
+  "clusters": {
+    "total_pods_parity": "19/19 running, 0 digest mismatches across DEV & QA (Stack 1 + Stack 2)",
+    "rollout_note": "1 transient ingress liveness probe restart during simultaneous gateway rollout (exitCode=0) on dev/ai-guard, qa/ai-guard, qa/ai-guard-airgap; 0 restarts since stabilisation.",
+    "dev": {
+      "ai_guard": {
+        "pods_ready": "4/4",
+        "digest_mismatches": 0,
+        "all_image_id_digest": "sha256:1089fc4e5544b429799f5714e4b7cb29b233278ad5fc687ac7788a7842b8a1ff",
+        "rollout_method": "kubectl set image (all containers + initContainers; preserves live emptyDir data and wire-k8s mounts/annotations)",
+        "served_assets": ["assets/index-BfiQ1bXX.js", "assets/index-rW2Lb9Uz.css"],
+        "build_revision": "d3eddeee1aa60ecd317c4a6d115f809e41eb6d39",
+        "api_status_http": 200,
+        "unauth_egress_summary_http": 401,
+        "ws_proxy_oidc_status_http": 404,
+        "ws_proxy_workspace_unauth_http": 401,
+        "interconnect_require_worker_v2": "PASS (14/14)",
+        "live_pods_ndjson": { "lines": 82, "invalid": 0, "missing_ovpt_keys": 0 },
+        "victoria_logs_ns_ai_guard": { "lines": 3000, "json_pct": 100.0, "ts_pct": 100.0, "lvl_pct": 100.0, "svc_pct": 100.0, "req_id_pct": 99.8, "invalid": 0, "leaks": 0 }
+      },
+      "ai_guard_airgap": {
+        "pods_ready": "3/3",
+        "digest_mismatches": 0,
+        "all_image_id_digest": "sha256:1089fc4e5544b429799f5714e4b7cb29b233278ad5fc687ac7788a7842b8a1ff",
+        "rollout_method": "kubectl set image (all containers + initContainers; preserves live wire-k8s interconnect-config-hash and mounts)",
+        "served_assets": ["assets/index-BfiQ1bXX.js", "assets/index-rW2Lb9Uz.css"],
+        "build_revision": "d3eddeee1aa60ecd317c4a6d115f809e41eb6d39",
+        "api_status_http": 200,
+        "unauth_egress_summary_http": 401,
+        "ws_proxy_oidc_status_http": 404,
+        "ws_proxy_workspace_unauth_http": 401,
+        "live_pods_ndjson": { "lines": 87, "invalid": 0, "missing_ovpt_keys": 0 }
+      },
+      "zero_secret_live_audit": "0 detector matches across 20857 sampled lines",
+      "external_note": "cluster-wide verify-k8s-logs flagged non-JSON lines solely in ns=ovpt-aifm (28) and ns=ovpt-hector (2), outside ai-guard"
+    },
+    "qa": {
+      "ai_guard": {
+        "pods_ready": "7/7",
+        "digest_mismatches": 0,
+        "all_image_id_digest": "sha256:1089fc4e5544b429799f5714e4b7cb29b233278ad5fc687ac7788a7842b8a1ff",
+        "rollout_method": "kubectl set image (all containers + initContainers; preserves live emptyDir data and wire-k8s mounts/annotations)",
+        "served_assets": ["assets/index-BfiQ1bXX.js", "assets/index-rW2Lb9Uz.css"],
+        "build_revision": "d3eddeee1aa60ecd317c4a6d115f809e41eb6d39",
+        "api_status_http": 200,
+        "unauth_egress_summary_http": 401,
+        "ws_proxy_oidc_status_http": 404,
+        "ws_proxy_workspace_unauth_http": 401,
+        "interconnect_require_worker_v2": "PASS (14/14)",
+        "ha_audit_only": { "pass": 24, "exempt": 5, "gap": 0, "total": 29 },
+        "live_pods_ndjson": { "lines": 101, "invalid": 0, "missing_ovpt_keys": 0 },
+        "victoria_logs_ns_ai_guard": { "lines": 3000, "json_pct": 100.0, "ts_pct": 100.0, "lvl_pct": 100.0, "svc_pct": 100.0, "req_id_pct": 99.7, "invalid": 0, "leaks": 0 }
+      },
+      "ai_guard_airgap": {
+        "pods_ready": "5/5",
+        "digest_mismatches": 0,
+        "all_image_id_digest": "sha256:1089fc4e5544b429799f5714e4b7cb29b233278ad5fc687ac7788a7842b8a1ff",
+        "rollout_method": "kubectl set image (all containers + initContainers; preserves live wire-k8s interconnect-config-hash and mounts)",
+        "served_assets": ["assets/index-BfiQ1bXX.js", "assets/index-rW2Lb9Uz.css"],
+        "build_revision": "d3eddeee1aa60ecd317c4a6d115f809e41eb6d39",
+        "api_status_http": 200,
+        "unauth_egress_summary_http": 401,
+        "ws_proxy_oidc_status_http": 404,
+        "ws_proxy_workspace_unauth_http": 401,
+        "live_pods_ndjson": { "lines": 98, "invalid": 0, "missing_ovpt_keys": 0 }
+      },
+      "zero_secret_live_audit": "0 detector matches across 21000 sampled lines",
+      "logging_qualification_qa": "PASSED"
+    }
+  },
+  "cross_repo_followups": [
+    "ovtp-ops owner can now execute scripts/wire-k8s-ai-guard-interconnect.py --env dev|qa --enable-allowed-tenant-ids to populate allowed_tenant_ids in live Secret/ai-guard-aifm-config.",
+    "ovpt-aifm POST /persistent-workspaces and POST /mission-operations immediately honor JSON body tenant_id; follow-up by-ID/list requests from the shared primary credential default fail-closed to self.tenant_id unless ovpt-aifm passes x-aiguard-tenant-id or configures per-tenant credentials via AIFM_AI_GUARD_TENANT_INSTALLATIONS_FILE."
+  ],
+  "git_tag_v1_created": false,
+  "verdict": "PASS",
+  "secrets_leaked": 0
+}
