@@ -45,6 +45,51 @@ impl Store {
         self.commit_checked(tx)?;
         Ok(stored)
     }
+
+    /// Append fixture `egress.decision` / `egress.grant.*` events through the
+    /// same checked, scoped transaction for `#[cfg(test)]` telemetry tests.
+    pub(crate) fn seed_fixture_egress_events_scoped(
+        &self,
+        epoch: &crate::human_authority::HumanSourcesWriteEpoch,
+        source: &crate::human_authority::OwnedSourceToken,
+        events: Vec<Event>,
+    ) -> anyhow::Result<Vec<StoredEvent>> {
+        anyhow::ensure!(
+            !events.is_empty() && events.len() <= MAX_EVENT_BATCH,
+            "fixture event batch size is outside its bound"
+        );
+        let mut prepared = Vec::with_capacity(events.len());
+        for event in events {
+            anyhow::ensure!(
+                matches!(
+                    event.kind.as_str(),
+                    crate::audit::egress_decisions::DECISION_KIND
+                        | crate::audit::egress_decisions::GRANT_ISSUED_KIND
+                        | crate::audit::egress_decisions::GRANT_REVOKED_KIND
+                ),
+                "unexpected fixture egress event kind: {}",
+                event.kind
+            );
+            prepared.push(self.prepare_event(event)?);
+        }
+        let access = HumanSourceAccess::write(epoch, source)?;
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
+        let tx = self.begin_checked_scoped(&mut db, &access, StoreOperationClass::Business)?;
+        let mut stored = Vec::with_capacity(prepared.len());
+        for (event, payload) in prepared {
+            stored.push(self.append_with_capacity_class(
+                &tx,
+                event,
+                payload,
+                capacity::Class::OrdinaryWrite,
+            )?);
+        }
+        self.commit_checked(tx)?;
+        Ok(stored)
+    }
 }
 
 impl Store {

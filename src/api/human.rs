@@ -2774,10 +2774,12 @@ fn scope_event_items(
     let wanted = requested.map(|id| id.to_string());
     items.retain(|item| {
         let m = &item.metadata;
-        allowed.allows_str(m.data_workspace_id.as_deref(), m.data_workspace_slug.as_deref())
-            && wanted
-                .as_deref()
-                .is_none_or(|id| m.data_workspace_id.as_deref() == Some(id))
+        allowed.allows_str(
+            m.data_workspace_id.as_deref(),
+            m.data_workspace_slug.as_deref(),
+        ) && wanted
+            .as_deref()
+            .is_none_or(|id| m.data_workspace_id.as_deref() == Some(id))
     });
     Ok(())
 }

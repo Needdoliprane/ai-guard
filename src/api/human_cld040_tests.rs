@@ -40,18 +40,21 @@ fn workspaces_of(page: &Value) -> Vec<String> {
             } else {
                 item
             };
-            m["data_workspace_slug"].as_str().unwrap_or("<none>").to_owned()
+            m["data_workspace_slug"]
+                .as_str()
+                .unwrap_or("<none>")
+                .to_owned()
         })
         .collect()
 }
 
 #[tokio::test]
 async fn cld_040_human_events_apply_authorized_data_workspaces() {
+    use super::oidc::OidcClaimRuleV1;
     use crate::audit::authentication::{
         ApprovedAuthenticationClientV1, AuthenticationAudit, AuthenticationAuditPolicyV1,
         AuthenticationCapacityPlanV1, AuthenticationCapacityV1, AuthenticationTenantCapacityV1,
     };
-    use super::oidc::OidcClaimRuleV1;
     let (directory, state, _) = local_identity_state();
     let issuer = super::oidc::ControlledOidcIssuer::new().await;
     let admin = PrincipalRefV1::HumanOidc {
@@ -234,8 +237,14 @@ async fn cld_040_human_events_apply_authorized_data_workspaces() {
     let (status, list) = get("/api/v1/human/events?view=metadata&limit=10".into()).await;
     assert_eq!(status, StatusCode::OK);
     let seen = workspaces_of(&list);
-    assert!(seen.contains(&"ws-a".to_owned()) && !seen.contains(&"ws-b".to_owned()), "{seen:?}");
-    let (status, _) = get(format!("/api/v1/human/events?view=metadata&limit=10&data_workspace_id={ws_b}")).await;
+    assert!(
+        seen.contains(&"ws-a".to_owned()) && !seen.contains(&"ws-b".to_owned()),
+        "{seen:?}"
+    );
+    let (status, _) = get(format!(
+        "/api/v1/human/events?view=metadata&limit=10&data_workspace_id={ws_b}"
+    ))
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _) = get(format!("/api/v1/human/events/{event_b_id}?view=metadata")).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -258,11 +267,14 @@ async fn cld_040_human_events_apply_authorized_data_workspaces() {
     let mut body = response.into_body().into_data_stream();
     let mut text = String::new();
     while !text.contains("human_audit") {
-        let chunk = tokio::time::timeout(std::time::Duration::from_secs(10), futures_util::StreamExt::next(&mut body))
-            .await
-            .expect("stream frame")
-            .expect("open stream")
-            .unwrap();
+        let chunk = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            futures_util::StreamExt::next(&mut body),
+        )
+        .await
+        .expect("stream frame")
+        .expect("open stream")
+        .unwrap();
         text.push_str(&String::from_utf8_lossy(&chunk));
     }
     assert!(text.contains("ws-a") && !text.contains("ws-b"), "{text}");

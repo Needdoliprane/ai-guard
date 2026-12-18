@@ -130,6 +130,14 @@ pub(super) async fn guard_telemetry(
                     }))
         };
         let ks_filter = allowed.map(|_| &ks_visible as &dyn Fn(&GuardKillSwitchItemV1) -> bool);
+        // M138: apply the same M54 data-workspace perimeter to egress telemetry
+        // (`recent_blocks`, `blocked_count`, `allowed_count`, `active_grants`).
+        let egress_visible = |dws_id: Option<&str>, dws_slug: Option<&str>| {
+            allowed.is_some_and(|a| a.allows_str(dws_id, dws_slug))
+        };
+        let egress_filter = allowed.map(|_| {
+            &egress_visible as crate::audit::human::guard_telemetry::DataWorkspaceScopePredicate<'_>
+        });
         let body = owned.guard_telemetry(
             index,
             store,
@@ -137,6 +145,7 @@ pub(super) async fn guard_telemetry(
             window,
             &live_ks,
             ks_filter,
+            egress_filter,
             &proof.redactor,
         )?;
         reauthenticate(&state, &proof)?;
