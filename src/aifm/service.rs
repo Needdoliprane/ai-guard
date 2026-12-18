@@ -320,6 +320,10 @@ pub enum PersistentWorkspaceBackendConfigV1 {
         runtime_class_name: String,
         #[serde(default)]
         mtls_secret_name: Option<String>,
+        #[serde(default)]
+        workspace_run_as_user: Option<u32>,
+        #[serde(default)]
+        workspace_run_as_group: Option<u32>,
     },
 }
 
@@ -354,6 +358,8 @@ impl PersistentWorkspaceBackendConfigV1 {
                 storage_class_name,
                 service_account_name,
                 runtime_class_name,
+                workspace_run_as_user,
+                workspace_run_as_group,
                 ..
             } => {
                 ensure!(
@@ -366,6 +372,10 @@ impl PersistentWorkspaceBackendConfigV1 {
                     runtime_class_name.eq_ignore_ascii_case("gvisor")
                         || runtime_class_name.to_ascii_lowercase().starts_with("kata"),
                     "persistent_workspaces kubernetes runtime_class_name must be gvisor or kata*"
+                );
+                ensure!(
+                    *workspace_run_as_user != Some(0) && *workspace_run_as_group != Some(0),
+                    "persistent_workspaces kubernetes workspace_run_as_user and workspace_run_as_group must be non-root (> 0)"
                 );
             }
         }
@@ -1025,6 +1035,8 @@ impl AifmService {
                     service_account_name,
                     runtime_class_name,
                     mtls_secret_name,
+                    workspace_run_as_user,
+                    workspace_run_as_group,
                 } => Arc::new(
                     crate::aifm::persistent_workspaces::KubernetesPersistentWorkspaceBackend::from_transport(
                         Arc::clone(&k8s_transport),
@@ -1035,7 +1047,8 @@ impl AifmService {
                         mtls_secret_name,
                     )
                     .with_ui_proxy_origin(config.ui_proxy_origin.clone())
-                    .with_peer_namespaces(peer_gateway_namespace, peer_aifm_namespace),
+                    .with_peer_namespaces(peer_gateway_namespace, peer_aifm_namespace)
+                    .with_workspace_uid_gid(workspace_run_as_user, workspace_run_as_group),
                 ),
             };
             service.attach_persistent_workspace_backend(pw_backend)?;
