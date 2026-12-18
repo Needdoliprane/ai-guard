@@ -32,6 +32,7 @@ import type {
   EgressPolicySelectorV1,
 } from "../guard-telemetry-model.ts";
 import { humanHostCategoryLabel, humanSimulationLayerLabel } from "../human-display.ts";
+import { validateEgressPortInput, validateEgressTargetInput } from "../egress-input-validation.ts";
 import { translateControlError } from "../human-messages.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { NativeDialog } from "../ui/Dialog.tsx";
@@ -334,19 +335,31 @@ export function EgressPolicyWizardModal({
   };
 
   const addDestination = () => {
-    const rawHost = hostPick.trim();
-    const portNum = Number(portPick);
-    if (!rawHost) {
-      setModalError(locale === "fr" ? "Choisissez ou saisissez un domaine." : "Pick or enter a host.");
+    const hostCheck = validateEgressTargetInput(hostPick, locale);
+    if (!hostCheck.valid) {
+      setModalError(hostCheck.message);
       return;
     }
-    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
-      setModalError(locale === "fr" ? "Port invalide (1–65535)." : "Invalid port (1–65535).");
+    const portCheck = validateEgressPortInput(portPick, locale);
+    if (!portCheck.valid) {
+      setModalError(portCheck.message);
+      return;
+    }
+    const duplicate = destinations.some(
+      (d) => d.host.toLowerCase() === hostCheck.normalized.toLowerCase() && d.port === portCheck.port,
+    );
+    if (duplicate) {
+      setModalError(
+        locale === "fr"
+          ? `La destination ${hostCheck.normalized}:${portCheck.port} figure déjà dans ce brouillon.`
+          : `Destination ${hostCheck.normalized}:${portCheck.port} is already in this draft.`,
+      );
       return;
     }
     setModalError(null);
+    const portNum = portCheck.port;
     const protocol: CatalogDestinationV1["protocol"] = portNum === 80 ? "http" : portNum === 443 ? "https" : "tcp";
-    setDestinations((prev) => [...prev, { host: rawHost, port: portNum, protocol }]);
+    setDestinations((prev) => [...prev, { host: hostCheck.normalized, port: portNum, protocol }]);
     setHostPick("");
     setSelectedPresetId(null);
     setSimulation(null);

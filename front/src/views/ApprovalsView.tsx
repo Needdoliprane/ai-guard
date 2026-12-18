@@ -58,6 +58,7 @@ export function ApprovalsView({
   const [inspectItem, setInspectItem] = useState<PendingApprovalItem | null>(null);
   const [reason, setReason] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const [workspaceFilter, setWorkspaceFilter] = useState<string>("all");
   const abortRef = useRef<AbortController | null>(null);
 
@@ -98,7 +99,8 @@ export function ApprovalsView({
   }, [load, refreshSignal]);
 
   const handleConfirmDecision = async () => {
-    if (!dialog || submitting) return;
+    if (!dialog || submitting || submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       await api.decideApproval(dialog.item.approval_id, {
@@ -112,7 +114,13 @@ export function ApprovalsView({
       await load();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("unavailable"));
+      if (err instanceof HumanApiError && (err.status === 409 || err.status === 410)) {
+        setDialog(null);
+        setReason("");
+        await load();
+      }
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };

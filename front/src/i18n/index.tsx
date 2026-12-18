@@ -118,7 +118,7 @@ const MESSAGES = {
     latencyP95: "Latence p95",
     openView: "Voir le détail",
     scopeSummary: "Périmètre & droits",
-    runtimeInventoryUnknown: "Inventaire d’exécution non observé",
+    runtimeInventoryUnknown: "Aucun worker connecté pour l’instant",
 
     // Technical details & Structured inspection drawer
     techDetails: "Preuve cryptographique / JSON brut",
@@ -513,7 +513,7 @@ const MESSAGES = {
     latencyP95: "p95 Latency",
     openView: "View details",
     scopeSummary: "Scope & permissions",
-    runtimeInventoryUnknown: "Runtime inventory not observed",
+    runtimeInventoryUnknown: "No worker connected yet",
 
     techDetails: "Cryptographic proof / Raw JSON",
     techDetailsShort: "Technical proof",
