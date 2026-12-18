@@ -4116,3 +4116,70 @@ async fn cld_047_scoped_admin_sees_own_kill_switch_behind_newer_foreign_ones() -
     assert_eq!(body["kill_switches"]["active_count"], 1, "{text}");
     Ok(())
 }
+
+/// CLD-058: `POST /human/policy/simulate` must follow the same M54 data-workspace scope as
+/// `/human/guard/telemetry` (CLD-047): no oracle nor free-text reason for foreign scopes.
+#[tokio::test]
+async fn cld_058_policy_simulate_follows_authorized_data_workspaces() -> anyhow::Result<()> {
+    use crate::guard_v1::kill_switch::{KillSwitchRecord, KillSwitchScope};
+    let files = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+    let root = files.path().join("native");
+    let ws_a = Uuid::new_v4();
+    let ws_b = Uuid::new_v4();
+    let (issuer, client) = prepare_with(&root, 16, false, |m, issuer| {
+        m["gateway"]["mapping"]["rules"] = json!([{"claim_path":["roles"],"equals":"guard-admin","capabilities":["read_metadata","read_tenant_metadata"]}]);
+        m["gateway"]["mapping"]["workspace_claim_paths"] = json!(["roles"]);
+        m["gateway"]["mapping"]["workspace_deny_patterns"] = json!(["guard-admin"]);
+        m["gateway"]["mapping"]["workspace_bindings"] = json!({"ws-a": ws_a.to_string()});
+        m["gateway"]["mapping"]["workspace_include_public"] = json!(false);
+        m["tenants"][0]["identities"] = json!([{"principal":{"kind":"human_oidc","issuer":issuer,"subject":"cld058-admin"},"display_name":"Admin ws-a","capabilities":["read_metadata","read_tenant_metadata"]}]);
+    })?;
+    let token = controlled::signed_token(&issuer, &client, "cld058-admin", None, &["guard-admin", "ws-a"], "cld058", 300);
+    let state = crate::setup::open_owned_gateway_fixture(&root)?;
+    state.oidc.as_ref().unwrap().provider.cache_test_signing_keys(&controlled::public_jwks())?;
+    let public = crate::api::gateway_router(state.clone());
+    let native = Router::new().nest("/auth/oidc", crate::api::oidc::routes()).with_state(state.clone());
+    admit_native_session(&public, &native, &token).await?;
+    let (_, identity) = call(&public, "/api/v1/human/identity", Some(&token), None).await?;
+    let ctx = identity["contexts"].as_array().unwrap().iter()
+        .find(|c| c["mode"] == "administration").expect("admin ctx")["id"].as_str().unwrap().to_owned();
+    let mission_b = Uuid::new_v4();
+    let ks = state.guard_v1.kill_switch();
+    let record = |id: &str, scope: KillSwitchScope, reason: &str| KillSwitchRecord {
+        revocation_id: id.into(),
+        scope,
+        reason: reason.into(),
+        actor_id: "user:rh-lead".into(),
+        revoked_at_ms: 1_700_000_000_000,
+    };
+    let tenant = "tenant-a".to_owned();
+    ks.activate(record("k-wsb", KillSwitchScope::DataWorkspace { tenant_id: tenant.clone(), data_workspace_id: ws_b }, "cld058-reason-wsb"));
+    ks.activate(record("k-msb", KillSwitchScope::Mission { tenant_id: tenant.clone(), mission_id: mission_b }, "cld058-reason-mission"));
+    ks.activate(record("k-wsa", KillSwitchScope::DataWorkspace { tenant_id: tenant.clone(), data_workspace_id: ws_a }, "cld058-reason-wsa"));
+    let simulate = |subject_key: String| {
+        let (public, token, ctx) = (public.clone(), token.clone(), ctx.clone());
+        async move {
+            call_with_context(
+                &public,
+                "/api/v1/human/policy/simulate",
+                Some(&token),
+                Some(json!({"version":1,"kind":"action","action_kind":"local_read","target":"/workspace/readme.txt","subject_key":subject_key})),
+                Some(&ctx),
+            )
+            .await
+        }
+    };
+    let (status, body) = simulate(format!("data_workspace:{ws_b}")).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "CLD-058 foreign workspace: {body}");
+    assert!(!body.to_string().contains("cld058-reason-wsb"), "{body}");
+    let (status, body) = simulate(format!("mission:{mission_b}")).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.to_string().contains("cld058-reason-mission"), "CLD-058 leak: {body}");
+    let (status, body) = simulate(format!("data_workspace:{ws_a}")).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["reason_code"], "KILL_SWITCH_ACTIVE", "{body}");
+    assert!(body["summary_en"].as_str().unwrap().contains("cld058-reason-wsa"), "{body}");
+    Ok(())
+}
