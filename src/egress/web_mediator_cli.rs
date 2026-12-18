@@ -17,9 +17,10 @@ use anyhow::{Context, Result, ensure};
 use clap::Args;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
@@ -29,6 +30,37 @@ const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const MAX_CERT_BYTES: u64 = 256 * 1024;
 const MAX_TOKEN_BYTES: u64 = 8192;
 const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 128;
+/// Maximum simultaneous connections (pre-auth included) per source IP (CLD-039).
+const MAX_CONNECTIONS_PER_SOURCE_IP: usize = 16;
+
+type IpConnections = Arc<Mutex<HashMap<IpAddr, usize>>>;
+
+/// RAII slot for one connection of a source IP; released on drop.
+struct IpConnGuard(IpConnections, IpAddr);
+
+impl IpConnGuard {
+    fn acquire(conns: &IpConnections, ip: IpAddr) -> Option<Self> {
+        let mut map = conns.lock().unwrap_or_else(|e| e.into_inner());
+        let count = map.entry(ip).or_default();
+        if *count >= MAX_CONNECTIONS_PER_SOURCE_IP {
+            return None;
+        }
+        *count += 1;
+        Some(Self(Arc::clone(conns), ip))
+    }
+}
+
+impl Drop for IpConnGuard {
+    fn drop(&mut self) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(&self.1);
+            }
+        }
+    }
+}
 
 #[derive(Args, Debug, Clone)]
 pub struct WebEgressMediatorArgs {
@@ -329,6 +361,7 @@ async fn serve_listener(
     >,
 ) -> Result<()> {
     let slots = Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_CONNECTIONS));
+    let ip_conns: IpConnections = Arc::default();
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     loop {
@@ -336,9 +369,14 @@ async fn serve_listener(
             _ = terminate.recv() => return Ok(()),
             _ = interrupt.recv() => return Ok(()),
             accepted = listener.accept() => {
-                let (stream, _peer) = match accepted {
+                let (stream, peer) = match accepted {
                     Ok(pair) => pair,
                     Err(_) => continue,
+                };
+                // Per-source-IP cap first, so one client cannot drain the global pool.
+                let Some(ip_guard) = IpConnGuard::acquire(&ip_conns, peer.ip()) else {
+                    drop(stream);
+                    continue;
                 };
                 let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
                     drop(stream);
@@ -347,6 +385,7 @@ async fn serve_listener(
                 let m = mediator.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
+                    let _ip_guard = ip_guard;
                     let _ = m.handle_connection(stream).await;
                 });
             }
@@ -505,6 +544,91 @@ mod tests {
         assert!(
             ts.ends_with('Z') && ts.contains('T'),
             "RFC 3339 UTC timestamp: {ts}"
+        );
+    }
+    #[tokio::test]
+    async fn cld_039_per_source_ip_preauth_cap_rejects_17th_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+        let peer = SessionTestPeer::start().await;
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ca = write_private(&root, "ca.crt", &fs::read(peer.ca()).unwrap(), 0o600);
+        let cert = write_private(
+            &root,
+            "c.crt",
+            &fs::read(peer.certificate()).unwrap(),
+            0o600,
+        );
+        let key = write_private(&root, "c.key", &fs::read(peer.key()).unwrap(), 0o600);
+        let cred = write_private(
+            &root,
+            "m.token",
+            b"egress-mediator-token-0123456789abcdef",
+            0o600,
+        );
+        let k8s = write_private(
+            &root,
+            "k8s.token",
+            b"k8s-sa-token-012345678901234567890123456789",
+            0o600,
+        );
+        let cfg: WebEgressMediatorConfigFileV1 = serde_json::from_value(json!({
+            "listen_addr": "127.0.0.1:0",
+            "gateway_url": "https://gateway-mtls.ai-guard.svc.cluster.local:8443",
+            "installation_id": Uuid::new_v4(),
+            "credential_token_file": cred, "gateway_ca_cert": ca, "gateway_client_cert": cert,
+            "gateway_client_key": key, "k8s_api_endpoint": peer.endpoint(), "k8s_ca_cert": ca,
+            "k8s_token_file": k8s
+        }))
+        .unwrap();
+        let prepared = prepare_from_config(&cfg).unwrap();
+        let listener = TcpListener::bind(prepared.listen_addr).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_listener(listener, prepared.mediator));
+
+        // 16 unauthenticated clients from one IP hold incomplete CONNECT heads.
+        let mut held = Vec::new();
+        for _ in 0..16 {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(b"CONNECT docs.example.org:443 HTTP/1.1\r\n")
+                .await
+                .unwrap();
+            held.push(s);
+        }
+        // The 17th from the same IP must be closed at once (well before the 5 s head deadline).
+        let mut s17 = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 16];
+        let r = tokio::time::timeout(Duration::from_secs(2), s17.read(&mut buf)).await;
+        assert!(
+            matches!(r, Ok(Ok(0)) | Ok(Err(_))),
+            "17th pre-auth connection from the same IP must be rejected: {r:?}"
+        );
+        server.abort();
+    }
+    #[test]
+    fn cld_039_ip_conn_guard_caps_per_ip_releases_on_drop_and_isolates_ips() {
+        let conns: IpConnections = Arc::default();
+        let a: IpAddr = "10.0.0.1".parse().unwrap();
+        let b: IpAddr = "10.0.0.2".parse().unwrap();
+        let held: Vec<_> = (0..MAX_CONNECTIONS_PER_SOURCE_IP)
+            .map(|_| IpConnGuard::acquire(&conns, a).expect("under cap"))
+            .collect();
+        assert!(
+            IpConnGuard::acquire(&conns, a).is_none(),
+            "17th for same IP"
+        );
+        assert!(
+            IpConnGuard::acquire(&conns, b).is_some(),
+            "other IP still served"
+        );
+        drop(held);
+        assert!(
+            IpConnGuard::acquire(&conns, a).is_some(),
+            "released on drop"
         );
     }
 }
