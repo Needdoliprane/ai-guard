@@ -1805,3 +1805,297 @@ fn aud_guard_011_slsa_and_spdx_jq_filters_reject_wrong_revision_and_missing_fiel
         false
     ));
 }
+
+const CANONICAL_RENDER_SCRIPT_SHA256: &str =
+    "8f35109f302dd1dd666bfbeb214cec5fea4026392ae60f7fa8e543e8a65f8031";
+
+#[test]
+fn ovpt_release_v1_canonical_script_sha256_and_manifest_contract() {
+    use sha2::{Digest, Sha256};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let script_bytes = fs::read(root.join(".github/scripts/render_release_notes.py"))
+        .expect(".github/scripts/render_release_notes.py must be committed");
+    let actual_sha = hex::encode(Sha256::digest(&script_bytes));
+    assert_eq!(
+        actual_sha, CANONICAL_RENDER_SCRIPT_SHA256,
+        ".github/scripts/render_release_notes.py must match canonical OVPT SHA-256 byte-for-byte"
+    );
+
+    let manifest_raw = fs::read_to_string(root.join(".github/release-manifest.json"))
+        .expect(".github/release-manifest.json must be committed");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&manifest_raw).expect("valid release-manifest.json");
+    assert_eq!(manifest["schema"], "ovpt.release.v1");
+    assert_eq!(manifest["product_name"], "OVPT AI-Guard");
+    assert_eq!(manifest["slug"], "ai-guard");
+    assert_eq!(manifest["github_repository"], "Needdoliprane/ai-guard");
+    assert_eq!(
+        manifest["profiles"],
+        serde_json::json!(["Local Open-Source", "OVPT Cloud", "OVPT Airgap"])
+    );
+
+    let images = manifest["images"]
+        .as_array()
+        .expect("release-manifest.json must declare images");
+    assert!(
+        images.iter().any(|img| img["registry"] == "dockerhub"
+            && img["repository"] == "dolicorp/ai-guard-control"
+            && img["url"] == "https://hub.docker.com/r/dolicorp/ai-guard-control"),
+        "release-manifest.json must declare Docker Hub dolicorp/ai-guard-control"
+    );
+    assert!(
+        images.iter().any(|img| img["registry"] == "ghcr"
+            && img["repository"] == "needdoliprane/ai-guard-control"),
+        "release-manifest.json must declare GHCR needdoliprane/ai-guard-control"
+    );
+
+    let globs: Vec<&str> = manifest["migrations_globs"]
+        .as_array()
+        .expect("migrations_globs array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    for expected in ["schema/**", "deploy/kubernetes/**", "deploy/k8s/**"] {
+        assert!(
+            globs.contains(&expected),
+            "release-manifest.json migrations_globs missing {expected}"
+        );
+    }
+}
+
+#[test]
+fn ovpt_release_v1_workflow_enforces_github_hosted_sha_pinning_scout_sbom_slsa_and_dry_run() {
+    let wf = workflow("release.yaml");
+
+    // 1. Public repo invariant: 100% GitHub-hosted runners, zero self-hosted / NAS runners.
+    for forbidden in ["self-hosted", "CI_RUNS_ON", "nas-runner", "homelab-runner"] {
+        assert!(
+            !wf.contains(forbidden),
+            "Public release.yaml must never reference {forbidden}"
+        );
+    }
+    let allowed_runners = [
+        "ubuntu-24.04",
+        "ubuntu-22.04",
+        "ubuntu-24.04-arm",
+        "macos-15",
+        "macos-15-intel",
+        "${{ matrix.runner }}",
+    ];
+    let runs_on_lines: Vec<&str> = wf
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("runs-on: "))
+        .collect();
+    assert!(
+        runs_on_lines.len() >= 6,
+        "expected >= 6 runs-on clauses in release.yaml, got {}",
+        runs_on_lines.len()
+    );
+    for runner in runs_on_lines {
+        assert!(
+            allowed_runners.contains(&runner),
+            "release.yaml uses non-GitHub-hosted runner: {runner}"
+        );
+    }
+
+    // 2. Every GitHub Action reference must be pinned to a full 40-hex commit SHA.
+    let uses_lines: Vec<&str> = wf
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            trimmed
+                .strip_prefix("uses: ")
+                .or_else(|| trimmed.strip_prefix("- uses: "))
+        })
+        .collect();
+    assert!(
+        uses_lines.len() >= 10,
+        "expected >= 10 SHA-pinned actions in release.yaml, got {}",
+        uses_lines.len()
+    );
+    for action in &uses_lines {
+        let spec = action.split_whitespace().next().unwrap_or("");
+        let (_, sha) = spec
+            .split_once('@')
+            .unwrap_or_else(|| panic!("action not SHA-pinned: {action}"));
+        assert!(
+            sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "action not pinned to 40-hex commit SHA: {action}"
+        );
+    }
+    assert!(
+        uses_lines
+            .iter()
+            .any(|line| line.starts_with("actions/attest-build-provenance@")),
+        "release.yaml must invoke SHA-pinned actions/attest-build-provenance"
+    );
+
+    // 3. Triggers, dry_run safety, and ovpt.release.v1 deliverables + fail-closed gates.
+    for required in [
+        "push:\n    tags:\n      - 'v[0-9]+.[0-9]+.[0-9]+*'",
+        "dry_run:",
+        "RENDER_SCRIPT_SHA256: 8f35109f302dd1dd666bfbeb214cec5fea4026392ae60f7fa8e543e8a65f8031",
+        "python3 .github/scripts/render_release_notes.py",
+        "--manifest .github/release-manifest.json",
+        "--fail-on-gate",
+        "--only-severity critical,high",
+        "--only-fixed",
+        "--exit-code",
+        "cyclonedx-json@1.5=",
+        "sbom-source-$RELEASE_TAG.cdx.json",
+        "sbom-images-$RELEASE_TAG.tar.gz",
+        "security-reports-$RELEASE_TAG.tar.gz",
+        "third-party-licenses-$RELEASE_TAG.txt",
+        "release-manifest-$RELEASE_TAG.json",
+        "SHA256SUMS.txt",
+        "shasum -a 256 -c SHA256SUMS.txt",
+        "Zero-secret audit",
+        "GITHUB_STEP_SUMMARY",
+        "release-bundle-${{ needs.verify.outputs.tag }}",
+        "if: needs.verify.outputs.dry_run != 'true'",
+        "Dry-run mode enabled: zero Git tag created or mutated",
+        "gh release edit \"$RELEASE_TAG\"",
+    ] {
+        assert!(
+            wf.contains(required),
+            "release.yaml missing ovpt.release.v1 requirement: {required}"
+        );
+    }
+
+    // 3b. Ordering & dry-run isolation invariant:
+    // Live OCI re-tag (promote_tag), SLSA provenance attestation, and GitHub Release publication
+    // must run STRICTLY AFTER Docker Scout, cargo-deny/npm audit, render_release_notes.py --fail-on-gate,
+    // and Zero-secret audit, and must all be gated on dry_run != 'true'.
+    let scout_pos = wf
+        .find("Docker Scout CVE scan (SARIF + JSON) and fail-closed 0C/0H fixable gate")
+        .expect("Docker Scout gate step");
+    let deps_pos = wf
+        .find("Audit dependencies (cargo-deny + npm) and package licences and security reports")
+        .expect("deps audit step");
+    let render_pos = wf
+        .find("--fail-on-gate")
+        .expect("render_release_notes --fail-on-gate");
+    let secret_pos = wf
+        .find("Zero-secret audit across all release outputs")
+        .expect("zero-secret audit step");
+    let retag_pos = wf
+        .find("Re-tag verified OCI image to release tag without rebuild (post-gate live release only)")
+        .expect("post-gate OCI re-tag step");
+    let attest_pos = wf
+        .find("Attest SLSA v1 Build Provenance (live release only)")
+        .expect("post-gate SLSA attestation step");
+    let publish_pos = wf
+        .find("Verify assets and prepare or publish the GitHub Release")
+        .expect("GitHub Release publish step");
+    assert!(
+        scout_pos < deps_pos
+            && deps_pos < render_pos
+            && render_pos < secret_pos
+            && secret_pos < retag_pos
+            && retag_pos < attest_pos
+            && attest_pos < publish_pos,
+        "Live OCI re-tag, SLSA attestation, and GitHub Release publication must strictly follow all security gates"
+    );
+    assert!(
+        wf[retag_pos..attest_pos].contains("if: needs.verify.outputs.dry_run != 'true'")
+            && wf[attest_pos..publish_pos].contains("if: needs.verify.outputs.dry_run != 'true'"),
+        "OCI re-tag and SLSA attestation must be gated out during dry_run"
+    );
+
+    // 4. Functional test of verify selection step in dry_run=true and push:tags modes.
+    let steps = run_blocks(&job(&wf, "verify"));
+    let selection = steps
+        .iter()
+        .find(|step| step.contains("INPUT_DRY_RUN"))
+        .and_then(|step| step.strip_prefix("|\n"))
+        .expect("verify selection script");
+    let scratch = tempfile::tempdir().unwrap();
+
+    // Case A: workflow_dispatch on main with dry_run=true and tag=v1.0.1-rc.0
+    let out_dry = scratch.path().join("out-dry.txt");
+    let res_dry = Command::new("/bin/bash")
+        .arg("-c")
+        .arg(selection)
+        .env_clear()
+        .envs([
+            ("PATH", "/usr/bin:/bin"),
+            ("LC_ALL", "C.UTF-8"),
+            ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+            ("GITHUB_REF", "refs/heads/main"),
+            ("INPUT_TAG", "v1.0.1-rc.0"),
+            ("INPUT_VERSION", ""),
+            ("INPUT_RELEASE_NAME", ""),
+            ("INPUT_PRERELEASE", "auto"),
+            ("INPUT_DRAFT", "true"),
+            ("INPUT_DRY_RUN", "true"),
+            ("INPUT_RELEASE_NOTES", ""),
+            ("INPUT_PLATFORMS", "all"),
+        ])
+        .env("TMPDIR", scratch.path())
+        .env("GITHUB_OUTPUT", &out_dry)
+        .output()
+        .expect("run verify selection for dry_run=true");
+    assert_eq!(
+        res_dry.status.code(),
+        Some(0),
+        "dry_run selection failed: {}",
+        String::from_utf8_lossy(&res_dry.stderr)
+    );
+    let dry_text = fs::read_to_string(&out_dry).unwrap();
+    for expected in [
+        "tag=v1.0.1-rc.0",
+        "tag_mode=dry_run",
+        "dry_run=true",
+        "prerelease=true",
+    ] {
+        assert!(
+            dry_text.lines().any(|line| line == expected),
+            "dry_run selection missing {expected}; got:\n{dry_text}"
+        );
+    }
+
+    // Case B: push on refs/tags/v1.0.1 forces live non-draft non-prerelease release
+    let out_push = scratch.path().join("out-push.txt");
+    let res_push = Command::new("/bin/bash")
+        .arg("-c")
+        .arg(selection)
+        .env_clear()
+        .envs([
+            ("PATH", "/usr/bin:/bin"),
+            ("LC_ALL", "C.UTF-8"),
+            ("GITHUB_EVENT_NAME", "push"),
+            ("GITHUB_REF", "refs/tags/v1.0.1"),
+            ("INPUT_TAG", ""),
+            ("INPUT_VERSION", ""),
+            ("INPUT_RELEASE_NAME", ""),
+            ("INPUT_PRERELEASE", ""),
+            ("INPUT_DRAFT", ""),
+            ("INPUT_DRY_RUN", "true"),
+            ("INPUT_RELEASE_NOTES", ""),
+            ("INPUT_PLATFORMS", ""),
+        ])
+        .env("TMPDIR", scratch.path())
+        .env("GITHUB_OUTPUT", &out_push)
+        .output()
+        .expect("run verify selection for push tag");
+    assert_eq!(
+        res_push.status.code(),
+        Some(0),
+        "push tag selection failed: {}",
+        String::from_utf8_lossy(&res_push.stderr)
+    );
+    let push_text = fs::read_to_string(&out_push).unwrap();
+    for expected in [
+        "tag=v1.0.1",
+        "tag_mode=existing",
+        "dry_run=false",
+        "keep_draft=false",
+        "prerelease=false",
+    ] {
+        assert!(
+            push_text.lines().any(|line| line == expected),
+            "push tag selection missing {expected}; got:\n{push_text}"
+        );
+    }
+}
