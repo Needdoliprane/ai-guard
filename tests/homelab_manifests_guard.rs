@@ -1181,3 +1181,245 @@ fn mandate_113_cld_011_airgap_networkpolicies_omit_l4_dns_port_53_while_cloud_ke
         );
     }
 }
+
+/// Mandat 151 (clôture M108 Phase 14 · `CLD-011`): directly exercises the Rust `NetworkPolicy`
+/// generator (`build_kubernetes_workspace_network_policy{,_for_peers}`) alongside the static
+/// Airgap overlay manifests so any regression re-introducing L4 DNS port 53, `kube-dns`,
+/// `ipBlock`, `0.0.0.0/0`, `::/0`, or cross-stack selectors fails immediately.
+#[test]
+fn mandate_151_cld_011_rust_netpol_generator_enforces_airgap_zero_l4_dns_and_strict_selectors() {
+    use agentsandbox::aifm::{
+        PERSISTENT_WORKSPACE_SCHEMA_V1, PersistentWorkspaceC14RelayConfigV1,
+        PersistentWorkspaceRecordV1, PersistentWorkspaceResourcesV1,
+        PersistentWorkspaceRuntimeKindV1, PersistentWorkspaceStateV1,
+        build_kubernetes_workspace_network_policy,
+        build_kubernetes_workspace_network_policy_for_peers,
+    };
+    use serde_json::{Value, json};
+    use uuid::Uuid;
+
+    fn assert_tree_clean(value: &Value, path: &str, forbid_dns: bool) {
+        match value {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    assert!(
+                        !matches!(k.as_str(), "ipBlock" | "cidr" | "toEntities" | "toFQDNs"),
+                        "CLD-011: generated NetworkPolicy contains forbidden key `{k}` at {path}"
+                    );
+                    assert_tree_clean(v, &format!("{path}.{k}"), forbid_dns);
+                }
+            }
+            Value::Array(items) => {
+                for (idx, item) in items.iter().enumerate() {
+                    assert_tree_clean(item, &format!("{path}[{idx}]"), forbid_dns);
+                }
+            }
+            Value::String(s) => {
+                assert!(
+                    !s.contains("0.0.0.0/0") && !s.contains("::/0") && s != "world",
+                    "CLD-011: generated NetworkPolicy contains wildcard CIDR/entity `{s}` at {path}"
+                );
+                if forbid_dns {
+                    assert!(
+                        !s.contains("kube-dns") && !s.contains("kube-system"),
+                        "CLD-011: Airgap generated NetworkPolicy references `{s}` at {path}"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn assert_airgap_egress(np: &Value, gw_ns: &str, aifm_ns: &str) {
+        let egress = np["spec"]["egress"]
+            .as_array()
+            .expect("spec.egress must be a JSON array");
+        for (idx, rule) in egress.iter().enumerate() {
+            let ports = rule["ports"]
+                .as_array()
+                .expect("egress rule must declare ports");
+            assert!(!ports.is_empty(), "egress rule {idx} must not omit ports");
+            for port in ports {
+                assert_eq!(
+                    port["protocol"].as_str(),
+                    Some("TCP"),
+                    "CLD-011: Airgap egress rule {idx} must allow TCP only, found {port}"
+                );
+                let is_port_53 = port["port"].as_u64() == Some(53)
+                    || port["port"].as_i64() == Some(53)
+                    || port["port"].as_str().is_some_and(|p| {
+                        p == "53"
+                            || p.eq_ignore_ascii_case("dns")
+                            || p.eq_ignore_ascii_case("domain")
+                    });
+                assert!(
+                    !is_port_53 && port.get("endPort").is_none(),
+                    "CLD-011: Airgap egress rule {idx} must not open L4 DNS port 53 ({port})"
+                );
+            }
+        }
+        assert_eq!(
+            np["spec"]["egress"],
+            json!([
+                {
+                    "to": [{
+                        "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": gw_ns } },
+                        "podSelector": { "matchLabels": { "app": "gateway" } }
+                    }],
+                    "ports": [{ "protocol": "TCP", "port": 8443 }]
+                },
+                {
+                    "to": [{
+                        "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": aifm_ns } },
+                        "podSelector": { "matchLabels": { "app.kubernetes.io/name": "engine-v1" } }
+                    }],
+                    "ports": [{ "protocol": "TCP", "port": 8447 }]
+                }
+            ]),
+            "CLD-011: Airgap egress rules must strictly match GuardPort:8443 + engine-v1:8447"
+        );
+        assert_tree_clean(np, "airgap_netpol", true);
+    }
+
+    let ws_id = Uuid::new_v4();
+    let dws_id = Uuid::new_v4();
+    let rec = PersistentWorkspaceRecordV1 {
+        schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.into(),
+        workspace_id: ws_id,
+        installation_id: Uuid::new_v4(),
+        tenant_id: Uuid::new_v4(),
+        data_workspace_id: Some(dws_id),
+        data_workspace_slug: Some("airgap-guard".into()),
+        owner_principal_id: "alice@asterive".into(),
+        owner_display_name: "Alice Martin".into(),
+        label: "M151 CLD-011 Guard".into(),
+        state: PersistentWorkspaceStateV1::Stopped,
+        generation: 1,
+        runtime_kind: PersistentWorkspaceRuntimeKindV1::Kubernetes,
+        image_digest: format!("sha256:{}", "e".repeat(64)),
+        image_ref: "registry.k8s.home.arpa/dev/unleash@sha256:eeee".into(),
+        volume_name: "aig-pw-vol-m151".into(),
+        workload_name: "aig-pw-ws-m151".into(),
+        internal_ui_endpoint: None,
+        ui_base_path: format!("/ui-proxy/workspaces/{ws_id}"),
+        resources: PersistentWorkspaceResourcesV1::default(),
+        idle_sleep_secs: 600,
+        ttl_secs: 3600,
+        c14_relay_config: PersistentWorkspaceC14RelayConfigV1 {
+            relay_url: "https://engine-v1.ovpt-aifm-airgap.svc.cluster.local:8447".into(),
+            model_profile_id: "local-nemotron".into(),
+            mtls_secret_name: Some("unleash-worker-mtls".into()),
+            guardport_url: "https://gateway-mtls.ai-guard-airgap.svc.cluster.local:8443".into(),
+            return_url: None,
+            internal_ui_port: 3000,
+        },
+        latest_checkpoint_sha256: None,
+        latest_checkpoint_bytes: None,
+        storage_bytes_used: 0,
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_000,
+        last_active_at: 1_700_000_000,
+        expires_at: 1_700_086_400,
+        killed_at: None,
+        kill_reason: None,
+    };
+
+    // Full Stack 2 Airgap + every individual `-airgap` trigger.
+    let full_airgap = build_kubernetes_workspace_network_policy_for_peers(
+        "ai-guard-airgap",
+        &rec,
+        "ai-guard-airgap",
+        "ovpt-aifm-airgap",
+    );
+    assert_eq!(full_airgap["metadata"]["namespace"], "ai-guard-airgap");
+    assert_eq!(
+        full_airgap["spec"]
+            .as_object()
+            .expect("spec must be an object")
+            .len(),
+        4,
+        "CLD-011: NetworkPolicy spec must only declare podSelector, policyTypes, ingress, egress"
+    );
+    assert_eq!(
+        full_airgap["spec"]["podSelector"],
+        json!({ "matchLabels": { "ai-guard.ovpt.io/workspace-id": ws_id.to_string() } })
+    );
+    assert_eq!(
+        full_airgap["spec"]["policyTypes"],
+        json!(["Ingress", "Egress"])
+    );
+    assert_eq!(
+        full_airgap["spec"]["ingress"],
+        json!([{
+            "from": [{
+                "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "ai-guard-airgap" } },
+                "podSelector": { "matchLabels": { "app": "gateway" } }
+            }],
+            "ports": [{ "protocol": "TCP", "port": 3000 }]
+        }])
+    );
+    assert_airgap_egress(&full_airgap, "ai-guard-airgap", "ovpt-aifm-airgap");
+    let raw = full_airgap.to_string();
+    assert!(!raw.contains("\"kubernetes.io/metadata.name\":\"ai-guard\""));
+    assert!(!raw.contains("\"kubernetes.io/metadata.name\":\"ovpt-aifm\""));
+
+    for (ns, gw_ns, aifm_ns) in [
+        ("ai-guard-airgap", "ai-guard", "ovpt-aifm"),
+        ("tenant-x-airgap", "ai-guard", "ovpt-aifm"),
+        ("ws-confined", "ai-guard-airgap", "ovpt-aifm"),
+        ("ws-confined", "ai-guard", "ovpt-aifm-airgap"),
+    ] {
+        let np = build_kubernetes_workspace_network_policy_for_peers(ns, &rec, gw_ns, aifm_ns);
+        assert_airgap_egress(&np, gw_ns, aifm_ns);
+    }
+    let wrapper_airgap = build_kubernetes_workspace_network_policy("ai-guard-airgap", &rec);
+    assert_airgap_egress(&wrapper_airgap, "ai-guard", "ovpt-aifm");
+
+    // Parity with static DEV/QA Airgap overlay NetworkPolicy patches.
+    for overlay in ["homelab-dev-airgap", "homelab-qa-airgap"] {
+        let patch = read_manifest(&format!(
+            "deploy/kubernetes/homelab/overlays/{overlay}/persistent-workspaces-patch.yaml"
+        ));
+        let body: String = patch
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for forbidden in ["port: 53", "kube-dns", "ipBlock", "0.0.0.0/0", "::/0"] {
+            assert!(
+                !body.contains(forbidden),
+                "CLD-011: static overlay {overlay} must not contain `{forbidden}`"
+            );
+        }
+        for required in [
+            "kubernetes.io/metadata.name: ai-guard-airgap",
+            "kubernetes.io/metadata.name: ovpt-aifm-airgap",
+            "port: 8443",
+            "port: 8447",
+            "port: 3000",
+        ] {
+            assert!(
+                body.contains(required),
+                "CLD-011: static overlay {overlay} missing `{required}`"
+            );
+        }
+    }
+
+    // Stack 1 Cloud preserves explicit CoreDNS L4 rule (OPUS-107) and zero ipBlock/CIDR.
+    let cloud_np = build_kubernetes_workspace_network_policy("ai-guard", &rec);
+    assert_tree_clean(&cloud_np, "cloud_netpol", false);
+    assert_eq!(cloud_np["spec"]["egress"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        cloud_np["spec"]["egress"][2],
+        json!({
+            "to": [{
+                "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "kube-system" } },
+                "podSelector": { "matchLabels": { "k8s-app": "kube-dns" } }
+            }],
+            "ports": [
+                { "protocol": "UDP", "port": 53 },
+                { "protocol": "TCP", "port": 53 }
+            ]
+        })
+    );
+}

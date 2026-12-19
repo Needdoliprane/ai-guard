@@ -75,6 +75,7 @@ const WEBSOCKET_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 #[derive(Default)]
 struct MockK8sState {
+    namespace: Option<String>,
     calls: Vec<(String, String)>,
     runtime_class_handler: Option<String>,
     network_policies: Vec<Value>,
@@ -362,8 +363,10 @@ fn dispatch_k8s_rest(
         };
     }
 
+    let ns = st.namespace.as_deref().unwrap_or(K8S_NAMESPACE).to_owned();
+
     // NetworkPolicies collection / item
-    let np_base = format!("/apis/networking.k8s.io/v1/namespaces/{K8S_NAMESPACE}/networkpolicies");
+    let np_base = format!("/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies");
     if path == np_base && method == "GET" {
         let mut items = st.network_policies.clone();
         items.extend(st.workspace_netpols.values().cloned());
@@ -400,7 +403,7 @@ fn dispatch_k8s_rest(
     }
 
     // Secrets
-    let sec_base = format!("/api/v1/namespaces/{K8S_NAMESPACE}/secrets");
+    let sec_base = format!("/api/v1/namespaces/{ns}/secrets");
     if path == sec_base && method == "POST" {
         let name = body["metadata"]["name"].as_str().unwrap_or("").to_owned();
         if st.secrets.contains_key(&name) {
@@ -429,7 +432,7 @@ fn dispatch_k8s_rest(
     }
 
     // PVCs
-    let pvc_base = format!("/api/v1/namespaces/{K8S_NAMESPACE}/persistentvolumeclaims");
+    let pvc_base = format!("/api/v1/namespaces/{ns}/persistentvolumeclaims");
     if path == pvc_base && method == "POST" {
         let name = body["metadata"]["name"].as_str().unwrap_or("").to_owned();
         if st.pvcs.contains_key(&name) {
@@ -455,7 +458,7 @@ fn dispatch_k8s_rest(
     }
 
     // Pods
-    let pod_base = format!("/api/v1/namespaces/{K8S_NAMESPACE}/pods");
+    let pod_base = format!("/api/v1/namespaces/{ns}/pods");
     if path == pod_base && method == "POST" {
         let name = body["metadata"]["name"].as_str().unwrap_or("").to_owned();
         if st.pods.contains_key(&name) {
@@ -535,6 +538,29 @@ fn write_aifm_config_file(
     tenant_id: Uuid,
     persistent_workspaces: Option<Value>,
 ) -> PathBuf {
+    write_aifm_config_file_for_stack(
+        dir,
+        server,
+        installation_id,
+        tenant_id,
+        K8S_NAMESPACE,
+        "c12-orchestrator.ovpt-aifm.svc.cluster.local",
+        "https://ws-ai-guard.dev.k8s.home.arpa",
+        persistent_workspaces,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_aifm_config_file_for_stack(
+    dir: &Path,
+    server: &MockK8sServer,
+    installation_id: Uuid,
+    tenant_id: Uuid,
+    k8s_namespace: &str,
+    c12_host: &str,
+    ui_proxy_origin: &str,
+    persistent_workspaces: Option<Value>,
+) -> PathBuf {
     let state_dir = dir.join("aifm-state");
     fs::create_dir_all(&state_dir).unwrap();
     fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -566,7 +592,7 @@ fn write_aifm_config_file(
                 "authority_id": Uuid::new_v4(),
                 "endpoint": server.endpoint,
                 "cluster_namespace_uid": CLUSTER_UID,
-                "namespace": K8S_NAMESPACE,
+                "namespace": k8s_namespace,
                 "namespace_uid": NAMESPACE_UID,
                 "trust_sha256": server.ca_sha256
             },
@@ -585,7 +611,7 @@ fn write_aifm_config_file(
         },
         "egress_policy": {
             "c12_control_endpoint": {
-                "host": "c12-orchestrator.ovpt-aifm.svc.cluster.local",
+                "host": c12_host,
                 "port": 8446,
                 "require_mtls": true,
                 "pinned_ca_sha256": server.ca_sha256,
@@ -606,7 +632,7 @@ fn write_aifm_config_file(
             "max_redirect_hops": 5,
             "max_browser_permit_ttl_seconds": 600
         },
-        "ui_proxy_origin": "https://ws-ai-guard.dev.k8s.home.arpa"
+        "ui_proxy_origin": ui_proxy_origin
     });
     if let Some(pw) = persistent_workspaces {
         cfg["persistent_workspaces"] = pw;
@@ -1045,4 +1071,203 @@ async fn persistent_workspaces_config_rejects_legacy_kubectl_fields_and_namespac
     assert!(mock_state.lock().unwrap().secrets.is_empty());
     assert!(mock_state.lock().unwrap().pvcs.is_empty());
     assert!(mock_state.lock().unwrap().pods.is_empty());
+}
+
+/// Mandat 151 (`CLD-011`): end-to-end wire proof through `AifmService::open_from_config` ->
+/// `KubernetesPersistentWorkspaceBackend::start_workspace` in Stack 2 Airgap (`ai-guard-airgap` /
+/// `ovpt-aifm-airgap`): the NetworkPolicy actually POSTed to the Kubernetes API omits L4 DNS port
+/// 53 (`kube-dns`/`kube-system`), forbids `ipBlock` / `0.0.0.0/0` / `::/0`, and keeps strict
+/// Stack 2 selectors with zero Stack 1 leak.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cld_011_airgap_k8s_start_applies_netpol_without_l4_dns_port_53_or_wildcards() {
+    const AIRGAP_NS: &str = "ai-guard-airgap";
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mock_state = Arc::new(Mutex::new(MockK8sState {
+        namespace: Some(AIRGAP_NS.into()),
+        runtime_class_handler: Some("runsc".into()),
+        network_policies: vec![json!({
+            "metadata": { "name": "ovtp-airgap-baseline", "namespace": AIRGAP_NS },
+            "spec": {
+                "podSelector": {
+                    "matchExpressions": [
+                        { "key": "ai-guard.ovpt.io/component", "operator": "NotIn", "values": ["persistent-unleash-workspace"] }
+                    ]
+                },
+                "policyTypes": ["Ingress", "Egress"],
+                "egress": []
+            }
+        })],
+        pod_ready_after_gets: 1,
+        ..Default::default()
+    }));
+    let server = start_mock_k8s_server(&root, Arc::clone(&mock_state)).await;
+
+    let installation_id = Uuid::new_v4();
+    let tenant_id = Uuid::new_v4();
+    let policy_bytes = br#"{
+  "allowed_argv": [["/usr/local/bin/aifm-unleash-readiness"]],
+  "denied_executables": [
+    "sh", "bash", "curl", "wget", "rm", "dd", "mkfs", "mount", "umount",
+    "sudo", "su", "docker", "podman", "nsenter", "unshare", "reboot", "shutdown"
+  ]
+}"#;
+    let policy: Policy = serde_json::from_slice(policy_bytes).unwrap();
+
+    let cfg_path = write_aifm_config_file_for_stack(
+        &root,
+        &server,
+        installation_id,
+        tenant_id,
+        AIRGAP_NS,
+        "c12-orchestrator.ovpt-aifm-airgap.svc.cluster.local",
+        "https://ws-ai-guard-airgap.dev.k8s.home.arpa",
+        Some(json!({
+            "kind": "kubernetes",
+            "namespace": AIRGAP_NS,
+            "storage_class_name": "truenas-nfs-dev",
+            "service_account_name": "ai-guard-unleash-workspace-worker",
+            "runtime_class_name": "gvisor",
+            "mtls_secret_name": "unleash-worker-mtls"
+        })),
+    );
+    let (svc, _, _) = AifmService::open_from_config(
+        &cfg_path,
+        policy,
+        policy_bytes,
+        None,
+        &Redactor::new(vec![]),
+    )
+    .unwrap();
+    let app = build_interconnect_app(&root, svc, tenant_id);
+
+    let (st_create, created) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/installations/{installation_id}/persistent-workspaces"),
+        Some(json!({
+            "schema_version": "aifm.persistent-workspace.v1",
+            "owner_principal_id": "alice@asterive",
+            "owner_display_name": "Alice Martin",
+            "label": "Airgap CLD-011 Wire Test",
+            "runtime_kind": "kubernetes",
+            "image_digest": WORKSPACE_IMAGE_DIGEST,
+            "c14_relay_config": {
+                "relay_url": "https://engine-v1.ovpt-aifm-airgap.svc.cluster.local:8447",
+                "model_profile_id": "local-nemotron",
+                "mtls_secret_name": "unleash-worker-mtls",
+                "guardport_url": "https://gateway-mtls.ai-guard-airgap.svc.cluster.local:8443",
+                "internal_ui_port": 3000
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_create, StatusCode::CREATED, "created={created}");
+    let ws_id = created["workspace_id"].as_str().unwrap().to_owned();
+    let workload_name = created["workload_name"].as_str().unwrap().to_owned();
+
+    let (st_start, started) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/v1/installations/{installation_id}/persistent-workspaces/{ws_id}/start"),
+        None,
+    )
+    .await;
+    assert_eq!(st_start, StatusCode::OK, "started={started}");
+    assert_eq!(started["state"], "RUNNING");
+
+    let np = {
+        let st = mock_state.lock().unwrap();
+        st.workspace_netpols
+            .get(&format!("{workload_name}-netpol"))
+            .cloned()
+            .expect("Airgap workspace NetworkPolicy must be POSTed to K8s API")
+    };
+    assert_eq!(np["metadata"]["namespace"], AIRGAP_NS);
+    assert_eq!(
+        np["spec"]
+            .as_object()
+            .expect("spec must be an object")
+            .len(),
+        4,
+        "CLD-011 wire: NetworkPolicy spec must only declare podSelector, policyTypes, ingress, egress"
+    );
+    assert_eq!(
+        np["spec"]["podSelector"],
+        json!({ "matchLabels": { "ai-guard.ovpt.io/workspace-id": ws_id } })
+    );
+    assert_eq!(np["spec"]["policyTypes"], json!(["Ingress", "Egress"]));
+    assert_eq!(
+        np["spec"]["ingress"],
+        json!([{
+            "from": [{
+                "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "ai-guard-airgap" } },
+                "podSelector": { "matchLabels": { "app": "gateway" } }
+            }],
+            "ports": [{ "protocol": "TCP", "port": 3000 }]
+        }])
+    );
+
+    let egress = np["spec"]["egress"]
+        .as_array()
+        .expect("spec.egress must be an array");
+    for (idx, rule) in egress.iter().enumerate() {
+        for port in rule["ports"].as_array().expect("ports") {
+            assert_eq!(
+                port["protocol"].as_str(),
+                Some("TCP"),
+                "CLD-011 wire: Airgap egress rule {idx} opened non-TCP protocol ({port})"
+            );
+            let is_port_53 = port["port"].as_u64() == Some(53)
+                || port["port"].as_i64() == Some(53)
+                || port["port"].as_str().is_some_and(|p| {
+                    p == "53" || p.eq_ignore_ascii_case("dns") || p.eq_ignore_ascii_case("domain")
+                });
+            assert!(
+                !is_port_53 && port.get("endPort").is_none(),
+                "CLD-011 wire: Airgap egress rule {idx} opened L4 DNS port 53 ({port})"
+            );
+        }
+    }
+    assert_eq!(
+        np["spec"]["egress"],
+        json!([
+            {
+                "to": [{
+                    "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "ai-guard-airgap" } },
+                    "podSelector": { "matchLabels": { "app": "gateway" } }
+                }],
+                "ports": [{ "protocol": "TCP", "port": 8443 }]
+            },
+            {
+                "to": [{
+                    "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "ovpt-aifm-airgap" } },
+                    "podSelector": { "matchLabels": { "app.kubernetes.io/name": "engine-v1" } }
+                }],
+                "ports": [{ "protocol": "TCP", "port": 8447 }]
+            }
+        ]),
+        "CLD-011 wire: applied Airgap NetworkPolicy must allow ONLY GuardPort:8443 and engine-v1:8447"
+    );
+
+    let serialized = np.to_string();
+    for forbidden in [
+        "kube-dns",
+        "kube-system",
+        "ipBlock",
+        "toEntities",
+        "toFQDNs",
+        "\"world\"",
+        "0.0.0.0/0",
+        "::/0",
+        "\"kubernetes.io/metadata.name\":\"ai-guard\"",
+        "\"kubernetes.io/metadata.name\":\"ovpt-aifm\"",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "CLD-011 wire: applied Airgap NetworkPolicy must not contain `{forbidden}`"
+        );
+    }
 }
