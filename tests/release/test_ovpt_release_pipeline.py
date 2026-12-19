@@ -1,0 +1,705 @@
+#!/usr/bin/env python3
+"""Unit tests for the OVPT AI-Guard zero-AI release pipeline (ovpt.release.v1).
+
+Stdlib only; runs cleanly without network or external packages.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+RENDER_SCRIPT = REPO_ROOT / ".github" / "scripts" / "render_release_notes.py"
+MANIFEST_PATH = REPO_ROOT / ".github" / "release-manifest.json"
+RELEASE_WF_PATH = REPO_ROOT / ".github" / "workflows" / "release.yaml"
+OCI_WF_PATH = REPO_ROOT / ".github" / "workflows" / "publish-oci-control.yaml"
+
+CANONICAL_SCRIPT_SHA256 = (
+    "8f35109f302dd1dd666bfbeb214cec5fea4026392ae60f7fa8e543e8a65f8031"
+)
+ALLOWED_GITHUB_RUNNERS = {
+    "ubuntu-24.04",
+    "ubuntu-22.04",
+    "ubuntu-24.04-arm",
+    "macos-15",
+    "macos-15-intel",
+    "${{ matrix.runner }}",
+}
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+SECRET_PATTERNS = [
+    re.compile(r"dckr_oat_[A-Za-z0-9_-]{8,}"),
+    re.compile(r"dckr_pat_[A-Za-z0-9_-]{8,}"),
+    re.compile(r"(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{20,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+]
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _run_git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout.strip()
+
+
+class TestOvptReleasePipeline(unittest.TestCase):
+    def test_canonical_script_sha256_exact(self) -> None:
+        self.assertTrue(RENDER_SCRIPT.is_file(), f"Missing {RENDER_SCRIPT}")
+        self.assertEqual(
+            _sha256(RENDER_SCRIPT),
+            CANONICAL_SCRIPT_SHA256,
+            "render_release_notes.py must match the canonical OVPT SHA-256 byte-for-byte",
+        )
+
+    def test_release_manifest_declarative_contract(self) -> None:
+        self.assertTrue(MANIFEST_PATH.is_file(), f"Missing {MANIFEST_PATH}")
+        data = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(data.get("schema"), "ovpt.release.v1")
+        self.assertEqual(data.get("product_name"), "OVPT AI-Guard")
+        self.assertEqual(data.get("slug"), "ai-guard")
+        self.assertEqual(data.get("github_repository"), "Needdoliprane/ai-guard")
+        self.assertEqual(data.get("visibility"), "public")
+        self.assertEqual(data.get("license"), "Apache-2.0")
+        self.assertEqual(
+            data.get("profiles"),
+            ["Local Open-Source", "OVPT Cloud", "OVPT Airgap"],
+        )
+
+        images = {img["service"]: img for img in data.get("images", [])}
+        self.assertIn("ai-guard-control-dockerhub", images)
+        self.assertIn("ai-guard-control-ghcr", images)
+
+        dh = images["ai-guard-control-dockerhub"]
+        self.assertEqual(dh["registry"], "dockerhub")
+        self.assertEqual(dh["repository"], "dolicorp/ai-guard-control")
+        self.assertEqual(dh["url"], "https://hub.docker.com/r/dolicorp/ai-guard-control")
+        self.assertEqual(dh["platforms"], ["linux/amd64"])
+
+        ghcr = images["ai-guard-control-ghcr"]
+        self.assertEqual(ghcr["registry"], "ghcr")
+        self.assertEqual(ghcr["repository"], "needdoliprane/ai-guard-control")
+        self.assertIn("Needdoliprane/ai-guard", ghcr["url"])
+        self.assertEqual(ghcr["platforms"], ["linux/amd64"])
+
+        globs = set(data.get("migrations_globs", []))
+        self.assertIn("schema/**", globs)
+        self.assertIn("deploy/kubernetes/**", globs)
+        self.assertIn("deploy/k8s/**", globs)
+
+    def test_render_release_notes_full_pass_all_ovpt_v1_sections(self) -> None:
+        digest = "sha256:" + "a" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            digests_path = tdir / "images-digests.json"
+            scout_path = tdir / "scout-summary.json"
+            deps_path = tdir / "deps-audit.json"
+            binaries_path = tdir / "binaries.json"
+            assets_dir = tdir / "assets"
+            assets_dir.mkdir()
+
+            digests_path.write_text(
+                json.dumps(
+                    {
+                        "ai-guard-control-dockerhub": {
+                            "digest": digest,
+                            "platforms": ["linux/amd64"],
+                        },
+                        "ai-guard-control-ghcr": {
+                            "digest": digest,
+                            "platforms": ["linux/amd64"],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            scout_path.write_text(
+                json.dumps(
+                    {
+                        "ai-guard-control-dockerhub": {
+                            "critical": 0,
+                            "high_fixable": 0,
+                            "high_unfixed": 3,
+                            "medium": 7,
+                            "gate": "PASS",
+                        },
+                        "ai-guard-control-ghcr": {
+                            "critical": 0,
+                            "high_fixable": 0,
+                            "high_unfixed": 3,
+                            "medium": 7,
+                            "gate": "PASS",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            deps_path.write_text(
+                json.dumps(
+                    {
+                        "critical": 0,
+                        "high_fixable": 0,
+                        "high_unfixed": 0,
+                        "medium": 0,
+                        "gate": "PASS",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            binaries_payload = [
+                {
+                    "name": "ai-guard-v1.0.1-rc.0-x86_64-unknown-linux-gnu.tar.gz",
+                    "platform": "linux/amd64",
+                    "size_bytes": 12_500_000,
+                    "sha256": "1" * 64,
+                },
+                {
+                    "name": "ai-guard-v1.0.1-rc.0-aarch64-unknown-linux-gnu.tar.gz",
+                    "platform": "linux/arm64",
+                    "size_bytes": 11_900_000,
+                    "sha256": "2" * 64,
+                },
+                {
+                    "name": "ai-guard-v1.0.1-rc.0-aarch64-apple-darwin.tar.gz",
+                    "platform": "darwin/arm64",
+                    "size_bytes": 11_400_000,
+                    "sha256": "3" * 64,
+                },
+                {
+                    "name": "ai-guard-v1.0.1-rc.0-x86_64-apple-darwin.tar.gz",
+                    "platform": "darwin/amd64",
+                    "size_bytes": 12_100_000,
+                    "sha256": "4" * 64,
+                },
+                {
+                    "name": "ai-guard-v1.0.1-rc.0-frontend.tar.gz",
+                    "platform": "web/static",
+                    "size_bytes": 820_000,
+                    "sha256": "5" * 64,
+                },
+            ]
+            binaries_path.write_text(json.dumps(binaries_payload), encoding="utf-8")
+
+            for fname in (
+                "sbom-source-v1.0.1-rc.0.cdx.json",
+                "sbom-images-v1.0.1-rc.0.tar.gz",
+                "security-reports-v1.0.1-rc.0.tar.gz",
+                "third-party-licenses-v1.0.1-rc.0.txt",
+            ):
+                (assets_dir / fname).write_text("fixture-payload\n", encoding="utf-8")
+
+            out_md = tdir / "release-notes-v1.0.1-rc.0.md"
+            out_json = tdir / "release-manifest-v1.0.1-rc.0.json"
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(RENDER_SCRIPT),
+                    "--manifest",
+                    str(MANIFEST_PATH),
+                    "--tag",
+                    "v1.0.1-rc.0",
+                    "--commit-sha",
+                    "ea39f9271ae68206fefb0c647887f921f1aba17f",
+                    "--released-at",
+                    "2026-12-19T12:00:00Z",
+                    "--prerelease",
+                    "auto",
+                    "--ci-run-url",
+                    "https://github.com/Needdoliprane/ai-guard/actions/runs/99999999",
+                    "--repo-dir",
+                    str(REPO_ROOT),
+                    "--images-digests",
+                    str(digests_path),
+                    "--scout-summary",
+                    str(scout_path),
+                    "--deps-audit",
+                    str(deps_path),
+                    "--binaries",
+                    str(binaries_path),
+                    "--assets-dir",
+                    str(assets_dir),
+                    "--out-md",
+                    str(out_md),
+                    "--out-json",
+                    str(out_json),
+                    "--fail-on-gate",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}")
+
+            md = out_md.read_text(encoding="utf-8")
+            receipt = json.loads(out_json.read_text(encoding="utf-8"))
+
+            for needle in [
+                "# OVPT AI-Guard — `v1.0.1-rc.0`",
+                "**Canal** : `Pre-release`",
+                "`Local Open-Source` · `OVPT Cloud` · `OVPT Airgap`",
+                "## 1. Nouveautés & Changements",
+                "## 2. Images Conteneur (Registres & Digests Immuables)",
+                "Docker Hub (`dolicorp/ai-guard-control`)",
+                "https://hub.docker.com/r/dolicorp/ai-guard-control",
+                "GHCR (`ghcr.io/needdoliprane/ai-guard-control`)",
+                f"docker pull dolicorp/ai-guard-control:v1.0.1-rc.0@{digest}",
+                f"docker pull ghcr.io/needdoliprane/ai-guard-control:v1.0.1-rc.0@{digest}",
+                "## 3. Binaires & Installeurs Natifs",
+                "ai-guard-v1.0.1-rc.0-x86_64-unknown-linux-gnu.tar.gz",
+                "ai-guard-v1.0.1-rc.0-frontend.tar.gz",
+                "## 4. Sécurité & Supply Chain (Docker Scout · Trivy · Dépendances)",
+                "`PASS — 0 Critique · 0 Élevée corrigeable`",
+                "## 5. SBOM, Licences, Intégrité & Provenance",
+                "`sbom-source-v1.0.1-rc.0.cdx.json`",
+                "`sbom-images-v1.0.1-rc.0.tar.gz`",
+                "`security-reports-v1.0.1-rc.0.tar.gz`",
+                "`third-party-licenses-v1.0.1-rc.0.txt`",
+                "`release-manifest-v1.0.1-rc.0.json`",
+                "`SHA256SUMS.txt`",
+                "`actions/attest-build-provenance`",
+                "gh attestation verify SHA256SUMS.txt -R Needdoliprane/ai-guard",
+                "## 6. Exploitation, Migrations & Airgap",
+            ]:
+                self.assertIn(needle, md, f"Missing expected section/item: {needle}")
+
+            self.assertEqual(receipt["schema"], "ovpt.release.v1")
+            self.assertEqual(receipt["product"], "ai-guard")
+            self.assertEqual(receipt["repository"], "Needdoliprane/ai-guard")
+            self.assertEqual(receipt["tag"], "v1.0.1-rc.0")
+            self.assertTrue(receipt["prerelease"])
+            self.assertEqual(receipt["security_gate"], "PASS")
+            self.assertEqual(len(receipt["images"]), 2)
+            self.assertEqual(len(receipt["binaries"]), 5)
+            self.assertEqual(len(receipt["assets"]), 4)
+            for rx in SECRET_PATTERNS:
+                self.assertIsNone(rx.search(md))
+                self.assertIsNone(rx.search(json.dumps(receipt)))
+
+    def test_render_release_notes_stable_tag_and_migrations_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            repo = tdir / "repo"
+            repo.mkdir()
+            _run_git(repo, "init")
+            _run_git(repo, "config", "user.name", "OVPT Test")
+            _run_git(repo, "config", "user.email", "test@ovpt.invalid")
+
+            (repo / "README.md").write_text("init\n", encoding="utf-8")
+            _run_git(repo, "add", "README.md")
+            _run_git(repo, "commit", "-m", "chore: initial commit")
+            _run_git(repo, "tag", "v1.0.0")
+
+            (repo / "schema" / "mysql").mkdir(parents=True)
+            (repo / "schema" / "mysql" / "audit-v1.sql").write_text(
+                "CREATE TABLE t(id INT);\n", encoding="utf-8"
+            )
+            (repo / "deploy" / "k8s").mkdir(parents=True)
+            (repo / "deploy" / "k8s" / "gateway.yaml").write_text(
+                "kind: Deployment\n", encoding="utf-8"
+            )
+            _run_git(repo, "add", ".")
+            _run_git(repo, "commit", "-m", "fix(sec): tighten CVE-2026-99999 schema guard")
+
+            (repo / "README.md").write_text("v1.0.1\n", encoding="utf-8")
+            _run_git(repo, "add", "README.md")
+            _run_git(repo, "commit", "-m", "feat(release)!: adopt ovpt.release.v1 contract")
+            head_sha = _run_git(repo, "rev-parse", "HEAD")
+
+            out_md = tdir / "notes.md"
+            out_json = tdir / "manifest.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(RENDER_SCRIPT),
+                    "--manifest",
+                    str(MANIFEST_PATH),
+                    "--tag",
+                    "v1.0.1",
+                    "--commit-sha",
+                    head_sha,
+                    "--prerelease",
+                    "auto",
+                    "--repo-dir",
+                    str(repo),
+                    "--out-md",
+                    str(out_md),
+                    "--out-json",
+                    str(out_json),
+                    "--fail-on-gate",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}")
+            md = out_md.read_text(encoding="utf-8")
+            receipt = json.loads(out_json.read_text(encoding="utf-8"))
+
+            self.assertFalse(receipt["prerelease"])
+            self.assertEqual(receipt["previous_tag"], "v1.0.0")
+            self.assertIn("**Canal** : `Stable`", md)
+            self.assertIn("### Breaking Changes", md)
+            self.assertIn("### Sécurité", md)
+            self.assertIn("`schema/mysql/audit-v1.sql`", md)
+            self.assertIn("`deploy/k8s/gateway.yaml`", md)
+            self.assertEqual(len(receipt["migrations_changed"]), 2)
+
+    def test_render_release_notes_fail_closed_on_security_gate(self) -> None:
+        cases = [
+            (
+                "scout_critical_fixable",
+                {
+                    "ai-guard-control-dockerhub": {
+                        "critical": 1,
+                        "high_fixable": 0,
+                        "high_unfixed": 0,
+                        "medium": 0,
+                        "gate": "FAIL",
+                    },
+                    "ai-guard-control-ghcr": {
+                        "critical": 1,
+                        "high_fixable": 0,
+                        "high_unfixed": 0,
+                        "medium": 0,
+                        "gate": "FAIL",
+                    },
+                },
+                {"critical": 0, "high_fixable": 0, "high_unfixed": 0, "medium": 0, "gate": "PASS"},
+            ),
+            (
+                "scout_high_fixable",
+                {
+                    "ai-guard-control-dockerhub": {
+                        "critical": 0,
+                        "high_fixable": 2,
+                        "high_unfixed": 0,
+                        "medium": 0,
+                    },
+                    "ai-guard-control-ghcr": {
+                        "critical": 0,
+                        "high_fixable": 2,
+                        "high_unfixed": 0,
+                        "medium": 0,
+                    },
+                },
+                {"critical": 0, "high_fixable": 0, "high_unfixed": 0, "medium": 0, "gate": "PASS"},
+            ),
+            (
+                "deps_audit_fail",
+                {
+                    "ai-guard-control-dockerhub": {
+                        "critical": 0,
+                        "high_fixable": 0,
+                        "high_unfixed": 0,
+                        "medium": 0,
+                        "gate": "PASS",
+                    },
+                    "ai-guard-control-ghcr": {
+                        "critical": 0,
+                        "high_fixable": 0,
+                        "high_unfixed": 0,
+                        "medium": 0,
+                        "gate": "PASS",
+                    },
+                },
+                {"critical": 0, "high_fixable": 1, "high_unfixed": 0, "medium": 0, "gate": "FAIL"},
+            ),
+        ]
+        for label, scout_obj, deps_obj in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                tdir = Path(tmp)
+                scout_path = tdir / "scout.json"
+                deps_path = tdir / "deps.json"
+                out_md = tdir / "notes.md"
+                out_json = tdir / "manifest.json"
+                scout_path.write_text(json.dumps(scout_obj), encoding="utf-8")
+                deps_path.write_text(json.dumps(deps_obj), encoding="utf-8")
+
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(RENDER_SCRIPT),
+                        "--manifest",
+                        str(MANIFEST_PATH),
+                        "--tag",
+                        "v1.0.1",
+                        "--commit-sha",
+                        "a" * 40,
+                        "--repo-dir",
+                        str(REPO_ROOT),
+                        "--scout-summary",
+                        str(scout_path),
+                        "--deps-audit",
+                        str(deps_path),
+                        "--out-md",
+                        str(out_md),
+                        "--out-json",
+                        str(out_json),
+                        "--fail-on-gate",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    2,
+                    f"{label} must fail closed with exit code 2 (got {proc.returncode})",
+                )
+                receipt = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertEqual(receipt["security_gate"], "FAIL")
+
+    def test_release_workflow_github_hosted_only_sha_pinned_and_ovpt_v1(self) -> None:
+        wf = RELEASE_WF_PATH.read_text(encoding="utf-8")
+        # 1. Zero self-hosted / NAS runners in public release.yaml.
+        for forbidden in ("self-hosted", "CI_RUNS_ON", "nas-runner", "homelab-runner"):
+            self.assertNotIn(
+                forbidden,
+                wf,
+                f"Public release.yaml must never reference {forbidden}",
+            )
+        runs_on_lines = [
+            line.split("runs-on:", 1)[1].strip()
+            for line in wf.splitlines()
+            if line.strip().startswith("runs-on:")
+        ]
+        self.assertGreaterEqual(len(runs_on_lines), 6)
+        for runner in runs_on_lines:
+            self.assertIn(
+                runner,
+                ALLOWED_GITHUB_RUNNERS,
+                f"Unexpected non-GitHub-hosted runs-on: {runner}",
+            )
+
+        # 2. Every GitHub Action must be pinned to a full 40-hex commit SHA.
+        uses_lines = [
+            line.split("uses:", 1)[1].strip()
+            for line in wf.splitlines()
+            if line.strip().startswith("uses:") or line.strip().startswith("- uses:")
+        ]
+        self.assertGreaterEqual(len(uses_lines), 10)
+        for action in uses_lines:
+            spec = action.split()[0]
+            self.assertIn("@", spec, f"Action missing SHA pin: {action}")
+            _, sha = spec.split("@", 1)
+            self.assertRegex(
+                sha, HEX40_RE, f"Action not pinned to 40-hex SHA: {action}"
+            )
+
+        # 3. Triggers, dry_run safety, ovpt.release.v1 deliverables & SLSA provenance.
+        for required in [
+            "tags:\n      - 'v[0-9]+.[0-9]+.[0-9]+*'",
+            "dry_run:",
+            "default: true",
+            "RENDER_SCRIPT_SHA256: " + CANONICAL_SCRIPT_SHA256,
+            "python3 .github/scripts/render_release_notes.py",
+            "--manifest .github/release-manifest.json",
+            "--fail-on-gate",
+            "--only-severity critical,high",
+            "--only-fixed",
+            "--exit-code",
+            "cyclonedx-json@1.5=",
+            "sbom-source-$RELEASE_TAG.cdx.json",
+            "sbom-images-$RELEASE_TAG.tar.gz",
+            "security-reports-$RELEASE_TAG.tar.gz",
+            "third-party-licenses-$RELEASE_TAG.txt",
+            "release-manifest-$RELEASE_TAG.json",
+            "SHA256SUMS.txt",
+            "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8",
+            "GITHUB_STEP_SUMMARY",
+            "if: needs.verify.outputs.dry_run != 'true'",
+            "Zero-secret audit",
+        ]:
+            self.assertIn(required, wf, f"release.yaml missing required ovpt.release.v1 element: {required}")
+
+        # 3b. Ordering invariant: all live mutations (OCI re-tag, SLSA attestation, GitHub Release)
+        #     strictly follow Scout, deps audit, render --fail-on-gate, and Zero-secret audit.
+        positions = [
+            wf.index("Docker Scout CVE scan (SARIF + JSON) and fail-closed 0C/0H fixable gate"),
+            wf.index("Audit dependencies (cargo-deny + npm) and package licences and security reports"),
+            wf.index("--fail-on-gate"),
+            wf.index("Zero-secret audit across all release outputs"),
+            wf.index("Re-tag verified OCI image to release tag without rebuild (post-gate live release only)"),
+            wf.index("Attest SLSA v1 Build Provenance (live release only)"),
+            wf.index("Verify assets and prepare or publish the GitHub Release"),
+        ]
+        self.assertEqual(
+            positions,
+            sorted(positions),
+            "Live OCI re-tag, SLSA attestation, and GitHub Release must run strictly after all security gates",
+        )
+
+        # 4. publish-oci-control.yaml remains preserved.
+        oci_wf = OCI_WF_PATH.read_text(encoding="utf-8")
+        self.assertIn("publish-control-amd64:", oci_wf)
+        self.assertIn("docker.io/${dh_ns}/ai-guard-control", oci_wf)
+        self.assertIn("ghcr.io/${repo_lc}-control", oci_wf)
+
+    def test_release_workflow_inline_scout_and_zero_secret_scripts(self) -> None:
+        import textwrap
+
+        wf = RELEASE_WF_PATH.read_text(encoding="utf-8")
+        blocks = re.findall(r"<<'PY'\n(.*?)\n[ \t]*PY\n", wf, flags=re.S)
+        self.assertEqual(len(blocks), 3, "Expected 3 inline Python blocks in release.yaml")
+
+        scout_script = textwrap.dedent(blocks[0])
+        zero_secret_script = textwrap.dedent(blocks[2])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            full_s = t / "full.sarif.json"
+            gate_s = t / "gate.sarif.json"
+            norm_j = t / "norm.json"
+            sum_j = t / "summary.json"
+            full_s.write_text(
+                json.dumps(
+                    {
+                        "runs": [
+                            {
+                                "tool": {
+                                    "driver": {
+                                        "rules": [
+                                            {
+                                                "id": "CVE-2026-0001",
+                                                "properties": {
+                                                    "cvssV3_severity": "CRITICAL",
+                                                    "fixed_version": "not fixed",
+                                                    "purls": ["pkg:deb/debian/perl-base@5.40"],
+                                                },
+                                            },
+                                            {
+                                                "id": "CVE-2026-0002",
+                                                "properties": {
+                                                    "cvssV3_severity": "HIGH",
+                                                    "fixed_version": "not fixed",
+                                                    "purls": ["pkg:deb/debian/openssl@3.0"],
+                                                },
+                                            },
+                                        ]
+                                    }
+                                },
+                                "results": [
+                                    {"ruleId": "CVE-2026-0001"},
+                                    {"ruleId": "CVE-2026-0002"},
+                                ],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            gate_s.write_text(
+                json.dumps({"runs": [{"tool": {"driver": {"rules": []}}, "results": []}]}),
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    scout_script,
+                    str(full_s),
+                    str(gate_s),
+                    str(norm_j),
+                    str(sum_j),
+                    "0",
+                    "sha256:" + "b" * 64,
+                ],
+                check=True,
+            )
+            summary = json.loads(sum_j.read_text(encoding="utf-8"))
+            self.assertEqual(summary["ai-guard-control-dockerhub"]["gate"], "PASS")
+            self.assertEqual(summary["ai-guard-control-dockerhub"]["critical"], 0)
+            self.assertEqual(summary["ai-guard-control-dockerhub"]["high_fixable"], 0)
+            self.assertEqual(summary["ai-guard-control-dockerhub"]["high_unfixed"], 1)
+
+            # Fixable HIGH triggers FAIL closed.
+            gate_s.write_text(
+                json.dumps(
+                    {
+                        "runs": [
+                            {
+                                "tool": {
+                                    "driver": {
+                                        "rules": [
+                                            {
+                                                "id": "CVE-2026-9999",
+                                                "properties": {
+                                                    "cvssV3_severity": "HIGH",
+                                                    "fixed_version": "3.0.15",
+                                                    "purls": ["pkg:deb/debian/openssl@3.0"],
+                                                },
+                                            }
+                                        ]
+                                    }
+                                },
+                                "results": [{"ruleId": "CVE-2026-9999"}],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    scout_script,
+                    str(full_s),
+                    str(gate_s),
+                    str(norm_j),
+                    str(sum_j),
+                    "2",
+                    "sha256:" + "b" * 64,
+                ],
+                check=True,
+            )
+            summary_fail = json.loads(sum_j.read_text(encoding="utf-8"))
+            self.assertEqual(summary_fail["ai-guard-control-dockerhub"]["gate"], "FAIL")
+            self.assertEqual(summary_fail["ai-guard-control-dockerhub"]["high_fixable"], 1)
+
+            # Zero-secret scanner blocks leaked token and passes clean outputs.
+            notes = t / "notes.md"
+            adir = t / "assets"
+            sdir = t / "sec"
+            idir = t / "img"
+            adir.mkdir()
+            sdir.mkdir()
+            idir.mkdir()
+            notes.write_text("# Clean\n", encoding="utf-8")
+            (adir / "release-manifest-v1.0.1-rc.0.json").write_text("{}\n", encoding="utf-8")
+            ok_proc = subprocess.run(
+                [sys.executable, "-c", zero_secret_script, str(notes), str(adir), str(sdir), str(idir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+
+            (sdir / "bad.json").write_text('{"leak": "dckr_oat_synthetic123456"}', encoding="utf-8")
+            fail_proc = subprocess.run(
+                [sys.executable, "-c", zero_secret_script, str(notes), str(adir), str(sdir), str(idir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(fail_proc.returncode, 1)
+            self.assertIn("docker_oat", fail_proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
