@@ -2679,6 +2679,401 @@ mod proxy_key_rotation_tests {
         assert!(cloud_np.to_string().contains("kube-dns"));
     }
 
+    fn assert_no_forbidden_egress_tokens_recursive(value: &Value, path: &str, forbid_dns: bool) {
+        match value {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    assert!(
+                        !matches!(k.as_str(), "ipBlock" | "cidr" | "toEntities" | "toFQDNs"),
+                        "CLD-011 violation: forbidden key `{k}` at {path}"
+                    );
+                    assert_no_forbidden_egress_tokens_recursive(
+                        v,
+                        &format!("{path}.{k}"),
+                        forbid_dns,
+                    );
+                }
+            }
+            Value::Array(items) => {
+                for (idx, item) in items.iter().enumerate() {
+                    assert_no_forbidden_egress_tokens_recursive(
+                        item,
+                        &format!("{path}[{idx}]"),
+                        forbid_dns,
+                    );
+                }
+            }
+            Value::String(s) => {
+                for forbidden in ["0.0.0.0/0", "::/0"] {
+                    assert!(
+                        !s.contains(forbidden),
+                        "CLD-011 violation: forbidden wildcard CIDR `{forbidden}` at {path} (`{s}`)"
+                    );
+                }
+                assert_ne!(
+                    s.as_str(),
+                    "world",
+                    "CLD-011 violation: forbidden entity `world` at {path}"
+                );
+                if forbid_dns {
+                    for forbidden_dns in ["kube-dns", "kube-system"] {
+                        assert!(
+                            !s.contains(forbidden_dns),
+                            "CLD-011 violation: Airgap NetworkPolicy must not reference `{forbidden_dns}` at {path} (`{s}`)"
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn assert_airgap_workspace_network_policy_contract(
+        np: &Value,
+        rec: &PersistentWorkspaceRecordV1,
+        namespace: &str,
+        gateway_namespace: &str,
+        aifm_namespace: &str,
+        expect_zero_stack1_refs: bool,
+    ) {
+        assert_eq!(np["apiVersion"], "networking.k8s.io/v1");
+        assert_eq!(np["kind"], "NetworkPolicy");
+        assert_eq!(
+            np["metadata"]["name"],
+            format!("{}-netpol", rec.workload_name)
+        );
+        assert_eq!(np["metadata"]["namespace"], namespace);
+        assert_eq!(
+            np["metadata"]["labels"]["app.kubernetes.io/managed-by"],
+            "ai-guard"
+        );
+        assert_eq!(
+            np["metadata"]["labels"]["ai-guard.ovpt.io/workspace-id"],
+            rec.workspace_id.to_string()
+        );
+        if let Some(dws_id) = rec.data_workspace_id {
+            assert_eq!(
+                np["metadata"]["labels"]["ovpt.io/data-workspace-id"],
+                dws_id.to_string()
+            );
+        }
+
+        // Exact `spec` keys (only podSelector, policyTypes, ingress, egress) and podSelector (never `{}` wildcard).
+        assert_eq!(
+            np["spec"]
+                .as_object()
+                .expect("spec must be an object")
+                .len(),
+            4,
+            "CLD-011: NetworkPolicy spec must only declare podSelector, policyTypes, ingress, egress"
+        );
+        assert_eq!(
+            np["spec"]["podSelector"],
+            json!({
+                "matchLabels": {
+                    "ai-guard.ovpt.io/workspace-id": rec.workspace_id.to_string()
+                }
+            })
+        );
+        assert_eq!(np["spec"]["policyTypes"], json!(["Ingress", "Egress"]));
+
+        // Exact Ingress rule: ONLY gateway pod in `gateway_namespace` on `internal_ui_port`.
+        assert_eq!(
+            np["spec"]["ingress"],
+            json!([
+                {
+                    "from": [
+                        {
+                            "namespaceSelector": {
+                                "matchLabels": {
+                                    "kubernetes.io/metadata.name": gateway_namespace
+                                }
+                            },
+                            "podSelector": {
+                                "matchLabels": {
+                                    "app": "gateway"
+                                }
+                            }
+                        }
+                    ],
+                    "ports": [
+                        { "protocol": "TCP", "port": rec.c14_relay_config.internal_ui_port }
+                    ]
+                }
+            ])
+        );
+
+        // Explicit CLD-011 L4 DNS & wildcard egress checks BEFORE exact array equality so
+        // mutations report the exact forbidden port 53 / kube-dns / CIDR violation.
+        let egress = np["spec"]["egress"]
+            .as_array()
+            .expect("spec.egress must be an array");
+        for (rule_idx, rule) in egress.iter().enumerate() {
+            let peers = rule["to"]
+                .as_array()
+                .expect("every egress rule must declare an explicit non-empty `to` array");
+            assert!(
+                !peers.is_empty(),
+                "CLD-011 violation: egress rule {rule_idx} has empty `to` peer list"
+            );
+            for (peer_idx, peer) in peers.iter().enumerate() {
+                assert!(
+                    peer.get("ipBlock").is_none(),
+                    "CLD-011 violation: egress rule {rule_idx} peer {peer_idx} must not declare ipBlock"
+                );
+                let ns_labels = peer["namespaceSelector"]["matchLabels"]
+                    .as_object()
+                    .expect("egress peer must declare namespaceSelector.matchLabels");
+                let pod_labels = peer["podSelector"]["matchLabels"]
+                    .as_object()
+                    .expect("egress peer must declare podSelector.matchLabels");
+                assert!(
+                    !ns_labels.is_empty() && !pod_labels.is_empty(),
+                    "CLD-011 violation: egress rule {rule_idx} peer {peer_idx} has wildcard selector"
+                );
+                assert_ne!(
+                    ns_labels
+                        .get("kubernetes.io/metadata.name")
+                        .and_then(Value::as_str),
+                    Some("kube-system"),
+                    "CLD-011 violation: Airgap NetworkPolicy egress rule {rule_idx} targets kube-system"
+                );
+                assert_ne!(
+                    pod_labels.get("k8s-app").and_then(Value::as_str),
+                    Some("kube-dns"),
+                    "CLD-011 violation: Airgap NetworkPolicy egress rule {rule_idx} targets kube-dns"
+                );
+            }
+
+            let ports = rule["ports"]
+                .as_array()
+                .expect("every egress rule must declare an explicit non-empty `ports` array");
+            assert!(
+                !ports.is_empty(),
+                "CLD-011 violation: egress rule {rule_idx} has empty `ports` list"
+            );
+            for (port_idx, port_entry) in ports.iter().enumerate() {
+                let proto = port_entry["protocol"]
+                    .as_str()
+                    .expect("egress port must declare explicit protocol");
+                assert_eq!(
+                    proto, "TCP",
+                    "CLD-011 violation: Airgap NetworkPolicy egress rule {rule_idx} port {port_idx} opens non-TCP protocol `{proto}` (port={})",
+                    port_entry["port"]
+                );
+                let is_port_53 = port_entry["port"].as_u64() == Some(53)
+                    || port_entry["port"].as_i64() == Some(53)
+                    || port_entry["port"].as_str().is_some_and(|p| {
+                        p == "53"
+                            || p.eq_ignore_ascii_case("dns")
+                            || p.eq_ignore_ascii_case("domain")
+                    });
+                assert!(
+                    !is_port_53,
+                    "CLD-011 violation: Airgap NetworkPolicy egress rule {rule_idx} opens L4 DNS port 53 (`{port_entry}`)"
+                );
+                assert!(
+                    port_entry.get("endPort").is_none(),
+                    "CLD-011 violation: Airgap NetworkPolicy egress rule {rule_idx} must not declare port ranges (`endPort`)"
+                );
+            }
+        }
+
+        // Exact 2-rule Egress contract (GuardPort TCP 8443 + AIFM engine-v1 TCP 8447 ONLY).
+        assert_eq!(
+            np["spec"]["egress"],
+            json!([
+                {
+                    "to": [
+                        {
+                            "namespaceSelector": {
+                                "matchLabels": {
+                                    "kubernetes.io/metadata.name": gateway_namespace
+                                }
+                            },
+                            "podSelector": {
+                                "matchLabels": {
+                                    "app": "gateway"
+                                }
+                            }
+                        }
+                    ],
+                    "ports": [
+                        { "protocol": "TCP", "port": 8443 }
+                    ]
+                },
+                {
+                    "to": [
+                        {
+                            "namespaceSelector": {
+                                "matchLabels": {
+                                    "kubernetes.io/metadata.name": aifm_namespace
+                                }
+                            },
+                            "podSelector": {
+                                "matchLabels": {
+                                    "app.kubernetes.io/name": "engine-v1"
+                                }
+                            }
+                        }
+                    ],
+                    "ports": [
+                        { "protocol": "TCP", "port": 8447 }
+                    ]
+                }
+            ]),
+            "CLD-011: Airgap NetworkPolicy spec.egress must allow ONLY GuardPort:8443 and engine-v1:8447"
+        );
+
+        assert_no_forbidden_egress_tokens_recursive(np, "netpol", true);
+        if expect_zero_stack1_refs {
+            let serialized = np.to_string();
+            assert!(!serialized.contains("\"kubernetes.io/metadata.name\":\"ai-guard\""));
+            assert!(!serialized.contains("\"kubernetes.io/metadata.name\":\"ovpt-aifm\""));
+        }
+    }
+
+    /// Mandat 151 (clôture M108 Phase 14 · `CLD-011`): locks the Rust `NetworkPolicy` generator
+    /// (`build_kubernetes_workspace_network_policy` & `build_kubernetes_workspace_network_policy_for_peers`)
+    /// against reverting L4 DNS port 53 omission in Airgap mode, weakening any `-airgap` trigger,
+    /// drifting peer selectors, or introducing `0.0.0.0/0` / `::/0` / `ipBlock` wildcards.
+    #[test]
+    fn cld_011_airgap_network_policy_generator_omits_l4_dns_port_53_and_wildcards() {
+        let ws_id = Uuid::new_v4();
+        let dws_id = Uuid::new_v4();
+        let rec = PersistentWorkspaceRecordV1 {
+            schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.into(),
+            workspace_id: ws_id,
+            installation_id: Uuid::new_v4(),
+            tenant_id: Uuid::new_v4(),
+            data_workspace_id: Some(dws_id),
+            data_workspace_slug: Some("rd-airgap".into()),
+            owner_principal_id: "alice@asterive".into(),
+            owner_display_name: "Alice Martin".into(),
+            label: "Airgap CLD-011 mutation lock".into(),
+            state: PersistentWorkspaceStateV1::Stopped,
+            generation: 1,
+            runtime_kind: PersistentWorkspaceRuntimeKindV1::Kubernetes,
+            image_digest: format!("sha256:{}", "d".repeat(64)),
+            image_ref: "registry.k8s.home.arpa/dev/unleash@sha256:dddd".into(),
+            volume_name: "aig-pw-vol-cld011".into(),
+            workload_name: "aig-pw-ws-cld011".into(),
+            internal_ui_endpoint: None,
+            ui_base_path: format!("/ui-proxy/workspaces/{ws_id}"),
+            resources: PersistentWorkspaceResourcesV1 {
+                cpu_millicores: 500,
+                memory_mib: 512,
+                storage_gib: 2,
+                pids_limit: 128,
+            },
+            idle_sleep_secs: 600,
+            ttl_secs: 3600,
+            c14_relay_config: PersistentWorkspaceC14RelayConfigV1 {
+                relay_url: "https://engine-v1.ovpt-aifm-airgap.svc.cluster.local:8447".into(),
+                model_profile_id: "local-nemotron".into(),
+                mtls_secret_name: Some("unleash-worker-mtls".into()),
+                guardport_url: "https://gateway-mtls.ai-guard-airgap.svc.cluster.local:8443".into(),
+                return_url: None,
+                internal_ui_port: 3000,
+            },
+            latest_checkpoint_sha256: None,
+            latest_checkpoint_bytes: None,
+            storage_bytes_used: 0,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+            last_active_at: 1_700_000_000,
+            expires_at: 1_700_086_400,
+            killed_at: None,
+            kill_reason: None,
+        };
+
+        // 1. Full Stack 2 Airgap (all three namespaces in `-airgap`): zero port 53, zero Stack 1 leak.
+        let full_airgap = build_kubernetes_workspace_network_policy_for_peers(
+            "ai-guard-airgap",
+            &rec,
+            "ai-guard-airgap",
+            "ovpt-aifm-airgap",
+        );
+        assert_airgap_workspace_network_policy_contract(
+            &full_airgap,
+            &rec,
+            "ai-guard-airgap",
+            "ai-guard-airgap",
+            "ovpt-aifm-airgap",
+            true,
+        );
+        // Must also pass the fail-closed OPUS-032 NetworkPolicy verifier for its own Pod.
+        let airgap_pod = build_kubernetes_workspace_pod(
+            "ai-guard-airgap",
+            &rec,
+            "ai-guard-unleash-workspace-worker",
+            "gvisor",
+            Some("unleash-worker-mtls"),
+            "aig-pw-ws-cld011-hmac",
+            Some("https://ws-ai-guard-airgap.dev.k8s.home.arpa"),
+        )
+        .expect("airgap workspace pod");
+        verify_workspace_network_policies(&airgap_pod, &json!({ "items": [full_airgap] }))
+            .expect("generated Airgap NetworkPolicy must satisfy fail-closed OPUS-032 verifier");
+
+        // 2. Each individual `*-airgap` namespace trigger (including a generic suffix) MUST
+        // independently suppress L4 DNS 53.
+        for (ns, gw_ns, aifm_ns) in [
+            ("ai-guard-airgap", "ai-guard", "ovpt-aifm"),
+            ("tenant-x-airgap", "ai-guard", "ovpt-aifm"),
+            ("ws-confined", "ai-guard-airgap", "ovpt-aifm"),
+            ("ws-confined", "ai-guard", "ovpt-aifm-airgap"),
+        ] {
+            let np = build_kubernetes_workspace_network_policy_for_peers(ns, &rec, gw_ns, aifm_ns);
+            assert_airgap_workspace_network_policy_contract(&np, &rec, ns, gw_ns, aifm_ns, false);
+        }
+
+        // Wrapper `build_kubernetes_workspace_network_policy` delegates cleanly for `*-airgap`.
+        let wrapper_airgap = build_kubernetes_workspace_network_policy("ai-guard-airgap", &rec);
+        assert_airgap_workspace_network_policy_contract(
+            &wrapper_airgap,
+            &rec,
+            "ai-guard-airgap",
+            "ai-guard",
+            "ovpt-aifm",
+            false,
+        );
+
+        // 3. Stack 1 Cloud control preserves strict CoreDNS L4 egress (OPUS-107) with zero ipBlock/CIDR.
+        let cloud_np = build_kubernetes_workspace_network_policy("ai-guard", &rec);
+        assert_no_forbidden_egress_tokens_recursive(&cloud_np, "cloud_netpol", false);
+        assert_eq!(
+            cloud_np["spec"]["egress"],
+            json!([
+                {
+                    "to": [{
+                        "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "ai-guard" } },
+                        "podSelector": { "matchLabels": { "app": "gateway" } }
+                    }],
+                    "ports": [{ "protocol": "TCP", "port": 8443 }]
+                },
+                {
+                    "to": [{
+                        "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "ovpt-aifm" } },
+                        "podSelector": { "matchLabels": { "app.kubernetes.io/name": "engine-v1" } }
+                    }],
+                    "ports": [{ "protocol": "TCP", "port": 8447 }]
+                },
+                {
+                    "to": [{
+                        "namespaceSelector": { "matchLabels": { "kubernetes.io/metadata.name": "kube-system" } },
+                        "podSelector": { "matchLabels": { "k8s-app": "kube-dns" } }
+                    }],
+                    "ports": [
+                        { "protocol": "UDP", "port": 53 },
+                        { "protocol": "TCP", "port": 53 }
+                    ]
+                }
+            ]),
+            "Stack 1 Cloud workspace NetworkPolicy must preserve exact OPUS-107 CoreDNS egress"
+        );
+    }
+
     #[test]
     fn crb_001_kubernetes_workspace_pod_uses_burstable_requests_and_tcp_readiness_probe() {
         let mut rec = PersistentWorkspaceRecordV1 {
