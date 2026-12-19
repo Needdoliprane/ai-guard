@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -32,6 +32,10 @@ const MAX_TOKEN_BYTES: u64 = 8192;
 const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 128;
 /// Maximum simultaneous connections (pre-auth included) per source IP (CLD-039).
 const MAX_CONNECTIONS_PER_SOURCE_IP: usize = 16;
+/// New connections a source IP may open at once, then one per interval (CLD-068): each one
+/// costs a TokenReview, a gateway evaluation and a durable audit row.
+const NEW_CONNECTION_BURST: u32 = 32;
+const NEW_CONNECTION_INTERVAL: Duration = Duration::from_millis(250);
 
 type IpConnections = Arc<Mutex<HashMap<IpAddr, usize>>>;
 
@@ -60,6 +64,19 @@ impl Drop for IpConnGuard {
             }
         }
     }
+}
+
+/// Rate budget per source IP (GCRA): `full_at[ip]` is when that IP's budget is full again; each
+/// admitted connection pushes it one interval later, at most `NEW_CONNECTION_BURST` ahead.
+fn admit_new_connection(full_at: &mut HashMap<IpAddr, Instant>, ip: IpAddr, now: Instant) -> bool {
+    full_at.retain(|_, at| *at > now);
+    let at = full_at.entry(ip).or_insert(now);
+    let next = (*at).max(now) + NEW_CONNECTION_INTERVAL;
+    if next > now + NEW_CONNECTION_INTERVAL * NEW_CONNECTION_BURST {
+        return false;
+    }
+    *at = next;
+    true
 }
 
 #[derive(Args, Debug, Clone)]
@@ -362,6 +379,7 @@ async fn serve_listener(
 ) -> Result<()> {
     let slots = Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_CONNECTIONS));
     let ip_conns: IpConnections = Arc::default();
+    let mut ip_budgets = HashMap::new();
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     loop {
@@ -373,11 +391,16 @@ async fn serve_listener(
                     Ok(pair) => pair,
                     Err(_) => continue,
                 };
-                // Per-source-IP cap first, so one client cannot drain the global pool.
+                // Per-source-IP caps first (live connections, then new-connection rate), so one
+                // client can neither drain the global pool nor flood TokenReview and the gateway.
                 let Some(ip_guard) = IpConnGuard::acquire(&ip_conns, peer.ip()) else {
                     drop(stream);
                     continue;
                 };
+                if !admit_new_connection(&mut ip_budgets, peer.ip(), Instant::now()) {
+                    drop(stream);
+                    continue;
+                }
                 let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
                     drop(stream);
                     continue;
@@ -630,5 +653,88 @@ mod tests {
             IpConnGuard::acquire(&conns, a).is_some(),
             "released on drop"
         );
+    }
+
+    /// CLD-068: a CONNECT flood from one source IP must not cost one TokenReview each (then one
+    /// gateway evaluation and one durable audit row); the budget is a burst of 32, then 1 per 250 ms.
+    #[tokio::test]
+    async fn cld_068_one_source_ip_cannot_drive_unbounded_token_reviews() {
+        use crate::runtime::kubernetes::session_test_peer::PeerReply;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+        let peer = SessionTestPeer::start().await;
+        peer.respond(|_| PeerReply::json(201, &json!({"status": {"authenticated": false}})));
+        let dir = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ca = write_private(&root, "ca.crt", &fs::read(peer.ca()).unwrap(), 0o600);
+        let pem = |p: &Path| fs::read(p).unwrap();
+        let cert = write_private(&root, "c.crt", &pem(peer.certificate()), 0o600);
+        let key = write_private(&root, "c.key", &pem(peer.key()), 0o600);
+        let cred = write_private(&root, "m.token", b"egress-mediator-token-0123456789", 0o600);
+        let k8s = write_private(
+            &root,
+            "k.token",
+            b"k8s-sa-token-0123456789012345678901234",
+            0o600,
+        );
+        let cfg: WebEgressMediatorConfigFileV1 = serde_json::from_value(json!({
+            "listen_addr": "127.0.0.1:0",
+            "gateway_url": "https://gateway-mtls.ai-guard.svc.cluster.local:8443",
+            "installation_id": Uuid::new_v4(),
+            "credential_token_file": cred, "gateway_ca_cert": ca, "gateway_client_cert": cert,
+            "gateway_client_key": key, "k8s_api_endpoint": peer.endpoint(), "k8s_ca_cert": ca,
+            "k8s_token_file": k8s
+        }))
+        .unwrap();
+        let prepared = prepare_from_config(&cfg).unwrap();
+        let listener = TcpListener::bind(prepared.listen_addr).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_listener(listener, prepared.mediator));
+        let connect = || async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let _ = s
+                .write_all(b"CONNECT docs.example.org:443 HTTP/1.1\r\nHost: docs.example.org:443\r\nProxy-Authorization: Bearer forged-token-0123456789\r\n\r\n")
+                .await;
+            let _ = s.read_to_end(&mut Vec::new()).await;
+        };
+
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            connect().await;
+        }
+        let reviews = peer.requests().len();
+        let budget = 32 + start.elapsed().as_millis() as usize / 250 + 1;
+        assert!(
+            reviews <= budget && budget < 100,
+            "CLD-068: 100 back-to-back CONNECTs from one IP cost {reviews} TokenReviews (budget {budget})"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        connect().await;
+        assert_eq!(peer.requests().len(), reviews + 1, "the budget refills");
+        server.abort();
+    }
+
+    #[test]
+    fn cld_068_new_connection_budget_is_per_source_ip_and_refills() {
+        let mut budgets = HashMap::new();
+        let (a, b): (IpAddr, IpAddr) = ("10.0.0.1".parse().unwrap(), "10.0.0.2".parse().unwrap());
+        let t0 = Instant::now();
+        for _ in 0..NEW_CONNECTION_BURST {
+            assert!(admit_new_connection(&mut budgets, a, t0), "burst");
+        }
+        assert!(!admit_new_connection(&mut budgets, a, t0), "spent budget");
+        assert!(
+            admit_new_connection(&mut budgets, b, t0),
+            "other IP still served"
+        );
+        let t1 = t0 + NEW_CONNECTION_INTERVAL;
+        assert!(
+            admit_new_connection(&mut budgets, a, t1),
+            "one refill per interval"
+        );
+        assert!(!admit_new_connection(&mut budgets, a, t1), "only one");
     }
 }
