@@ -1151,6 +1151,7 @@ impl OwnedHumanGateway {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn guard_telemetry(
         &self,
         index: usize,
@@ -1158,10 +1159,37 @@ impl OwnedHumanGateway {
         scope: &AuthorizedScopeV1,
         window: crate::audit::human::trends::TrendWindow,
         live_kill_switches: &[crate::guard_v1::kill_switch::KillSwitchRecord],
+        ks_visible: Option<
+            &dyn Fn(&crate::audit::human::guard_telemetry::GuardKillSwitchItemV1) -> bool,
+        >,
+        egress_visible: Option<
+            crate::audit::human::guard_telemetry::DataWorkspaceScopePredicate<'_>,
+        >,
         redactor: &Redactor,
     ) -> ApiResult<crate::audit::human::guard_telemetry::GuardTelemetryResponseV1> {
         self.read(index, store, |access| {
-            store.modern_guard_telemetry(access, scope, window, live_kill_switches, redactor)
+            store.modern_guard_telemetry(
+                access,
+                scope,
+                window,
+                live_kill_switches,
+                ks_visible,
+                egress_visible,
+                redactor,
+            )
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_fixture_egress_events(
+        &self,
+        index: usize,
+        store: &Store,
+        events: Vec<crate::model::Event>,
+    ) -> ApiResult<Vec<crate::model::StoredEvent>> {
+        self.change_delegated_identity(index, human::store_failure, |epoch, source, _| {
+            let stored = store.seed_fixture_egress_events_scoped(epoch, source, events)?;
+            Ok((stored, None))
         })
     }
 

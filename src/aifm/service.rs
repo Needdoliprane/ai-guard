@@ -5832,6 +5832,9 @@ pub struct MediatedConnectDecisionV1 {
     pub permit_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permit_expires_at_ms: Option<i64>,
+    /// Server-derived tenant of the pod (CLD-048: per-tenant tunnel cap in the mediator).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
 }
 
 impl AifmService {
@@ -5986,6 +5989,7 @@ impl AifmService {
                 .permit_id
                 .map(|id| id.as_str().to_owned()),
             permit_expires_at_ms,
+            tenant_id: Some(effective_tenant.to_string()),
         })
     }
 }

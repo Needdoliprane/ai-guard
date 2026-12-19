@@ -31,17 +31,19 @@ pub const MAX_REEVAL_INTERVAL_MS: u64 = 30_000;
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 /// Maximum concurrent tunnels a single authenticated pod may hold (CLD-025).
 const MAX_TUNNELS_PER_POD: usize = 16;
+/// Maximum concurrent tunnels one tenant may hold, below the global pool of 128 (CLD-048).
+const MAX_TUNNELS_PER_TENANT: usize = 48;
 
 type PodTunnels = Arc<Mutex<HashMap<String, usize>>>;
 
-/// Releases one per-pod tunnel slot when the connection ends.
+/// Releases one per-key (pod_uid or tenant) tunnel slot when the connection ends.
 struct PodTunnelGuard(PodTunnels, String);
 
 impl PodTunnelGuard {
-    fn acquire(tunnels: &PodTunnels, pod_uid: &str) -> Option<Self> {
+    fn acquire(tunnels: &PodTunnels, pod_uid: &str, limit: usize) -> Option<Self> {
         let mut map = tunnels.lock().unwrap_or_else(|e| e.into_inner());
         let count = map.entry(pod_uid.to_owned()).or_default();
-        if *count >= MAX_TUNNELS_PER_POD {
+        if *count >= limit {
             return None;
         }
         *count += 1;
@@ -358,6 +360,7 @@ pub struct WebEgressMediator<TR, R, E, D, C = SystemClock> {
     clock: Arc<C>,
     config: MediatorConfig,
     pod_tunnels: PodTunnels,
+    tenant_tunnels: PodTunnels,
 }
 
 impl<TR, R, E, D, C> Clone for WebEgressMediator<TR, R, E, D, C> {
@@ -370,6 +373,7 @@ impl<TR, R, E, D, C> Clone for WebEgressMediator<TR, R, E, D, C> {
             clock: Arc::clone(&self.clock),
             config: self.config,
             pod_tunnels: Arc::clone(&self.pod_tunnels),
+            tenant_tunnels: Arc::clone(&self.tenant_tunnels),
         }
     }
 }
@@ -401,6 +405,7 @@ where
                 reeval_tick_sleep: config.reeval_tick_sleep,
             },
             pod_tunnels: PodTunnels::default(),
+            tenant_tunnels: PodTunnels::default(),
         }
     }
 
@@ -471,7 +476,9 @@ where
             }
         };
 
-        let Some(_tunnel_slot) = PodTunnelGuard::acquire(&self.pod_tunnels, &pod_uid) else {
+        let Some(_tunnel_slot) =
+            PodTunnelGuard::acquire(&self.pod_tunnels, &pod_uid, MAX_TUNNELS_PER_POD)
+        else {
             let response = state
                 .broker_rejected(self.clock.now_ms())
                 .unwrap_or(FORBIDDEN);
@@ -531,6 +538,21 @@ where
             let _ = write_and_shutdown(&mut client, response).await;
             return Ok(HandleOutcome::PolicyDenied);
         }
+
+        // CLD-048: tenant derived server-side by the gateway; cap below the global pool.
+        let _tenant_slot = match decision.tenant_id.as_deref() {
+            Some(tenant) => {
+                let Some(slot) =
+                    PodTunnelGuard::acquire(&self.tenant_tunnels, tenant, MAX_TUNNELS_PER_TENANT)
+                else {
+                    let response = state.broker_rejected(now_ms).unwrap_or(FORBIDDEN);
+                    let _ = write_and_shutdown(&mut client, response).await;
+                    return Ok(HandleOutcome::PolicyDenied);
+                };
+                Some(slot)
+            }
+            None => None,
+        };
 
         let pinned_ips = decision.pinned_resolved_ips.clone();
         let mut deadline_ms: Option<u64> = decision
@@ -705,11 +727,13 @@ mod tests {
     impl Evaluator for MockEvaluator {
         fn evaluate<'a>(
             &'a self,
-            _pod_uid: &'a str,
+            pod_uid: &'a str,
             _target_url: &'a str,
             resolved_ips: &'a [IpAddr],
         ) -> BoxFuture<'a, Result<MediatedConnectDecisionV1, MediatorError>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            // Test convention: a `tenant/pod` uid carries its tenant (CLD-048).
+            let tenant_id = pod_uid.split_once('/').map(|(t, _)| t.to_owned());
             let allowed = self.allow.load(Ordering::SeqCst);
             let pinned = if allowed && !self.return_empty_pinned.load(Ordering::SeqCst) {
                 resolved_ips.to_vec()
@@ -728,6 +752,7 @@ mod tests {
                     pinned_resolved_ips: pinned,
                     permit_id: None,
                     permit_expires_at_ms: i64::try_from(exp).ok(),
+                    tenant_id,
                 })
             })
         }
@@ -1109,6 +1134,103 @@ mod tests {
                 assert_eq!(task.await.unwrap(), HandleOutcome::PolicyDenied);
             }
         }
+        for (_client, task) in open {
+            task.abort();
+        }
+    }
+
+    /// Maps `tok.<uid>` to `<uid>` so one mediator can serve many pods.
+    struct UidFromTokenReviewer;
+    impl TokenReviewer for UidFromTokenReviewer {
+        fn review_token<'a>(
+            &'a self,
+            token: &'a str,
+        ) -> BoxFuture<'a, Result<Option<String>, MediatorError>> {
+            let uid = token.strip_prefix("tok.").map(str::to_owned);
+            Box::pin(async move { Ok(uid) })
+        }
+    }
+
+    /// CLD-048: pods of one tenant share a per-tenant tunnel cap below the global pool.
+    #[tokio::test]
+    async fn cld_048_one_tenant_cannot_exceed_per_tenant_tunnel_cap() {
+        let mediator = WebEgressMediator::new(
+            Arc::new(UidFromTokenReviewer),
+            Arc::new(SequenceResolver {
+                responses: Mutex::new(vec![vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]]),
+                calls: AtomicUsize::new(0),
+            }),
+            Arc::new(MockEvaluator::allowing(1_000_000)),
+            Arc::new(RecordingDialer::new_echo()),
+            Arc::new(ManualClock::new(1_000)),
+            MediatorConfig::default(),
+        );
+        let head = |uid: &str| {
+            format!(
+                "CONNECT docs.example.org:443 HTTP/1.1\r\nHost: docs.example.org:443\r\nProxy-Authorization: Bearer tok.{uid}\r\n\r\n"
+            )
+        };
+        let mut open = Vec::new();
+        // 3 pods x 16 tunnels of tenant A = 48 allowed, then every further tunnel is refused.
+        for i in 0..MAX_TUNNELS_PER_TENANT {
+            let uid = format!("tenant-a/pod-{}", i / MAX_TUNNELS_PER_POD);
+            let (mut client, server) = tokio::io::duplex(4096);
+            let m = mediator.clone();
+            let task = tokio::spawn(async move { m.handle_connection(server).await.unwrap() });
+            client.write_all(head(&uid).as_bytes()).await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = client.read(&mut buf).await.unwrap();
+            assert!(
+                buf[..n].starts_with(b"HTTP/1.1 200"),
+                "tunnel {i} must open"
+            );
+            open.push((client, task));
+        }
+        let (mut client, server) = tokio::io::duplex(4096);
+        let m = mediator.clone();
+        let task = tokio::spawn(async move { m.handle_connection(server).await.unwrap() });
+        client
+            .write_all(head("tenant-a/pod-9").as_bytes())
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let n = client.read(&mut buf).await.unwrap();
+        assert!(
+            buf[..n].starts_with(b"HTTP/1.1 403 "),
+            "tenant A over cap must be refused"
+        );
+        assert_eq!(task.await.unwrap(), HandleOutcome::PolicyDenied);
+        // Another tenant is unaffected.
+        let (mut client_b, server_b) = tokio::io::duplex(4096);
+        let m = mediator.clone();
+        let task_b = tokio::spawn(async move { m.handle_connection(server_b).await.unwrap() });
+        client_b
+            .write_all(head("tenant-b/pod-0").as_bytes())
+            .await
+            .unwrap();
+        let n = client_b.read(&mut buf).await.unwrap();
+        assert!(
+            buf[..n].starts_with(b"HTTP/1.1 200"),
+            "tenant B must be accepted"
+        );
+        open.push((client_b, task_b));
+        // Closing a tenant A tunnel frees one slot.
+        let (client, task) = open.remove(0);
+        drop(client);
+        let _ = task.await;
+        let (mut client, server) = tokio::io::duplex(4096);
+        let m = mediator.clone();
+        let task = tokio::spawn(async move { m.handle_connection(server).await.unwrap() });
+        client
+            .write_all(head("tenant-a/pod-9").as_bytes())
+            .await
+            .unwrap();
+        let n = client.read(&mut buf).await.unwrap();
+        assert!(
+            buf[..n].starts_with(b"HTTP/1.1 200"),
+            "slot must be released on close"
+        );
+        open.push((client, task));
         for (_client, task) in open {
             task.abort();
         }

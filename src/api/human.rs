@@ -2754,6 +2754,35 @@ async fn event_page(
     })
     .await
 }
+/// M54: scope event items to the OIDC data workspaces, like `/events/recent`.
+fn scope_event_items(
+    proof: &VerifiedHuman,
+    requested: Option<uuid::Uuid>,
+    items: &mut Vec<HumanEventItemV1>,
+) -> ApiResult<()> {
+    let Some(allowed) = proof.authorized_data_workspaces() else {
+        return Ok(());
+    };
+    if requested.is_some_and(|id| !allowed.allows_workspace_id(id)) {
+        return Err(failure(
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            "You are not authorized to inspect events for this workspace.",
+            "review_permissions",
+        ));
+    }
+    let wanted = requested.map(|id| id.to_string());
+    items.retain(|item| {
+        let m = &item.metadata;
+        allowed.allows_str(
+            m.data_workspace_id.as_deref(),
+            m.data_workspace_slug.as_deref(),
+        ) && wanted
+            .as_deref()
+            .is_none_or(|id| m.data_workspace_id.as_deref() == Some(id))
+    });
+    Ok(())
+}
 fn event_page_sync(
     proof: VerifiedHuman,
     state: GatewayState,
@@ -2763,7 +2792,9 @@ fn event_page_sync(
     is_export: bool,
 ) -> ApiResult<Json<HumanPageV1<HumanEventItemV1>>> {
     let Query(mut query) = query.map_err(|_| invalid_request())?;
+    let requested_dws = query.parsed_data_workspace_id()?;
     let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
+    scope_event_items(&proof, requested_dws, &mut Vec::new())?;
     if id.is_some() {
         if query.has_event_detail_filters() {
             return Err(invalid_request());
@@ -2817,7 +2848,8 @@ fn event_page_sync(
             )
             .map_err(store_failure)?
     };
-    let page = poll.page.ok_or_else(invalid_request)?;
+    let mut page = poll.page.ok_or_else(invalid_request)?;
+    scope_event_items(&proof, requested_dws, &mut page.items)?;
     #[cfg(test)]
     event_read_test_hook::pause(&state.human)?;
     if id.is_some() && page.items.is_empty() {
@@ -2862,6 +2894,7 @@ async fn stream(
             selected_context(&state, &proof, &selected)
         })
         .await?;
+    scope_event_items(&proof, query.parsed_data_workspace_id()?, &mut Vec::new())?;
     let key = query.key(Traversal::Stream)?;
     // Defense in depth: the owned route gate already refused a content stream
     // before authentication.
@@ -2978,11 +3011,12 @@ fn stream_poll(
         )
         .map_err(store_failure)?;
     reauthenticate(state, proof)?;
-    let Some(page) = poll.page else {
+    let Some(mut page) = poll.page else {
         cursor.after_event = poll.after_event;
         cursor.upper_event = None;
         return Ok((None, cursor));
     };
+    scope_event_items(proof, None, &mut page.items)?;
     stream_frame(context, key, cursor, page)
 }
 
@@ -3036,11 +3070,12 @@ fn owned_stream_poll(
         key.limit,
         &proof.redactor,
     )?;
-    let Some(page) = poll.page else {
+    let Some(mut page) = poll.page else {
         cursor.after_event = poll.after_event;
         cursor.upper_event = None;
         return Ok((None, cursor));
     };
+    scope_event_items(proof, None, &mut page.items)?;
     #[cfg(test)]
     event_read_test_hook::pause(&state.human)?;
     // A credential, membership, context or revision changed while the read
@@ -3082,6 +3117,10 @@ fn stream_frame(
         .map_err(|_| invalid_request())?;
     Ok((Some((event, has_more)), cursor))
 }
+
+#[cfg(test)]
+#[path = "human_cld040_tests.rs"]
+mod cld040_tests;
 
 #[cfg(test)]
 #[path = "human_workload_tests.rs"]

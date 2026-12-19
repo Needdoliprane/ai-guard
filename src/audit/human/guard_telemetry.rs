@@ -503,13 +503,32 @@ fn protocol_for_port(_port: u16) -> &'static str {
     "tcp"
 }
 
+pub(crate) type DataWorkspaceScopePredicate<'a> = &'a dyn Fn(Option<&str>, Option<&str>) -> bool;
+
+fn event_data_workspace(data: &serde_json::Value) -> (Option<&str>, Option<&str>) {
+    let dws_id = data
+        .get("data_workspace_id")
+        .or_else(|| data.pointer("/request/data_workspace_id"))
+        .or_else(|| data.pointer("/grant/data_workspace_id"))
+        .and_then(|v| v.as_str());
+    let dws_slug = data
+        .get("data_workspace_slug")
+        .or_else(|| data.pointer("/request/data_workspace_slug"))
+        .or_else(|| data.pointer("/grant/data_workspace_slug"))
+        .and_then(|v| v.as_str());
+    (dws_id, dws_slug)
+}
+
 impl Store {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn modern_guard_telemetry(
         &self,
         access: &HumanSourceAccess<'_>,
         scope: &AuthorizedScopeV1,
         window: TrendWindow,
         live_kill_switches: &[KillSwitchRecord],
+        ks_visible: Option<&dyn Fn(&GuardKillSwitchItemV1) -> bool>,
+        egress_visible: Option<DataWorkspaceScopePredicate<'_>>,
         redactor: &Redactor,
     ) -> anyhow::Result<GuardTelemetryResponseV1> {
         self.with_modern_read(access, |tx| {
@@ -757,6 +776,10 @@ impl Store {
                 }
             }
             let mut ks_vec: Vec<(i64, GuardKillSwitchItemV1)> = ks_by_id.into_values().collect();
+            // CLD-047: scope filter before the counters and the `recent` window.
+            if let Some(visible) = ks_visible {
+                ks_vec.retain(|(_, item)| visible(item));
+            }
             ks_vec.sort_by(|a, b| {
                 b.0.cmp(&a.0)
                     .then_with(|| a.1.revocation_id.cmp(&b.1.revocation_id))
@@ -802,6 +825,12 @@ impl Store {
                     if !session_permitted_for_scope(tx, &current, admin_org_view, session_id.as_deref())?
                     {
                         continue;
+                    }
+                    if let Some(visible) = egress_visible {
+                        let (dws_id, dws_slug) = event_data_workspace(&event.data);
+                        if !visible(dws_id, dws_slug) {
+                            continue;
+                        }
                     }
                     let outcome = event
                         .data
@@ -896,6 +925,12 @@ impl Store {
                         if !session_permitted_for_scope(tx, &current, admin_org_view, grant_session_id)?
                         {
                             continue;
+                        }
+                        if let Some(visible) = egress_visible {
+                            let (dws_id, dws_slug) = event_data_workspace(&event.data);
+                            if !visible(dws_id, dws_slug) {
+                                continue;
+                            }
                         }
                         let not_before = event
                             .data

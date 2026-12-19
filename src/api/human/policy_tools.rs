@@ -1512,6 +1512,25 @@ fn matches_kill_switch(
     }
 }
 
+/// CLD-058: the free-text reason of a kill-switch is only echoed when the scope is visible to
+/// the caller (same predicate as `/human/guard/telemetry`, CLD-047): tenant-wide, or a data
+/// workspace of the caller's M54 set. Missions, subjects and sessions stay opaque when bounded.
+fn kill_switch_reason_visible(
+    record: &KillSwitchRecord,
+    allowed: Option<&crate::api::oidc::AuthorizedDataWorkspacesV1>,
+) -> bool {
+    let Some(allowed) = allowed else {
+        return true;
+    };
+    match &record.scope {
+        KillSwitchScope::Tenant { .. } => true,
+        KillSwitchScope::DataWorkspace {
+            data_workspace_id, ..
+        } => allowed.allows_workspace_id(*data_workspace_id),
+        _ => false,
+    }
+}
+
 fn looks_like_sensitive_secret_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.contains(".env")
@@ -1540,6 +1559,7 @@ fn evaluate_action_dry_run(
     jev_backend: Option<&JevBackend>,
     live_kill_switches: &[KillSwitchRecord],
     store_ctx: &PolicyToolStoreContextV1,
+    allowed_workspaces: Option<&crate::api::oidc::AuthorizedDataWorkspacesV1>,
 ) -> Option<ActionSimulationOutput> {
     let (guard_kind, default_verb, is_secret_access) = canonical_action_kind(action_kind_raw)?;
     let verb = verb_opt
@@ -1575,7 +1595,9 @@ fn evaluate_action_dry_run(
             message_fr: "Un arrêt d'urgence actif bloque immédiatement cette action.".into(),
             message_en: "An active emergency stop immediately blocks this action.".into(),
         });
-        let (summary_fr, summary_en) = if store_ctx.is_admin && !active_ks.reason.trim().is_empty()
+        let (summary_fr, summary_en) = if store_ctx.is_admin
+            && !active_ks.reason.trim().is_empty()
+            && kill_switch_reason_visible(active_ks, allowed_workspaces)
         {
             (
                 format!(
@@ -2140,6 +2162,21 @@ pub(super) async fn simulate(
             check_secret_free_str(&req.target, &preflight_redactor)?;
             check_secret_free_opt(req.verb.as_deref(), &preflight_redactor)?;
             check_secret_free_opt(req.subject_key.as_deref(), &preflight_redactor)?;
+            // CLD-058: a workspace-bounded OIDC admin cannot probe another data workspace.
+            if let (Some(raw), Some(allowed)) = (
+                req.subject_key
+                    .as_deref()
+                    .and_then(|k| k.trim().strip_prefix("data_workspace:")),
+                proof.authorized_data_workspaces(),
+            ) && !uuid::Uuid::parse_str(raw).is_ok_and(|id| allowed.allows_workspace_id(id))
+            {
+                return Err(failure(
+                    StatusCode::FORBIDDEN,
+                    "permission_denied",
+                    "You are not authorized to simulate actions for this workspace.",
+                    "review_permissions",
+                ));
+            }
             let sid = validate_optional_session_id(req.session_id.as_deref())?;
             (sid, false, false, req.subject_key.is_some())
         }
@@ -2207,6 +2244,7 @@ pub(super) async fn simulate(
                     state.jev.as_deref(),
                     &live_ks,
                     &store_ctx,
+                    proof.authorized_data_workspaces(),
                 )
                 .ok_or_else(invalid_policy_tool_request)?;
                 PolicySimulateResponseV1 {

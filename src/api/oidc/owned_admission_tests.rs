@@ -4008,3 +4008,547 @@ async fn oidc_admin_can_inspect_replace_and_revoke_egress_policies() -> anyhow::
     assert_eq!(rev_body["state"], "revoke_requested");
     Ok(())
 }
+
+#[tokio::test]
+async fn cld_047_guard_telemetry_kill_switches_follow_authorized_data_workspaces()
+-> anyhow::Result<()> {
+    use crate::guard_v1::kill_switch::{KillSwitchRecord, KillSwitchScope};
+    let files = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+    let root = files.path().join("native");
+    let ws_a = Uuid::new_v4();
+    let ws_b = Uuid::new_v4();
+    let (issuer, client) = prepare_with(&root, 16, false, |m, issuer| {
+        m["gateway"]["mapping"]["rules"] = json!([{"claim_path":["roles"],"equals":"guard-admin","capabilities":["read_metadata","read_tenant_metadata"]}]);
+        m["gateway"]["mapping"]["workspace_claim_paths"] = json!(["roles"]);
+        m["gateway"]["mapping"]["workspace_deny_patterns"] = json!(["guard-admin"]);
+        m["gateway"]["mapping"]["workspace_bindings"] = json!({"ws-a": ws_a.to_string()});
+        m["gateway"]["mapping"]["workspace_include_public"] = json!(false);
+        m["tenants"][0]["identities"] = json!([{"principal":{"kind":"human_oidc","issuer":issuer,"subject":"cld047-admin"},"display_name":"Admin ws-a","capabilities":["read_metadata","read_tenant_metadata"]}]);
+    })?;
+    let token = controlled::signed_token(
+        &issuer,
+        &client,
+        "cld047-admin",
+        None,
+        &["guard-admin", "ws-a"],
+        "cld047",
+        300,
+    );
+    let state = crate::setup::open_owned_gateway_fixture(&root)?;
+    state
+        .oidc
+        .as_ref()
+        .unwrap()
+        .provider
+        .cache_test_signing_keys(&controlled::public_jwks())?;
+    let public = crate::api::gateway_router(state.clone());
+    let native = Router::new()
+        .nest("/auth/oidc", crate::api::oidc::routes())
+        .with_state(state.clone());
+    admit_native_session(&public, &native, &token).await?;
+    let (_, identity) = call(&public, "/api/v1/human/identity", Some(&token), None).await?;
+    let ctx = identity["contexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["mode"] == "administration")
+        .expect("admin ctx")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mission_b = Uuid::new_v4();
+    let ks = state.guard_v1.kill_switch();
+    let record = |id: &str, scope: KillSwitchScope, reason: &str| KillSwitchRecord {
+        revocation_id: id.into(),
+        scope,
+        reason: reason.into(),
+        actor_id: "user:rh-lead".into(),
+        revoked_at_ms: 1_700_000_000_000,
+    };
+    let tenant = "tenant-a".to_owned();
+    ks.activate(record(
+        "k-wsb",
+        KillSwitchScope::DataWorkspace {
+            tenant_id: tenant.clone(),
+            data_workspace_id: ws_b,
+        },
+        "cld047-reason-wsb",
+    ));
+    ks.activate(record(
+        "k-msb",
+        KillSwitchScope::Mission {
+            tenant_id: tenant.clone(),
+            mission_id: mission_b,
+        },
+        "cld047-reason-mission",
+    ));
+    ks.activate(record(
+        "k-wsa",
+        KillSwitchScope::DataWorkspace {
+            tenant_id: tenant.clone(),
+            data_workspace_id: ws_a,
+        },
+        "cld047-reason-wsa",
+    ));
+    ks.activate(record(
+        "k-ten",
+        KillSwitchScope::Tenant {
+            tenant_id: tenant.clone(),
+        },
+        "cld047-reason-tenant",
+    ));
+    let (status, body) = call_with_context(
+        &public,
+        "/api/v1/human/guard/telemetry?window=24h",
+        Some(&token),
+        None,
+        Some(&ctx),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = body["kill_switches"].to_string();
+    for hidden in [
+        ws_b.to_string(),
+        mission_b.to_string(),
+        "cld047-reason-wsb".into(),
+        "cld047-reason-mission".into(),
+    ] {
+        assert!(!text.contains(&hidden), "CLD-047 leak {hidden}: {text}");
+    }
+    assert!(
+        text.contains("cld047-reason-wsa") && text.contains("cld047-reason-tenant"),
+        "{text}"
+    );
+    assert_eq!(body["kill_switches"]["active_count"], 2, "{text}");
+    assert_eq!(body["kill_switches"]["total_count"], 2, "{text}");
+    Ok(())
+}
+
+/// CLD-047 (rev10): the scope filter must run before the 25-item `recent` window and the
+/// counters, otherwise newer kill-switches of other scopes hide the admin's own workspace.
+#[tokio::test]
+async fn cld_047_scoped_admin_sees_own_kill_switch_behind_newer_foreign_ones() -> anyhow::Result<()>
+{
+    use crate::guard_v1::kill_switch::{KillSwitchRecord, KillSwitchScope};
+    let files = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+    let root = files.path().join("native");
+    let ws_a = Uuid::new_v4();
+    let (issuer, client) = prepare_with(&root, 16, false, |m, issuer| {
+        m["gateway"]["mapping"]["rules"] = json!([{"claim_path":["roles"],"equals":"guard-admin","capabilities":["read_metadata","read_tenant_metadata"]}]);
+        m["gateway"]["mapping"]["workspace_claim_paths"] = json!(["roles"]);
+        m["gateway"]["mapping"]["workspace_deny_patterns"] = json!(["guard-admin"]);
+        m["gateway"]["mapping"]["workspace_bindings"] = json!({"ws-a": ws_a.to_string()});
+        m["gateway"]["mapping"]["workspace_include_public"] = json!(false);
+        m["tenants"][0]["identities"] = json!([{"principal":{"kind":"human_oidc","issuer":issuer,"subject":"cld047b-admin"},"display_name":"Admin ws-a","capabilities":["read_metadata","read_tenant_metadata"]}]);
+    })?;
+    let token = controlled::signed_token(
+        &issuer,
+        &client,
+        "cld047b-admin",
+        None,
+        &["guard-admin", "ws-a"],
+        "cld047b",
+        300,
+    );
+    let state = crate::setup::open_owned_gateway_fixture(&root)?;
+    state
+        .oidc
+        .as_ref()
+        .unwrap()
+        .provider
+        .cache_test_signing_keys(&controlled::public_jwks())?;
+    let public = crate::api::gateway_router(state.clone());
+    let native = Router::new()
+        .nest("/auth/oidc", crate::api::oidc::routes())
+        .with_state(state.clone());
+    admit_native_session(&public, &native, &token).await?;
+    let (_, identity) = call(&public, "/api/v1/human/identity", Some(&token), None).await?;
+    let ctx = identity["contexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["mode"] == "administration")
+        .expect("admin ctx")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ks = state.guard_v1.kill_switch();
+    let tenant = "tenant-a".to_owned();
+    let t0 = 1_700_000_000_000_i64;
+    ks.activate(KillSwitchRecord {
+        revocation_id: "k-wsa".into(),
+        scope: KillSwitchScope::DataWorkspace {
+            tenant_id: tenant.clone(),
+            data_workspace_id: ws_a,
+        },
+        reason: "cld047b-reason-wsa".into(),
+        actor_id: "user:ws-a-lead".into(),
+        revoked_at_ms: t0,
+    });
+    // 25 newer kill-switches outside the admin's scope (missions of the tenant).
+    for i in 1..=25_i64 {
+        ks.activate(KillSwitchRecord {
+            revocation_id: format!("k-m{i:02}"),
+            scope: KillSwitchScope::Mission {
+                tenant_id: tenant.clone(),
+                mission_id: Uuid::new_v4(),
+            },
+            reason: format!("cld047b-mission-{i}"),
+            actor_id: "user:other".into(),
+            revoked_at_ms: t0 + i,
+        });
+    }
+    let (status, body) = call_with_context(
+        &public,
+        "/api/v1/human/guard/telemetry?window=24h",
+        Some(&token),
+        None,
+        Some(&ctx),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = body["kill_switches"].to_string();
+    assert!(!text.contains("cld047b-mission-"), "CLD-047 leak: {text}");
+    assert!(
+        text.contains("cld047b-reason-wsa"),
+        "own ws-a kill-switch hidden: {text}"
+    );
+    assert_eq!(body["kill_switches"]["active_count"], 1, "{text}");
+    Ok(())
+}
+
+/// CLD-058: `POST /human/policy/simulate` must follow the same M54 data-workspace scope as
+/// `/human/guard/telemetry` (CLD-047): no oracle nor free-text reason for foreign scopes.
+#[tokio::test]
+async fn cld_058_policy_simulate_follows_authorized_data_workspaces() -> anyhow::Result<()> {
+    use crate::guard_v1::kill_switch::{KillSwitchRecord, KillSwitchScope};
+    let files = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+    let root = files.path().join("native");
+    let ws_a = Uuid::new_v4();
+    let ws_b = Uuid::new_v4();
+    let (issuer, client) = prepare_with(&root, 16, false, |m, issuer| {
+        m["gateway"]["mapping"]["rules"] = json!([{"claim_path":["roles"],"equals":"guard-admin","capabilities":["read_metadata","read_tenant_metadata"]}]);
+        m["gateway"]["mapping"]["workspace_claim_paths"] = json!(["roles"]);
+        m["gateway"]["mapping"]["workspace_deny_patterns"] = json!(["guard-admin"]);
+        m["gateway"]["mapping"]["workspace_bindings"] = json!({"ws-a": ws_a.to_string()});
+        m["gateway"]["mapping"]["workspace_include_public"] = json!(false);
+        m["tenants"][0]["identities"] = json!([{"principal":{"kind":"human_oidc","issuer":issuer,"subject":"cld058-admin"},"display_name":"Admin ws-a","capabilities":["read_metadata","read_tenant_metadata"]}]);
+    })?;
+    let token = controlled::signed_token(
+        &issuer,
+        &client,
+        "cld058-admin",
+        None,
+        &["guard-admin", "ws-a"],
+        "cld058",
+        300,
+    );
+    let state = crate::setup::open_owned_gateway_fixture(&root)?;
+    state
+        .oidc
+        .as_ref()
+        .unwrap()
+        .provider
+        .cache_test_signing_keys(&controlled::public_jwks())?;
+    let public = crate::api::gateway_router(state.clone());
+    let native = Router::new()
+        .nest("/auth/oidc", crate::api::oidc::routes())
+        .with_state(state.clone());
+    admit_native_session(&public, &native, &token).await?;
+    let (_, identity) = call(&public, "/api/v1/human/identity", Some(&token), None).await?;
+    let ctx = identity["contexts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["mode"] == "administration")
+        .expect("admin ctx")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mission_b = Uuid::new_v4();
+    let ks = state.guard_v1.kill_switch();
+    let record = |id: &str, scope: KillSwitchScope, reason: &str| KillSwitchRecord {
+        revocation_id: id.into(),
+        scope,
+        reason: reason.into(),
+        actor_id: "user:rh-lead".into(),
+        revoked_at_ms: 1_700_000_000_000,
+    };
+    let tenant = "tenant-a".to_owned();
+    ks.activate(record(
+        "k-wsb",
+        KillSwitchScope::DataWorkspace {
+            tenant_id: tenant.clone(),
+            data_workspace_id: ws_b,
+        },
+        "cld058-reason-wsb",
+    ));
+    ks.activate(record(
+        "k-msb",
+        KillSwitchScope::Mission {
+            tenant_id: tenant.clone(),
+            mission_id: mission_b,
+        },
+        "cld058-reason-mission",
+    ));
+    ks.activate(record(
+        "k-wsa",
+        KillSwitchScope::DataWorkspace {
+            tenant_id: tenant.clone(),
+            data_workspace_id: ws_a,
+        },
+        "cld058-reason-wsa",
+    ));
+    let simulate = |subject_key: String| {
+        let (public, token, ctx) = (public.clone(), token.clone(), ctx.clone());
+        async move {
+            call_with_context(
+                &public,
+                "/api/v1/human/policy/simulate",
+                Some(&token),
+                Some(json!({"version":1,"kind":"action","action_kind":"local_read","target":"/workspace/readme.txt","subject_key":subject_key})),
+                Some(&ctx),
+            )
+            .await
+        }
+    };
+    let (status, body) = simulate(format!("data_workspace:{ws_b}")).await?;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "CLD-058 foreign workspace: {body}"
+    );
+    assert!(!body.to_string().contains("cld058-reason-wsb"), "{body}");
+    let (status, body) = simulate(format!("mission:{mission_b}")).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        !body.to_string().contains("cld058-reason-mission"),
+        "CLD-058 leak: {body}"
+    );
+    let (status, body) = simulate(format!("data_workspace:{ws_a}")).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["reason_code"], "KILL_SWITCH_ACTIVE", "{body}");
+    assert!(
+        body["summary_en"]
+            .as_str()
+            .unwrap()
+            .contains("cld058-reason-wsa"),
+        "{body}"
+    );
+    Ok(())
+}
+
+/// M138 complementary check (phase 10 lead): `GET /human/guard/telemetry` must apply the
+/// caller's M54 `authorized_data_workspaces` scope to `egress.recent_blocks`, `blocked_count`,
+/// `allowed_count`, `buckets[].egress_blocked`, and `active_grants` so no foreign destination,
+/// session_id, or reason leaks outside authorized data workspaces.
+#[tokio::test]
+async fn m138_guard_telemetry_egress_follows_authorized_data_workspaces() -> anyhow::Result<()> {
+    for include_public in [false, true] {
+        let files = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(std::env::temp_dir().canonicalize()?)?;
+        let root = files.path().join("native");
+        let ws_a = Uuid::new_v4();
+        let ws_b = Uuid::new_v4();
+        let (issuer, client) = prepare_with(&root, 16, false, |m, issuer| {
+            m["gateway"]["mapping"]["rules"] = json!([{"claim_path":["roles"],"equals":"guard-admin","capabilities":["read_metadata","read_tenant_metadata"]}]);
+            m["gateway"]["mapping"]["workspace_claim_paths"] = json!(["roles"]);
+            m["gateway"]["mapping"]["workspace_deny_patterns"] = json!(["guard-admin"]);
+            m["gateway"]["mapping"]["workspace_bindings"] = json!({"ws-a": ws_a.to_string()});
+            m["gateway"]["mapping"]["workspace_include_public"] = json!(include_public);
+            m["tenants"][0]["identities"] = json!([{"principal":{"kind":"human_oidc","issuer":issuer,"subject":"m138-egress-admin"},"display_name":"Admin ws-a","capabilities":["read_metadata","read_tenant_metadata"]}]);
+        })?;
+        let token = controlled::signed_token(
+            &issuer,
+            &client,
+            "m138-egress-admin",
+            None,
+            &["guard-admin", "ws-a"],
+            if include_public {
+                "m138-pub"
+            } else {
+                "m138-strict"
+            },
+            300,
+        );
+        let state = crate::setup::open_owned_gateway_fixture(&root)?;
+        state
+            .oidc
+            .as_ref()
+            .unwrap()
+            .provider
+            .cache_test_signing_keys(&controlled::public_jwks())?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mk_decision = |authority: &str,
+                           session_id: &str,
+                           outcome: &str,
+                           reason: &str,
+                           dws: Option<(Uuid, &str)>| {
+            let mut ev = crate::model::Event::new(crate::audit::egress_decisions::DECISION_KIND);
+            ev.session_id = Some(session_id.to_owned());
+            let mut data = json!({
+                "request": {
+                    "authority": authority,
+                    "binding": { "session_id": session_id }
+                },
+                "decision": {
+                    "outcome": outcome,
+                    "reason": reason
+                }
+            });
+            if let Some((id, slug)) = dws {
+                data["data_workspace_id"] = json!(id.to_string());
+                data["data_workspace_slug"] = json!(slug);
+            }
+            ev.data = data;
+            ev
+        };
+        let mk_grant = |grant_id: &str, session_id: &str, dws: Option<(Uuid, &str)>| {
+            let mut ev =
+                crate::model::Event::new(crate::audit::egress_decisions::GRANT_ISSUED_KIND);
+            ev.session_id = Some(session_id.to_owned());
+            let mut data = json!({
+                "grant": {
+                    "grant_id": grant_id,
+                    "binding": { "session_id": session_id },
+                    "not_before_ms": now_ms - 60_000,
+                    "expires_at_ms": now_ms + 3_600_000
+                }
+            });
+            if let Some((id, slug)) = dws {
+                data["data_workspace_id"] = json!(id.to_string());
+                data["data_workspace_slug"] = json!(slug);
+            }
+            ev.data = data;
+            ev
+        };
+        let store = state.tenants[0].store.sqlite_api().unwrap();
+        state
+            .owned_human
+            .as_ref()
+            .unwrap()
+            .seed_fixture_egress_events(
+                0,
+                store,
+                vec![
+                    mk_decision(
+                        "allowed-ws-a.example.org:443",
+                        "sess-wsa-deny",
+                        "deny",
+                        "m138-reason-wsa",
+                        Some((ws_a, "ws-a")),
+                    ),
+                    mk_decision(
+                        "ok-ws-a.example.org:443",
+                        "sess-wsa-ok",
+                        "allow",
+                        "policy_allow",
+                        Some((ws_a, "ws-a")),
+                    ),
+                    mk_decision(
+                        "secret-ws-b.example.org:443",
+                        "sess-wsb-deny",
+                        "deny",
+                        "m138-reason-wsb",
+                        Some((ws_b, "ws-b")),
+                    ),
+                    mk_decision(
+                        "ok-ws-b.example.org:443",
+                        "sess-wsb-ok",
+                        "allow",
+                        "policy_allow",
+                        Some((ws_b, "ws-b")),
+                    ),
+                    mk_decision(
+                        "unscoped-legacy.example.org:443",
+                        "sess-unscoped-deny",
+                        "deny",
+                        "m138-reason-unscoped",
+                        None,
+                    ),
+                    mk_grant("grant-wsa", "sess-wsa-ok", Some((ws_a, "ws-a"))),
+                    mk_grant("grant-wsb", "sess-wsb-ok", Some((ws_b, "ws-b"))),
+                ],
+            )
+            .expect("seed egress fixture events");
+
+        let public = crate::api::gateway_router(state.clone());
+        let native = Router::new()
+            .nest("/auth/oidc", crate::api::oidc::routes())
+            .with_state(state.clone());
+        admit_native_session(&public, &native, &token).await?;
+        let (_, identity) = call(&public, "/api/v1/human/identity", Some(&token), None).await?;
+        let ctx = identity["contexts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["mode"] == "administration")
+            .expect("admin ctx")["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let (status, body) = call_with_context(
+            &public,
+            "/api/v1/human/guard/telemetry?window=24h",
+            Some(&token),
+            None,
+            Some(&ctx),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let egress_text = body["egress"].to_string();
+        for forbidden in [
+            "secret-ws-b.example.org:443",
+            "sess-wsb-deny",
+            "m138-reason-wsb",
+        ] {
+            assert!(
+                !egress_text.contains(forbidden),
+                "M138 egress leak (include_public={include_public}) {forbidden}: {egress_text}"
+            );
+        }
+        assert!(
+            egress_text.contains("allowed-ws-a.example.org:443")
+                && egress_text.contains("sess-wsa-deny")
+                && egress_text.contains("m138-reason-wsa"),
+            "ws-a egress block must remain visible: {egress_text}"
+        );
+        if include_public {
+            assert!(
+                egress_text.contains("unscoped-legacy.example.org:443"),
+                "unscoped block visible when workspace_include_public=true: {egress_text}"
+            );
+            assert_eq!(body["egress"]["blocked_count"], 2, "{egress_text}");
+        } else {
+            assert!(
+                !egress_text.contains("unscoped-legacy.example.org:443")
+                    && !egress_text.contains("sess-unscoped-deny")
+                    && !egress_text.contains("m138-reason-unscoped"),
+                "unscoped block must stay hidden when workspace_include_public=false: {egress_text}"
+            );
+            assert_eq!(body["egress"]["blocked_count"], 1, "{egress_text}");
+        }
+        assert_eq!(body["egress"]["allowed_count"], 1, "{egress_text}");
+        assert_eq!(body["egress"]["active_grants"], 1, "{egress_text}");
+        let bucket_blocked: u64 = body["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["egress_blocked"].as_u64().unwrap_or(0))
+            .sum();
+        assert_eq!(
+            bucket_blocked,
+            if include_public { 2 } else { 1 },
+            "timeline buckets must match M54 egress_blocked count"
+        );
+    }
+    Ok(())
+}
