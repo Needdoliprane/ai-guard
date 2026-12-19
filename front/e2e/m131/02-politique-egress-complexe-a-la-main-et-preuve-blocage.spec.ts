@@ -4,6 +4,7 @@ import {
   loadActiveProfile,
   loadHandoffUser,
   pickComboboxValue,
+  probeCld039PreAuthBurst,
   reAuthenticateAfterReload,
   runHomelabKubectl,
   startCampaignSession,
@@ -217,6 +218,11 @@ test("02 — Politique Egress complexe créée à la main, simulateur, preuve bl
       );
     }
 
+    // 7b. Pass 2 (CLD-039 live): Per-IP pre-auth connection cap (16/IP) on Cloud web-egress mediator without OOM/500,
+    //     or Airgap pre-auth burst stability + zero mediator!
+    const cld039Proof = await probeCld039PreAuthBurst(profile);
+    expect(cld039Proof.ok, `CLD-039 pre-auth burst probe failed: ${JSON.stringify(cld039Proof)}`).toBe(true);
+
     // 8. Layer 5 — F5 Reload Persistence Check BEFORE Revocation!
     const user = loadHandoffUser(profile, "admin-entreprise-a");
     await reAuthenticateAfterReload(session, user, "administration");
@@ -276,6 +282,7 @@ test("02 — Politique Egress complexe créée à la main, simulateur, preuve bl
         pre_rule_simulator_denials: simVerdicts,
         post_rule_allow: allowBody.verdict,
         post_revoke_deny: postRevokeBody.verdict,
+        cld039_pre_auth_burst: cld039Proof,
       },
       layer4_ui_feedback: "Policy card appeared live, simulator switched deny -> allow -> deny, JSON exported cleanly with 0 secrets",
       layer5_persistence_and_isolation: {

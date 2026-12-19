@@ -110,7 +110,7 @@ test("03 — Mode 2 éphémère, preuves d'isolation & approbation GuardPort v1.
       headers: {},
     }));
 
-    // 5. Layer 5 — Direct API verification with primary admin vs restricted user4-a (403)
+    // 5. Layer 5 — Direct API verification with primary admin vs restricted user4-a (403) + Pass 2 CLD-058 /human/policy/simulate scoping
     const restricted = loadHandoffUser(profile, "user4-a");
     session.secrets.add(restricted.password);
     const rApi = await mintApiBearerStrict(profile, restricted);
@@ -134,9 +134,59 @@ test("03 — Mode 2 éphémère, preuves d'isolation & approbation GuardPort v1.
     );
     expect([400, 403]).toContain(hostileDecide.status);
 
+    // CLD-058 live probe: Entreprise A bearer cannot simulate against Entreprise B context (403),
+    // and data_workspace:<uuid> subject_key dry-run simulation executes cleanly without mutating or leaking foreign kill-switch reasons.
+    const adminA = loadHandoffUser(profile, "admin-entreprise-a");
+    const adminB = loadHandoffUser(profile, "admin-entreprise-b");
+    session.secrets.add(adminA.password);
+    session.secrets.add(adminB.password);
+    const apiA = await mintApiBearerStrict(profile, adminA);
+    const apiB = await mintApiBearerStrict(profile, adminB);
+    session.secrets.add(apiA.bearer);
+    session.secrets.add(apiB.bearer);
+    const ctxA = apiA.contexts.find((c) => c.mode === "administration")?.id ?? apiA.contexts[0]?.id ?? "";
+    const ctxB = apiB.contexts.find((c) => c.mode === "administration")?.id ?? apiB.contexts[0]?.id ?? "";
+
+    const cld058CrossTenant = await strictHttpsRequest(`${profile.baseUrl}/api/v1/human/policy/simulate`, profile.caFile, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiA.bearer}`,
+        "X-AiGuard-Context": ctxB,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        version: 1,
+        kind: "action",
+        action_kind: "network_connect",
+        target: "169.254.169.254:80",
+        subject_key: "data_workspace:00000000-0000-4000-8000-0000000000b1",
+      }),
+    });
+    expect(cld058CrossTenant.status).toBe(403);
+
+    const cld058DwsSim = await strictHttpsRequest(`${profile.baseUrl}/api/v1/human/policy/simulate`, profile.caFile, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiA.bearer}`,
+        "X-AiGuard-Context": ctxA,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        version: 1,
+        kind: "action",
+        action_kind: "network_connect",
+        target: "169.254.169.254:80",
+        subject_key: "data_workspace:00000000-0000-4000-8000-0000000000a1",
+      }),
+    });
+    expect(cld058DwsSim.status).toBe(200);
+    const cld058Body = JSON.parse(cld058DwsSim.body) as { dry_run?: boolean; verdict?: string };
+    expect(cld058Body.dry_run).toBe(true);
+    expect(cld058Body.verdict).toBe("deny");
+
     session.recordProbe({
       id: "P03-mode2-ephemeral-guardport",
-      action: "Mode 2 ephemeral sandboxes panel + GuardPort v1.1 approvals + dry-run policy simulation + 0 orphan worker pods",
+      action: "Mode 2 ephemeral sandboxes panel + GuardPort v1.1 approvals + CLD-058 dry-run policy simulation + 0 orphan worker pods",
       layer1_front: "Navigated Sessions (verified collapsed admin personal disclosure), Approvals, and ran live Action Simulator",
       layer2_http: {
         method: "POST",
@@ -152,10 +202,14 @@ test("03 — Mode 2 éphémère, preuves d'isolation & approbation GuardPort v1.
         orphan_mission_worker_pods: orphanPods.length,
         aifm_health_status: aifmHealth.status,
         policy_simulate_verdict: simBody.verdict,
+        cld058_cross_tenant_status: cld058CrossTenant.status,
+        cld058_dws_subject_dry_run_status: cld058DwsSim.status,
+        cld058_dws_subject_verdict: cld058Body.verdict,
       },
       layer4_ui_feedback: "Ephemeral sandboxes panel rendered above the fold; GuardPort simulator returned DENY without mutation",
       layer5_persistence_and_isolation: {
         restricted_user_decide_status: hostileDecide.status,
+        cld058_cross_tenant_blocked_403: cld058CrossTenant.status === 403,
       },
       verdict: "PASS",
     });
