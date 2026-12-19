@@ -1,6 +1,7 @@
 import { expect, test } from "@playwright/test";
 import {
   loadActiveProfile,
+  runAifmToAiGuardRedThread,
   runHomelabKubectl,
   startCampaignSession,
   strictHttpsRequest,
@@ -84,6 +85,52 @@ test("04 — Workspaces persistants Unleash, proxy UI ws-ai-guard & Kill-Switch"
       unleashReady = false;
     }
 
+    // 2b. Pass 2 — Live Inter-Product Red Thread (AIFM -> AI-Guard) correlated by X-Request-Id in VictoriaLogs (0 secret)
+    //     + CRB-001 verification (QoS Burstable + TCP readinessProbe :3000 + UID/GID gVisor NFSv4.1 + ws-ai-guard* proxy 200 OK -> pause 403, 0 503!)
+    const redThread = await runAifmToAiGuardRedThread(profile, session.secrets);
+    expect(redThread.aifm_create_status, `AIFM->AI-Guard workspace create failed: ${JSON.stringify(redThread)}`).toBe(201);
+    const vlogs = redThread.victorialogs_correlation as {
+      ok: boolean;
+      all_expected_namespaces_seen: boolean;
+      secret_leaks: number;
+      request_id: string;
+      by_namespace: Record<string, number>;
+    };
+    expect(vlogs.ok, `VictoriaLogs AIFM->AI-Guard correlation failed: ${JSON.stringify(vlogs)}`).toBe(true);
+    expect(vlogs.all_expected_namespaces_seen).toBe(true);
+    expect(vlogs.secret_leaks).toBe(0);
+    const crbCfg = redThread.crb001_config as {
+      runtime_class_name?: string;
+      workspace_run_as_user?: number;
+      workspace_run_as_group?: number;
+    };
+    expect(crbCfg.runtime_class_name).toBe("gvisor");
+    expect(crbCfg.workspace_run_as_user ?? 0).toBeGreaterThanOrEqual(1000);
+    expect(crbCfg.workspace_run_as_group ?? 0).toBeGreaterThanOrEqual(1000);
+    if (profile.env === "dev") {
+      const devLive = redThread.dev_crb001_live as {
+        start_status: number;
+        pod: { qos_class?: string; runtime_class?: string; readiness_probe_tcp_port?: number; ready?: boolean } | null;
+        proxy_exchange_status: number;
+        proxy_ui_root_status: number;
+        proxy_ui_root_has_html: boolean;
+        pause_status: number;
+        proxy_status_after_pause: number;
+      };
+      expect(devLive.start_status, `DEV CRB-001 start failed: ${JSON.stringify(devLive)}`).toBe(200);
+      expect(devLive.pod?.qos_class).toBe("Burstable");
+      expect(devLive.pod?.runtime_class).toBe("gvisor");
+      expect(devLive.pod?.readiness_probe_tcp_port).toBe(3000);
+      expect(devLive.pod?.ready).toBe(true);
+      expect(devLive.proxy_exchange_status).toBe(200);
+      expect(devLive.proxy_ui_root_status).toBe(200);
+      expect(devLive.proxy_ui_root_has_html).toBe(true);
+      expect(devLive.pause_status).toBe(200);
+      expect(devLive.proxy_status_after_pause).toBe(403);
+    }
+    expect(redThread.cleanup_kill_status).toBe(200);
+    expect((redThread.cleanup_leftovers as string[] | undefined) ?? []).toHaveLength(0);
+
     // 3. Visit Overview to verify Kill-Switch telemetry panel is clean & synchronized
     await page.getByTestId("nav-overview").click();
     await expect(page.getByTestId("overview-kpi-grid")).toBeVisible({ timeout: 20_000 });
@@ -100,7 +147,7 @@ test("04 — Workspaces persistants Unleash, proxy UI ws-ai-guard & Kill-Switch"
 
     session.recordProbe({
       id: "P04-persistent-workspaces-proxy-killswitch",
-      action: "Persistent workspaces API + K8s RBAC + ws-ai-guard* UI proxy fail-closed TLS check + Kill-Switch panel",
+      action: "Persistent workspaces API + CRB-001 gVisor Burstable/TCP-probe/UID-GID + ws-ai-guard* proxy + AIFM->AI-Guard VictoriaLogs X-Request-Id",
       layer1_front: "Inspected Sessions persistent workspaces deck and Overview emergency-stop telemetry",
       layer2_http: {
         method: "GET",
@@ -116,18 +163,21 @@ test("04 — Workspaces persistants Unleash, proxy UI ws-ai-guard & Kill-Switch"
         ws_proxy_root_status: proxyRoot.status,
         persistent_workspace_pods_active: wsPods.length,
         partner_unleash_running: unleashReady,
+        aifm_to_aiguard_red_thread_and_crb001: redThread,
       },
-      layer4_ui_feedback: "Zero 503/5xx on persistent-workspaces human route; Kill-Switch telemetry synchronized",
+      layer4_ui_feedback: "Zero 503/5xx on persistent-workspaces human route; CRB-001 & AIFM->AI-Guard correlated live with 0 secrets",
       layer5_persistence_and_isolation: {
         ws_proxy_fail_closed_unauthenticated: [401, 403, 404].includes(proxyUnauth.status),
         zero_orphan_workspace_pods: wsPods.length === 0 || (pwJson.items?.length ?? 0) > 0,
+        red_thread_victorialogs_namespaces: vlogs.by_namespace,
+        cleanup_leftovers_zero: ((redThread.cleanup_leftovers as string[] | undefined) ?? []).length === 0,
       },
       verdict: "PASS",
     });
 
     await session.finish({
-      title: "04 — Workspaces Persistants Unleash, Proxy UI & Kill-Switch",
-      summary: `Contrôle complet sur ${profile.label} : /api/v1/human/persistent-workspaces HTTP 200, RBAC persistentvolumeclaims actif sur Role/ai-guard-gateway-missions, proxy ${profile.wsProxyUrl} joignable en TLS strict et fail-closed sans cookie (HTTP ${proxyUnauth.status}), zéro Pod orphelin.`,
+      title: "04 — Workspaces Persistants CRB-001, Proxy ws-ai-guard & Fil Rouge AIFM→AI-Guard",
+      summary: `Contrôle complet sur ${profile.label} : /api/v1/human/persistent-workspaces HTTP 200 (0 503), fil rouge AIFM→AI-Guard corrélé par X-Request-Id (${vlogs.request_id}) dans VictoriaLogs (${JSON.stringify(vlogs.by_namespace)}, 0 secret), CRB-001 vérifié (gVisor UID ${crbCfg.workspace_run_as_user}/GID ${crbCfg.workspace_run_as_group}${profile.env === "dev" ? ", QoS Burstable + readinessProbe TCP 3000 + proxy ws-ai-guard 200 OK → pause 403" : ""}), proxy ${profile.wsProxyUrl} fail-closed sans cookie (HTTP ${proxyUnauth.status}), nettoyage 100% (0 résidu).`,
     });
   } catch (err) {
     await session.context.close().catch(() => {});
