@@ -1,23 +1,26 @@
 name: Build tag and prepare GitHub Release
 
 on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag matching Cargo and frontend (for example v0.1.0 or v0.1.0-rc.1). Leave empty when running directly on a Git tag ref.
+        description: Release tag (for example v1.0.1 or v1.0.1-rc.0). Leave empty when running directly on a Git tag ref.
         required: false
         type: string
         default: ''
-      version:
-        description: Optional release version without leading v (for example 0.1.0 or 0.1.0-rc.1). Verified against tag, Cargo.toml and front/package.json.
+      dry_run:
+        description: Dry-run mode (full build, SBOM, Docker Scout, SHA256SUMS.txt, render notes & manifest, upload artifact — NO Git tag, NO OCI re-tag, NO attestation, NO GitHub Release)
         required: false
-        type: string
-        default: ''
-      release_name:
-        description: Optional GitHub Release title (defaults to the release tag)
+        type: boolean
+        default: true
+      draft:
+        description: Keep the GitHub Release as a draft for review before publishing (ignored when dry_run=true)
         required: false
-        type: string
-        default: ''
+        type: boolean
+        default: true
       prerelease:
         description: Mark the GitHub Release as a pre-release (auto detects a -suffix such as -rc.1)
         required: false
@@ -27,13 +30,18 @@ on:
           - auto
           - 'true'
           - 'false'
-      draft:
-        description: Keep the GitHub Release as a draft for review before publishing
+      version:
+        description: Optional release version without leading v (for example 1.0.0 or 1.0.1-rc.0). Verified against tag, Cargo.toml and front/package.json.
         required: false
-        type: boolean
-        default: true
+        type: string
+        default: ''
+      release_name:
+        description: Optional GitHub Release title (defaults to the release tag)
+        required: false
+        type: string
+        default: ''
       release_notes:
-        description: Optional release notes summary of up to 8192 UTF-8 bytes, prepended above commit and CI provenance
+        description: Optional release notes summary of up to 8192 UTF-8 bytes
         required: false
         type: string
         default: ''
@@ -49,7 +57,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: release-${{ inputs.tag || inputs.version || github.ref_name }}
+  group: release-${{ inputs.tag || inputs.version || github.ref_name }}-${{ inputs.dry_run == true && 'dryrun' || 'live' }}
   cancel-in-progress: false
 
 jobs:
@@ -65,6 +73,7 @@ jobs:
       INPUT_RELEASE_NAME: ${{ inputs.release_name }}
       INPUT_PRERELEASE: ${{ inputs.prerelease }}
       INPUT_DRAFT: ${{ inputs.draft }}
+      INPUT_DRY_RUN: ${{ inputs.dry_run }}
       INPUT_RELEASE_NOTES: ${{ inputs.release_notes }}
       INPUT_PLATFORMS: ${{ inputs.platforms }}
       # Binaries built by `cargo build --bins` that are not shipped in the native archives. The
@@ -73,7 +82,9 @@ jobs:
     outputs:
       tag: ${{ steps.gate.outputs.tag }}
       version: ${{ steps.gate.outputs.version }}
+      package_version: ${{ steps.gate.outputs.package_version }}
       tag_mode: ${{ steps.gate.outputs.tag_mode }}
+      dry_run: ${{ steps.gate.outputs.dry_run }}
       sha: ${{ steps.gate.outputs.sha }}
       ci_url: ${{ steps.gate.outputs.ci_url }}
       native_binaries: ${{ steps.gate.outputs.native_binaries }}
@@ -92,6 +103,20 @@ jobs:
           set -euo pipefail
           tag_re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$'
           ver_re='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$'
+
+          event_name="${GITHUB_EVENT_NAME:-workflow_dispatch}"
+          if [[ "$event_name" == "push" ]]; then
+            is_dry_run=false
+          else
+            case "${INPUT_DRY_RUN:-}" in
+              true)     is_dry_run=true ;;
+              false|'') is_dry_run=false ;;
+              *)
+                echo "::error::Invalid dry_run flag: ${INPUT_DRY_RUN:-}"
+                exit 1
+                ;;
+            esac
+          fi
 
           if [[ -n "$INPUT_VERSION" ]]; then
             if [[ ${#INPUT_VERSION} -gt 63 || ! "$INPUT_VERSION" =~ $ver_re ]]; then
@@ -127,7 +152,11 @@ jobs:
               echo "::error::Provide tag or version when running this workflow on main"
               exit 1
             fi
-            tag_mode=create
+            if [[ "$is_dry_run" == "true" ]]; then
+              tag_mode=dry_run
+            else
+              tag_mode=create
+            fi
           else
             echo "::error::Run this workflow on main or on an existing release tag (refs/tags/vX.Y.Z)"
             exit 1
@@ -163,6 +192,9 @@ jobs:
               exit 1
               ;;
           esac
+          if [[ "$event_name" == "push" ]]; then
+            keep_draft=false
+          fi
 
           release_title="${INPUT_RELEASE_NAME:-$release_tag}"
           if [[ ${#release_title} -gt 128 ]] || [[ "$release_title" =~ [[:cntrl:]] ]]; then
@@ -201,6 +233,7 @@ jobs:
             printf 'tag=%s\n' "$release_tag"
             printf 'version=%s\n' "$release_version"
             printf 'tag_mode=%s\n' "$tag_mode"
+            printf 'dry_run=%s\n' "$is_dry_run"
             printf 'prerelease=%s\n' "$is_prerelease"
             printf 'keep_draft=%s\n' "$keep_draft"
             printf 'release_title=%s\n' "$release_title"
@@ -219,6 +252,7 @@ jobs:
           RELEASE_TAG: ${{ steps.select.outputs.tag }}
           RELEASE_VERSION: ${{ steps.select.outputs.version }}
           TAG_MODE: ${{ steps.select.outputs.tag_mode }}
+          DRY_RUN: ${{ steps.select.outputs.dry_run }}
           IS_PRERELEASE: ${{ steps.select.outputs.prerelease }}
           KEEP_DRAFT: ${{ steps.select.outputs.keep_draft }}
           RELEASE_TITLE: ${{ steps.select.outputs.release_title }}
@@ -255,9 +289,16 @@ jobs:
             echo "::error::The CI run must report its GitHub Actions URL"
             exit 1
           fi
-          version="$RELEASE_VERSION"
           metadata=$(cargo metadata --locked --offline --no-deps --format-version 1)
-          jq -e --arg version "$version" '.packages[] | select(.name == "agentsandbox") | .version == $version' <<< "$metadata" >/dev/null
+          pkg_version=$(jq -er '.packages[] | select(.name == "agentsandbox") | .version | strings' <<< "$metadata")
+          jq -e --arg version "$pkg_version" '.version == $version' front/package.json >/dev/null
+          jq -e --arg version "$pkg_version" '.version == $version and .packages[""].version == $version' front/package-lock.json >/dev/null
+          if [[ "$DRY_RUN" != "true" ]]; then
+            if [[ "$pkg_version" != "$RELEASE_VERSION" ]]; then
+              echo "::error::Declared package version ($pkg_version) in Cargo.toml and front/package.json must match release version ($RELEASE_VERSION)"
+              exit 1
+            fi
+          fi
           native_binaries=$(jq -er --arg excluded "$EXCLUDED_BINARIES" '
             [.packages[] | select(.name == "agentsandbox")] | select(length == 1)
             | [.[0].targets[] | select(.kind | index("bin")) | .name] | sort
@@ -266,8 +307,6 @@ jobs:
                 all(.[]; type == "string" and test("\\A[A-Za-z0-9_.-]+\\z") and . != "." and . != "..")
               then join(" ") else error("Invalid agentsandbox binary targets") end
           ' <<< "$metadata")
-          jq -e --arg version "$version" '.version == $version' front/package.json >/dev/null
-          jq -e --arg version "$version" '.version == $version and .packages[""].version == $version' front/package-lock.json >/dev/null
           if ! license_sum=$(git show --no-textconv "$GITHUB_SHA:LICENSE" | shasum -a 256) ||
             [[ ! ${license_sum%% *} =~ ^[0-9a-f]{64}$ ]]; then
             echo "::error::Cannot hash LICENSE from the selected commit"
@@ -281,7 +320,9 @@ jobs:
           {
             printf 'tag=%s\n' "$RELEASE_TAG"
             printf 'version=%s\n' "$RELEASE_VERSION"
+            printf 'package_version=%s\n' "$pkg_version"
             printf 'tag_mode=%s\n' "$TAG_MODE"
+            printf 'dry_run=%s\n' "$DRY_RUN"
             printf 'sha=%s\n' "$GITHUB_SHA"
             printf 'ci_url=%s\n' "$ci_url"
             printf 'native_binaries=%s\n' "$native_binaries"
@@ -304,6 +345,7 @@ jobs:
       contents: read
     env:
       RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+      PACKAGE_VERSION: ${{ needs.verify.outputs.package_version }}
       RELEASE_SHA: ${{ needs.verify.outputs.sha }}
       AI_GUARD_BUILD_REVISION: ${{ needs.verify.outputs.sha }}
       CARGO_BUILD_JOBS: '2'
@@ -318,7 +360,7 @@ jobs:
           set -euo pipefail
           umask 077
           test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
-          export AI_GUARD_VERSION="${RELEASE_TAG#v}"
+          export AI_GUARD_VERSION="$PACKAGE_VERSION"
           cargo fetch --locked
           cargo build --release --locked --offline --bin agentsandbox
           cli="$PWD/target/release/agentsandbox"
@@ -336,7 +378,7 @@ jobs:
           for file in release-manifest.json sbom.cdx.json SHA256SUMS; do
             install -m 0644 "$RUNNER_TEMP/private/parent/manifest/$file" "$package/manifest/$file"
           done
-          jq -e --arg version "${RELEASE_TAG#v}" '
+          jq -e --arg version "$PACKAGE_VERSION" '
             .bomFormat == "CycloneDX" and .specVersion == "1.6" and .metadata.component.version == $version
           ' "$package/manifest/sbom.cdx.json" >/dev/null
           install -m 0644 LICENSE "$package/"
@@ -351,8 +393,14 @@ jobs:
             test -s "$file"
             shasum -a 256 "$file" > "$file.sha256"
           done
-      - name: Check release notices and third-party licences
-        run: cargo run --quiet --locked --offline --example third_party_notices -- check --for-release --project-notice "$RUNNER_TEMP/private/project-NOTICE" --allowed .github/third-party-license-expressions.txt
+      - name: Check release notices and generate third-party licences inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --quiet --locked --offline --example third_party_notices -- check --for-release --project-notice "$RUNNER_TEMP/private/project-NOTICE" --allowed .github/third-party-license-expressions.txt
+          install -d "$RUNNER_TEMP/ovpt-notices"
+          cargo run --quiet --locked --offline --example third_party_notices -- notices --for-release --allowed .github/third-party-license-expressions.txt --output "$RUNNER_TEMP/ovpt-notices/third-party-licenses-rust.txt"
+          test -s "$RUNNER_TEMP/ovpt-notices/third-party-licenses-rust.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-metadata
@@ -360,7 +408,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
-
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ovpt-rust-notices
+          path: ${{ runner.temp }}/ovpt-notices/third-party-licenses-rust.txt
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archive-verifier
@@ -387,8 +441,15 @@ jobs:
           RELEASE_TAG: ${{ needs.verify.outputs.tag }}
           RELEASE_SHA: ${{ needs.verify.outputs.sha }}
           TAG_MODE: ${{ needs.verify.outputs.tag_mode }}
+          DRY_RUN: ${{ needs.verify.outputs.dry_run }}
         run: |
           set -euo pipefail
+          if [[ "$DRY_RUN" == "true" ]]; then
+            echo "Dry-run mode enabled: zero Git tag created or mutated for $RELEASE_TAG at $RELEASE_SHA"
+            printf 'object_sha=%s\nobject_type=commit\n' "$RELEASE_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           tag_ref="refs/tags/$RELEASE_TAG"
           marker="ai-guard-release-tag: $RELEASE_TAG $RELEASE_SHA $GITHUB_RUN_ID"
           endpoint="repos/$GITHUB_REPOSITORY/git"
@@ -462,7 +523,7 @@ jobs:
   build:
     needs: [verify, tag]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
     strategy:
@@ -470,8 +531,10 @@ jobs:
       matrix: ${{ fromJSON(needs.verify.outputs.build_matrix) }}
     env:
       RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+      PACKAGE_VERSION: ${{ needs.verify.outputs.package_version }}
       RELEASE_SHA: ${{ needs.verify.outputs.sha }}
       RELEASE_TAG_OBJECT: ${{ needs.tag.outputs.object_sha }}
+      DRY_RUN: ${{ needs.verify.outputs.dry_run }}
       RUST_TARGET: ${{ matrix.target }}
       NATIVE_BINARIES: ${{ needs.verify.outputs.native_binaries }}
       AI_GUARD_BUILD_REVISION: ${{ needs.verify.outputs.sha }}
@@ -479,16 +542,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ needs.verify.outputs.tag }}
+          ref: ${{ needs.verify.outputs.dry_run == 'true' && needs.verify.outputs.sha || format('refs/tags/{0}', needs.verify.outputs.tag) }}
           persist-credentials: false
       - name: Build and package native binaries
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse "refs/tags/$RELEASE_TAG")" = "$RELEASE_TAG_OBJECT"
+          if [[ "$DRY_RUN" != "true" ]]; then
+            test "$(git rev-parse "refs/tags/$RELEASE_TAG")" = "$RELEASE_TAG_OBJECT"
+          fi
           test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
           test "$(rustc -vV | sed -n 's/^host: //p')" = "$RUST_TARGET"
-          export AI_GUARD_VERSION="${RELEASE_TAG#v}"
+          export AI_GUARD_VERSION="$PACKAGE_VERSION"
           cargo fetch --locked --target "$RUST_TARGET"
           cargo build --release --locked --offline --bins --target "$RUST_TARGET"
 
@@ -512,12 +577,12 @@ jobs:
           done
           "$package/bin/agentsandbox" --help >/dev/null
           if ! "$package/bin/agentsandbox" version --json |
-            jq -es --arg version "${RELEASE_TAG#v}" --arg revision "$RELEASE_SHA" '
+            jq -es --arg version "$PACKAGE_VERSION" --arg revision "$RELEASE_SHA" '
               length == 1 and (.[0] |
                 .schema_version == 1 and .product == "ai-guard" and .component == "agentsandbox" and
                 .version == $version and .build.revision == $revision)
             ' >/dev/null; then
-            echo "::error::Packaged CLI identity does not match the release tag and commit"
+            echo "::error::Packaged CLI identity does not match the release version and commit"
             exit 1
           fi
           COPYFILE_DISABLE=1 tar -C "$RUNNER_TEMP/package" -czf "$assets/$name.tar.gz" "$name"
@@ -535,7 +600,7 @@ jobs:
         working-directory: front
         run: |
           set -euo pipefail
-          export AI_GUARD_VERSION="${RELEASE_TAG#v}"
+          export AI_GUARD_VERSION="$PACKAGE_VERSION"
           npm ci --no-audit --no-fund
           npm run build
           test -s dist/index.html
@@ -652,43 +717,55 @@ jobs:
   draft:
     needs: [verify, tag, metadata, build, archive_checks]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     permissions:
       contents: write
+      packages: write
+      id-token: write
+      attestations: write
     env:
       RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+      PACKAGE_VERSION: ${{ needs.verify.outputs.package_version }}
       RELEASE_SHA: ${{ needs.verify.outputs.sha }}
       RELEASE_TAG_OBJECT: ${{ needs.tag.outputs.object_sha }}
       RELEASE_TAG_TYPE: ${{ needs.tag.outputs.object_type }}
       RELEASE_TITLE: ${{ needs.verify.outputs.release_title }}
       IS_PRERELEASE: ${{ needs.verify.outputs.prerelease }}
       KEEP_DRAFT: ${{ needs.verify.outputs.keep_draft }}
+      DRY_RUN: ${{ needs.verify.outputs.dry_run }}
       RELEASE_NOTES: ${{ inputs.release_notes }}
       NATIVE_TARGETS: ${{ needs.verify.outputs.native_targets }}
       CI_URL: ${{ needs.verify.outputs.ci_url }}
       VERIFIED_ASSETS_SHA256: ${{ needs.archive_checks.outputs.assets_sha256 }}
       LICENSE_SHA256: ${{ needs.verify.outputs.license_sha256 }}
       NOTICE_SHA256: ${{ needs.verify.outputs.notice_sha256 }}
+      RENDER_SCRIPT_SHA256: 8f35109f302dd1dd666bfbeb214cec5fea4026392ae60f7fa8e543e8a65f8031
     steps:
+      - name: Check out repository with full Git history for ovpt.release.v1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           path: ${{ runner.temp }}/release-download
           merge-multiple: true
-      - name: Verify assets and prepare the GitHub Release
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ovpt-rust-notices
+          path: ${{ runner.temp }}/ovpt-notices
+
+      - name: Verify native/frontend/metadata archives and build binaries.json
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          verify_tag() {
-            local ref
-            ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG")
-            jq -e --arg ref "refs/tags/$RELEASE_TAG" --arg type "$RELEASE_TAG_TYPE" --arg object "$RELEASE_TAG_OBJECT" '
-              .ref == $ref and .object.type == $type and .object.sha == $object
-            ' <<< "$ref" >/dev/null
-          }
-
+          install -d "$RUNNER_TEMP/ovpt-work" "$RUNNER_TEMP/ovpt-sec" "$RUNNER_TEMP/ovpt-assets" "$RUNNER_TEMP/tools"
           cd "$RUNNER_TEMP/release-download"
           read -r -a native_targets <<< "$NATIVE_TARGETS"
           test "${#native_targets[@]}" -gt 0
@@ -746,14 +823,883 @@ jobs:
             echo "::error::The standalone SBOM differs from the SBOM inside the metadata archive"
             exit 1
           fi
-          if ! jq -e --arg version "${RELEASE_TAG#v}" '
+          if ! jq -e --arg version "$PACKAGE_VERSION" '
             .bomFormat == "CycloneDX" and .specVersion == "1.6" and
             (.components | type == "array" and length > 0) and .metadata.component.version == $version
           ' "$sbom" >/dev/null; then
             echo "::error::The SBOM is not a nonempty CycloneDX 1.6 document for the release version"
             exit 1
           fi
+
+          # Record verified native + frontend archives into ovpt.release.v1 binaries.json.
+          bin_entries=()
+          for target in "${native_targets[@]}" frontend; do
+            file="ai-guard-$RELEASE_TAG-$target.tar.gz"
+            case "$target" in
+              x86_64-unknown-linux-gnu)  platform="linux/amd64" ;;
+              aarch64-unknown-linux-gnu) platform="linux/arm64" ;;
+              aarch64-apple-darwin)      platform="darwin/arm64" ;;
+              x86_64-apple-darwin)       platform="darwin/amd64" ;;
+              frontend)                  platform="web/static" ;;
+              *)
+                echo "::error::Unexpected archive target for binaries.json: $target"
+                exit 1
+                ;;
+            esac
+            checksum=$(shasum -a 256 "$file")
+            size=$(wc -c < "$file")
+            bin_entries+=("$(jq -cn \
+              --arg name "$file" \
+              --arg platform "$platform" \
+              --arg sha256 "${checksum%% *}" \
+              --argjson size_bytes "$size" \
+              '{name: $name, platform: $platform, size_bytes: $size_bytes, sha256: $sha256}')")
+          done
+          printf '%s\n' "${bin_entries[@]}" | jq -s '.' > "$RUNNER_TEMP/ovpt-work/binaries.json"
+          jq -e 'type == "array" and length >= 3' "$RUNNER_TEMP/ovpt-work/binaries.json" >/dev/null
+
+          # Copy verified baseline assets into the clean ovpt staging directory.
+          for file in "${archives[@]}" "$sbom" SHA256SUMS; do
+            install -m 0644 "$file" "$RUNNER_TEMP/ovpt-assets/$file"
+          done
+
+      - name: Allocate private Docker config and validate OCI credentials
+        id: oci_meta
+        shell: bash
+        env:
+          DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKER_SCOUT_HUB_USER: ${{ secrets.DOCKER_SCOUT_HUB_USER }}
+          DOCKER_SCOUT_HUB_PASSWORD: ${{ secrets.DOCKER_SCOUT_HUB_PASSWORD }}
+        run: |
+          set -euo pipefail
+          docker_config=$(mktemp -d "${RUNNER_TEMP:?}/docker.XXXXXX")
+          chmod 0700 "$docker_config"
+          if [[ -d "${HOME}/.docker/cli-plugins" ]]; then
+            ln -s "${HOME}/.docker/cli-plugins" "$docker_config/cli-plugins"
+          fi
+          printf 'DOCKER_CONFIG=%s\n' "$docker_config" >> "$GITHUB_ENV"
+
+          dh_ns="${DOCKERHUB_NAMESPACE:-dolicorp}"
+          if [[ ! "$dh_ns" =~ ^[a-z0-9][a-z0-9._-]{0,62}$ ]]; then
+            echo "::error::Invalid DOCKERHUB_NAMESPACE: $dh_ns"
+            exit 1
+          fi
+          if [[ -n "$DOCKERHUB_USERNAME" && -z "$DOCKERHUB_TOKEN" ]] || [[ -z "$DOCKERHUB_USERNAME" && -n "$DOCKERHUB_TOKEN" ]]; then
+            echo "::error::DOCKERHUB_USERNAME and DOCKERHUB_TOKEN must either both be set or both be unset"
+            exit 1
+          fi
+          dockerhub_enabled=false
+          if [[ -n "$DOCKERHUB_USERNAME" && -n "$DOCKERHUB_TOKEN" ]]; then
+            if [[ "$DOCKERHUB_TOKEN" == dckr_oat_* && "$DOCKERHUB_USERNAME" != "$dh_ns" ]]; then
+              echo "::error::DOCKERHUB_TOKEN is a Docker OAT; DOCKERHUB_USERNAME must equal ${dh_ns}"
+              exit 1
+            fi
+            dockerhub_enabled=true
+          fi
+          if [[ -n "$DOCKER_SCOUT_HUB_USER" && -z "$DOCKER_SCOUT_HUB_PASSWORD" ]] || [[ -z "$DOCKER_SCOUT_HUB_USER" && -n "$DOCKER_SCOUT_HUB_PASSWORD" ]]; then
+            echo "::error::DOCKER_SCOUT_HUB_USER and DOCKER_SCOUT_HUB_PASSWORD must either both be set or both be unset"
+            exit 1
+          fi
+          if [[ -n "$DOCKER_SCOUT_HUB_USER" && "$DOCKER_SCOUT_HUB_PASSWORD" == dckr_oat_* && "$DOCKER_SCOUT_HUB_USER" != "$dh_ns" ]]; then
+            echo "::error::DOCKER_SCOUT_HUB_PASSWORD is a Docker OAT; DOCKER_SCOUT_HUB_USER must equal ${dh_ns}"
+            exit 1
+          fi
+
+          repo_lc=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          {
+            printf 'dockerhub_enabled=%s\n' "$dockerhub_enabled"
+            printf 'dockerhub_repo=docker.io/%s/ai-guard-control\n' "$dh_ns"
+            printf 'ghcr_repo=ghcr.io/%s-control\n' "$repo_lc"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve OCI digests without rebuild (read-only pre-gate)
+        id: oci_resolve
+        shell: bash
+        env:
+          GHCR_REPO: ${{ steps.oci_meta.outputs.ghcr_repo }}
+          DOCKERHUB_REPO: ${{ steps.oci_meta.outputs.dockerhub_repo }}
+        run: |
+          set -euo pipefail
+          inspect_digest() {
+            local ref=$1
+            local err_file
+            err_file=$(mktemp "$RUNNER_TEMP/oci-inspect.XXXXXX")
+            set +e
+            local out
+            out=$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}' 2>"$err_file")
+            local rc=$?
+            set -e
+            if [[ "$rc" -eq 0 && "$out" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              rm -f "$err_file"
+              printf '%s\n' "$out"
+              return 0
+            fi
+            if grep -Eiq 'not found|manifest unknown|NAME_UNKNOWN|404' "$err_file"; then
+              rm -f "$err_file"
+              return 2
+            fi
+            echo "::error::OCI registry inspect failed closed for $ref (rc=$rc):" >&2
+            cat "$err_file" >&2
+            rm -f "$err_file"
+            return 1
+          }
+
+          verify_revision_label() {
+            local ref=$1
+            local expected_sha=$2
+            local rev
+            rev=$(docker buildx imagetools inspect "$ref" --format '{{json .Provenance}}' | jq -r '
+              (if type == "object" and has("linux/amd64") then .["linux/amd64"] else . end)
+              | (if type == "object" and has("SLSA") then .SLSA else . end) as $p
+              | ($p.metadata["https://mobyproject.org/buildkit@v1#metadata"].vcs.revision
+                  // $p.buildDefinition.externalParameters.request.root.request.args["vcs:revision"]
+                  // $p.buildDefinition.internalParameters.github_workflow_sha
+                  // "")
+            ')
+            [[ "$rev" == "$expected_sha" ]]
+          }
+
+          short_sha="${RELEASE_SHA:0:12}"
+          resolved_digest=""
+          resolved_source_tag=""
+          resolved_commit=""
+
+          # 1. Try exact commit immutable tag sha-<short12> on GHCR first.
+          if ghcr_d=$(inspect_digest "${GHCR_REPO}:sha-${short_sha}"); then
+            resolved_digest="$ghcr_d"
+            resolved_source_tag="sha-${short_sha}"
+            resolved_commit="$RELEASE_SHA"
+          else
+            rc=$?
+            if [[ "$rc" -ne 2 ]]; then
+              exit 1
+            fi
+          fi
+
+          # 2. In live mode, also accept an already-published :<RELEASE_TAG> if its attested revision equals RELEASE_SHA.
+          if [[ -z "$resolved_digest" && "$DRY_RUN" != "true" ]]; then
+            if ghcr_t=$(inspect_digest "${GHCR_REPO}:${RELEASE_TAG}"); then
+              if verify_revision_label "${GHCR_REPO}@${ghcr_t}" "$RELEASE_SHA"; then
+                resolved_digest="$ghcr_t"
+                resolved_source_tag="$RELEASE_TAG"
+                resolved_commit="$RELEASE_SHA"
+              else
+                echo "::error::Existing GHCR tag ${GHCR_REPO}:${RELEASE_TAG} (${ghcr_t}) does not match commit ${RELEASE_SHA}"
+                exit 1
+              fi
+            else
+              rc=$?
+              if [[ "$rc" -ne 2 ]]; then
+                exit 1
+              fi
+            fi
+          fi
+
+          # 3. In dry_run=true ONLY, if publish-oci-control.yaml did not rebuild for RELEASE_SHA
+          #    (e.g. only .github/**, tests/** or docs changed), resolve the latest ancestor commit
+          #    touching publish-oci-control.yaml build paths. Live tagged releases stay strict on RELEASE_SHA.
+          if [[ -z "$resolved_digest" && "$DRY_RUN" == "true" ]]; then
+            mapfile -t candidate_commits < <(
+              git log --first-parent -n 10 --format=%H "$RELEASE_SHA" -- \
+                images/control.Dockerfile .dockerignore Cargo.toml Cargo.lock rust-toolchain.toml \
+                src/ crates/ schema/ front/ policies/ LICENSE NOTICE .github/workflows/publish-oci-control.yaml
+            )
+            for cand_sha in "${candidate_commits[@]}"; do
+              cand_short="${cand_sha:0:12}"
+              if cand_d=$(inspect_digest "${GHCR_REPO}:sha-${cand_short}"); then
+                resolved_digest="$cand_d"
+                resolved_source_tag="sha-${cand_short}"
+                resolved_commit="$cand_sha"
+                echo "Dry-run OCI resolution: using latest build-path ancestor ${cand_short} (${resolved_digest})"
+                break
+              else
+                rc=$?
+                if [[ "$rc" -ne 2 ]]; then
+                  exit 1
+                fi
+              fi
+            done
+          fi
+
+          if [[ -z "$resolved_digest" ]]; then
+            echo "::error::No published GHCR OCI digest found for commit ${RELEASE_SHA} (run publish-oci-control.yaml first)"
+            exit 1
+          fi
+
+          # Verify Docker Hub serves the exact same OCI index digest (fail closed on mismatch).
+          dh_digest=""
+          if dh_d=$(inspect_digest "${DOCKERHUB_REPO}:${resolved_source_tag}"); then
+            dh_digest="$dh_d"
+          else
+            rc=$?
+            if [[ "$rc" -ne 2 ]]; then
+              exit 1
+            fi
+          fi
+          if [[ "$dh_digest" != "$resolved_digest" ]]; then
+            echo "::error::Docker Hub digest (${dh_digest:-missing}) for ${DOCKERHUB_REPO}:${resolved_source_tag} does not match GHCR (${resolved_digest})"
+            exit 1
+          fi
+
+          jq -n \
+            --arg digest "$resolved_digest" \
+            --arg source_tag "$resolved_source_tag" \
+            --arg source_commit "$resolved_commit" \
+            '{
+              "ai-guard-control-dockerhub": {
+                digest: $digest,
+                platforms: ["linux/amd64"],
+                source_tag: $source_tag,
+                source_commit: $source_commit
+              },
+              "ai-guard-control-ghcr": {
+                digest: $digest,
+                platforms: ["linux/amd64"],
+                source_tag: $source_tag,
+                source_commit: $source_commit
+              }
+            }' > "$RUNNER_TEMP/ovpt-work/images-digests.json"
+
+          {
+            printf 'digest=%s\n' "$resolved_digest"
+            printf 'source_tag=%s\n' "$resolved_source_tag"
+            printf 'source_commit=%s\n' "$resolved_commit"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Docker Scout CVE scan (SARIF + JSON) and fail-closed 0C/0H fixable gate
+        shell: bash
+        env:
+          OCI_DIGEST: ${{ steps.oci_resolve.outputs.digest }}
+          DOCKERHUB_REPO: ${{ steps.oci_meta.outputs.dockerhub_repo }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          DOCKER_SCOUT_HUB_USER: ${{ secrets.DOCKER_SCOUT_HUB_USER }}
+          DOCKER_SCOUT_HUB_PASSWORD: ${{ secrets.DOCKER_SCOUT_HUB_PASSWORD }}
+          SCOUT_CLI_VERSION: v1.30.0
+          SCOUT_CLI_SHA256: bd8d24896d2aa0f9e01d25830ac53cfd416a3254f8fbfce2cb10bcd7a1afe152
+        run: |
+          set -euo pipefail
+          scout_user="${DOCKER_SCOUT_HUB_USER:-$DOCKERHUB_USERNAME}"
+          scout_token="${DOCKER_SCOUT_HUB_PASSWORD:-$DOCKERHUB_TOKEN}"
+          if [[ -z "$scout_user" || -z "$scout_token" ]]; then
+            echo "::error::Docker Scout credentials (DOCKER_SCOUT_HUB_USER/PASSWORD or DOCKERHUB_USERNAME/TOKEN) are required for ovpt.release.v1 fail-closed gate"
+            exit 1
+          fi
+
+          archive="$RUNNER_TEMP/docker-scout_${SCOUT_CLI_VERSION#v}_linux_amd64.tar.gz"
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "https://github.com/docker/scout-cli/releases/download/${SCOUT_CLI_VERSION}/docker-scout_${SCOUT_CLI_VERSION#v}_linux_amd64.tar.gz" \
+            -o "$archive"
+          printf '%s  %s\n' "$SCOUT_CLI_SHA256" "$archive" | sha256sum -c -
+          mkdir -p -m 0700 "$RUNNER_TEMP/scout-cli-plugins"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/scout-cli-plugins" docker-scout
+          chmod 0755 "$RUNNER_TEMP/scout-cli-plugins/docker-scout"
+          rm -f "$archive"
+
+          scout_cfg=$(mktemp -d "$RUNNER_TEMP/docker-scout-cfg.XXXXXX")
+          chmod 0700 "$scout_cfg"
+          trap 'rm -rf "$scout_cfg"' EXIT
+          ln -s "$RUNNER_TEMP/scout-cli-plugins" "$scout_cfg/cli-plugins"
+          export TMPDIR="$RUNNER_TEMP/docker-scout-tmp"
+          export DOCKER_SCOUT_CACHE_DIR="$RUNNER_TEMP/docker-scout-cache"
+          mkdir -p -m 0700 "$TMPDIR" "$DOCKER_SCOUT_CACHE_DIR"
+
+          target_ref="registry://${DOCKERHUB_REPO}@${OCI_DIGEST}"
+          full_sarif="$RUNNER_TEMP/ovpt-sec/docker-scout-ai-guard-control.sarif.json"
+          gate_sarif="$RUNNER_TEMP/ovpt-sec/docker-scout-ai-guard-control-gate.sarif.json"
+          norm_json="$RUNNER_TEMP/ovpt-sec/docker-scout-ai-guard-control.json"
+
+          DOCKER_CONFIG="$scout_cfg" docker scout version
+          DOCKER_CONFIG="$scout_cfg" \
+            DOCKER_SCOUT_HUB_USER="$scout_user" \
+            DOCKER_SCOUT_HUB_PASSWORD="$scout_token" \
+            docker scout cves \
+              --platform linux/amd64 \
+              --format sarif \
+              --output "$full_sarif" \
+              "$target_ref"
+
+          set +e
+          DOCKER_CONFIG="$scout_cfg" \
+            DOCKER_SCOUT_HUB_USER="$scout_user" \
+            DOCKER_SCOUT_HUB_PASSWORD="$scout_token" \
+            docker scout cves \
+              --platform linux/amd64 \
+              --only-severity critical,high \
+              --only-fixed \
+              --exit-code \
+              --format sarif \
+              --output "$gate_sarif" \
+              "$target_ref"
+          scout_gate_rc=$?
+          set -e
+
+          python3 - "$full_sarif" "$gate_sarif" "$norm_json" "$RUNNER_TEMP/ovpt-work/scout-summary.json" "$scout_gate_rc" "$OCI_DIGEST" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          full_path, gate_path, norm_path, summary_path, gate_rc_str, digest = sys.argv[1:7]
+          gate_rc = int(gate_rc_str)
+
+          def parse_sarif(path: str) -> tuple[list[dict], dict[str, int]]:
+              data = json.loads(Path(path).read_text(encoding="utf-8"))
+              runs = data.get("runs") or []
+              if not runs:
+                  return [], {
+                      "critical_fixed": 0,
+                      "critical_unfixed": 0,
+                      "high_fixable": 0,
+                      "high_unfixed": 0,
+                      "medium": 0,
+                      "low": 0,
+                      "unspecified": 0,
+                  }
+              run = runs[0]
+              rules = {
+                  r.get("id", ""): r.get("properties", {})
+                  for r in run.get("tool", {}).get("driver", {}).get("rules", [])
+              }
+              counts = {
+                  "critical_fixed": 0,
+                  "critical_unfixed": 0,
+                  "high_fixable": 0,
+                  "high_unfixed": 0,
+                  "medium": 0,
+                  "low": 0,
+                  "unspecified": 0,
+              }
+              findings = []
+              for res in run.get("results", []):
+                  rid = str(res.get("ruleId", "")).strip()
+                  if str(res.get("kind", "")).lower() == "pass" or rid.lower() in ("no-vulnerabilities", "none", "no-findings"):
+                      continue
+                  props = rules.get(rid, {})
+                  sev = str(props.get("cvssV3_severity") or res.get("properties", {}).get("severity") or "UNSPECIFIED").upper()
+                  fv_raw = str(props.get("fixed_version", "")).strip()
+                  fixed = bool(fv_raw) and fv_raw.lower() not in ("not fixed", "none", "unfixed", "n/a")
+                  if sev == "CRITICAL":
+                      counts["critical_fixed" if fixed else "critical_unfixed"] += 1
+                  elif sev == "HIGH":
+                      counts["high_fixable" if fixed else "high_unfixed"] += 1
+                  elif sev == "MEDIUM":
+                      counts["medium"] += 1
+                  elif sev == "LOW":
+                      counts["low"] += 1
+                  else:
+                      counts["unspecified"] += 1
+                  findings.append({
+                      "id": rid,
+                      "severity": sev,
+                      "fixed": fixed,
+                      "fixed_version": fv_raw or "not fixed",
+                      "purls": props.get("purls", []),
+                  })
+              return findings, counts
+
+          full_findings, full_counts = parse_sarif(full_path)
+          gate_findings, gate_counts = parse_sarif(gate_path)
+
+          crit_fixable = max(full_counts["critical_fixed"], gate_counts["critical_fixed"])
+          high_fixable = max(full_counts["high_fixable"], gate_counts["high_fixable"])
+          gate_ok = gate_rc == 0 and crit_fixable == 0 and high_fixable == 0 and len(gate_findings) == 0
+          gate_status = "PASS" if gate_ok else "FAIL"
+
+          normalized = {
+              "scanner": "docker-scout",
+              "digest": digest,
+              "platform": "linux/amd64",
+              "gate_policy": "0 Critical fixable / 0 High fixable",
+              "gate_exit_code": gate_rc,
+              "gate": gate_status,
+              "counts": {
+                  "critical_fixable": crit_fixable,
+                  "critical_unfixed": full_counts["critical_unfixed"],
+                  "high_fixable": high_fixable,
+                  "high_unfixed": full_counts["high_unfixed"],
+                  "medium": full_counts["medium"],
+                  "low": full_counts["low"],
+                  "unspecified": full_counts["unspecified"],
+              },
+              "findings": full_findings,
+          }
+          Path(norm_path).write_text(json.dumps(normalized, indent=2) + "\n", encoding="utf-8")
+
+          svc_entry = {
+              "critical": crit_fixable,
+              "critical_unfixed": full_counts["critical_unfixed"],
+              "high_fixable": high_fixable,
+              "high_unfixed": full_counts["high_unfixed"],
+              "medium": full_counts["medium"],
+              "gate": gate_status,
+          }
+          summary = {
+              "ai-guard-control-dockerhub": svc_entry,
+              "ai-guard-control-ghcr": svc_entry,
+          }
+          Path(summary_path).write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+          PY
+
+          install -m 0644 "$RUNNER_TEMP/ovpt-work/scout-summary.json" "$RUNNER_TEMP/ovpt-sec/scout-summary.json"
+          if [[ "$scout_gate_rc" -ne 0 ]] || ! jq -e 'all(.[]; .gate == "PASS" and .critical == 0 and .high_fixable == 0)' "$RUNNER_TEMP/ovpt-work/scout-summary.json" >/dev/null; then
+            echo "::error::Docker Scout fail-closed gate FAILED (Critical fixable > 0 or High fixable > 0 or exit code $scout_gate_rc)"
+            cat "$RUNNER_TEMP/ovpt-work/scout-summary.json"
+            exit 1
+          fi
+
+      - name: Generate CycloneDX 1.5 SBOMs for source and OCI images
+        shell: bash
+        env:
+          OCI_DIGEST: ${{ steps.oci_resolve.outputs.digest }}
+          DOCKERHUB_REPO: ${{ steps.oci_meta.outputs.dockerhub_repo }}
+          SYFT_VERSION: v1.58.0
+          SYFT_SHA256: 8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/syft_${SYFT_VERSION#v}_linux_amd64.tar.gz"
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "https://github.com/anchore/syft/releases/download/${SYFT_VERSION}/syft_${SYFT_VERSION#v}_linux_amd64.tar.gz" \
+            -o "$archive"
+          printf '%s  %s\n' "$SYFT_SHA256" "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP/tools" syft
+          chmod 0755 "$RUNNER_TEMP/tools/syft"
+          rm -f "$archive"
+
+          source_sbom="$RUNNER_TEMP/ovpt-assets/sbom-source-$RELEASE_TAG.cdx.json"
+          "$RUNNER_TEMP/tools/syft" scan "dir:." \
+            --source-name "ai-guard" \
+            --source-version "$RELEASE_VERSION" \
+            -o "cyclonedx-json@1.5=$source_sbom"
+          jq -e '.bomFormat == "CycloneDX" and .specVersion == "1.5" and (.components | type == "array" and length > 0)' "$source_sbom" >/dev/null
+
+          img_sbom_dir="$RUNNER_TEMP/ovpt-work/sbom-images"
+          install -d "$img_sbom_dir"
+          "$RUNNER_TEMP/tools/syft" scan "registry:${DOCKERHUB_REPO}@${OCI_DIGEST}" \
+            --platform linux/amd64 \
+            -o "cyclonedx-json@1.5=$img_sbom_dir/ai-guard-control-dockerhub.cdx.json"
+          jq -e '.bomFormat == "CycloneDX" and .specVersion == "1.5" and (.components | type == "array" and length > 0)' \
+            "$img_sbom_dir/ai-guard-control-dockerhub.cdx.json" >/dev/null
+          # GHCR and Docker Hub are digest-identical verified copies of the exact same OCI index.
+          install -m 0644 "$img_sbom_dir/ai-guard-control-dockerhub.cdx.json" "$img_sbom_dir/ai-guard-control-ghcr.cdx.json"
+          COPYFILE_DISABLE=1 tar -C "$img_sbom_dir" -czf "$RUNNER_TEMP/ovpt-assets/sbom-images-$RELEASE_TAG.tar.gz" \
+            ai-guard-control-dockerhub.cdx.json ai-guard-control-ghcr.cdx.json
+          tar -tzf "$RUNNER_TEMP/ovpt-assets/sbom-images-$RELEASE_TAG.tar.gz" >/dev/null
+
+      - name: Setup Node for frontend dependency audit
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.22.2'
+          package-manager-cache: false
+
+      - name: Audit dependencies (cargo-deny + npm) and package licences and security reports
+        shell: bash
+        env:
+          CARGO_DENY_VERSION: 0.22.3
+          CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+        run: |
+          set -euo pipefail
+          cd_archive="$RUNNER_TEMP/cargo-deny-${CARGO_DENY_VERSION}.tar.gz"
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+            -o "$cd_archive"
+          printf '%s  %s\n' "$CARGO_DENY_SHA256" "$cd_archive" | sha256sum -c -
+          tar -xzf "$cd_archive" --strip-components=1 -C "$RUNNER_TEMP/tools" \
+            "cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny"
+          chmod 0755 "$RUNNER_TEMP/tools/cargo-deny"
+          rm -f "$cd_archive"
+
+          cargo fetch --locked
+          set +e
+          "$RUNNER_TEMP/tools/cargo-deny" --format json check > "$RUNNER_TEMP/ovpt-sec/cargo-deny.jsonl" 2>&1
+          cargo_deny_rc=$?
+          set -e
+
+          set +e
+          (cd front && npm audit --omit=dev --json > "$RUNNER_TEMP/ovpt-sec/npm-audit-prod.json")
+          npm_prod_rc=$?
+          (cd front && npm audit --json > "$RUNNER_TEMP/ovpt-sec/npm-audit-full.json")
+          set -e
+
+          python3 - \
+            "$RUNNER_TEMP/ovpt-sec/cargo-deny.jsonl" \
+            "$cargo_deny_rc" \
+            "$RUNNER_TEMP/ovpt-sec/npm-audit-prod.json" \
+            "$npm_prod_rc" \
+            "$RUNNER_TEMP/ovpt-work/deps-audit.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          cd_path, cd_rc_s, npm_path, npm_rc_s, out_path = sys.argv[1:6]
+          cd_rc = int(cd_rc_s)
+          npm_rc = int(npm_rc_s)
+
+          cd_summary = None
+          for line in Path(cd_path).read_text(encoding="utf-8", errors="replace").splitlines():
+              line = line.strip()
+              if not line.startswith("{"):
+                  continue
+              try:
+                  obj = json.loads(line)
+              except json.JSONDecodeError:
+                  continue
+              if obj.get("type") == "summary":
+                  cd_summary = obj.get("fields", {})
+
+          if cd_summary is None:
+              raise SystemExit("cargo-deny JSON output missing summary record (fail-closed)")
+
+          cd_adv_err = int(cd_summary.get("advisories", {}).get("errors", 0))
+          cd_lic_err = int(cd_summary.get("licenses", {}).get("errors", 0))
+          cd_ban_err = int(cd_summary.get("bans", {}).get("errors", 0))
+          cd_src_err = int(cd_summary.get("sources", {}).get("errors", 0))
+          cd_total_err = cd_adv_err + cd_lic_err + cd_ban_err + cd_src_err
+
+          npm_data = json.loads(Path(npm_path).read_text(encoding="utf-8"))
+          meta_v = npm_data.get("metadata", {}).get("vulnerabilities")
+          if not isinstance(meta_v, dict):
+              raise SystemExit("npm audit --omit=dev --json missing metadata.vulnerabilities (fail-closed)")
+
+          npm_crit = int(meta_v.get("critical", 0))
+          npm_high_total = int(meta_v.get("high", 0))
+          npm_med = int(meta_v.get("moderate", 0))
+          npm_high_fix = 0
+          npm_high_unfix = 0
+          vulns = npm_data.get("vulnerabilities", {})
+          if isinstance(vulns, dict) and vulns:
+              for entry in vulns.values():
+                  if str(entry.get("severity", "")).lower() == "high":
+                      if entry.get("fixAvailable"):
+                          npm_high_fix += 1
+                      else:
+                          npm_high_unfix += 1
+          elif npm_high_total > 0:
+              npm_high_fix = npm_high_total
+
+          critical = cd_adv_err + npm_crit
+          high_fixable = npm_high_fix
+          high_unfixed = npm_high_unfix
+          medium = npm_med
+          gate_ok = cd_rc == 0 and cd_total_err == 0 and critical == 0 and high_fixable == 0 and npm_rc == 0
+
+          report = {
+              "critical": critical,
+              "high_fixable": high_fixable,
+              "high_unfixed": high_unfixed,
+              "medium": medium,
+              "gate": "PASS" if gate_ok else "FAIL",
+              "cargo_deny": {
+                  "exit_code": cd_rc,
+                  "advisories_errors": cd_adv_err,
+                  "licenses_errors": cd_lic_err,
+                  "bans_errors": cd_ban_err,
+                  "sources_errors": cd_src_err,
+              },
+              "npm_audit_runtime": {
+                  "exit_code": npm_rc,
+                  "critical": npm_crit,
+                  "high_fixable": npm_high_fix,
+                  "high_unfixed": npm_high_unfix,
+                  "moderate": npm_med,
+              },
+          }
+          Path(out_path).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+          PY
+
+          install -m 0644 "$RUNNER_TEMP/ovpt-work/deps-audit.json" "$RUNNER_TEMP/ovpt-sec/deps-audit.json"
+          COPYFILE_DISABLE=1 tar -C "$RUNNER_TEMP/ovpt-sec" -czf "$RUNNER_TEMP/ovpt-assets/security-reports-$RELEASE_TAG.tar.gz" .
+          tar -tzf "$RUNNER_TEMP/ovpt-assets/security-reports-$RELEASE_TAG.tar.gz" >/dev/null
+
+          # Build unified third-party-licenses-<tag>.txt (project NOTICE + Rust + Frontend runtime notices).
+          licenses_out="$RUNNER_TEMP/ovpt-assets/third-party-licenses-$RELEASE_TAG.txt"
+          {
+            printf 'OVPT AI-Guard — Third-Party Licenses & Notices (%s)\n' "$RELEASE_TAG"
+            printf 'Commit: %s\nProject License: Apache-2.0\n\n' "$RELEASE_SHA"
+            printf '========================================================================\n'
+            printf 'PROJECT NOTICE\n'
+            printf '========================================================================\n\n'
+            cat NOTICE
+            printf '\n\n========================================================================\n'
+            printf 'RUST DEPENDENCIES (Cargo.lock)\n'
+            printf '========================================================================\n\n'
+            cat "$RUNNER_TEMP/ovpt-notices/third-party-licenses-rust.txt"
+            printf '\n\n========================================================================\n'
+            printf 'FRONTEND RUNTIME DEPENDENCIES (front/package-lock.json)\n'
+            printf '========================================================================\n\n'
+            tar -xOzf "$RUNNER_TEMP/release-download/ai-guard-$RELEASE_TAG-frontend.tar.gz" \
+              -- "ai-guard-$RELEASE_TAG-frontend/licenses/FRONTEND-THIRD-PARTY-NOTICES.txt"
+            printf '\n\n========================================================================\n'
+            printf 'VITE BUILD TOOLING LICENSE\n'
+            printf '========================================================================\n\n'
+            tar -xOzf "$RUNNER_TEMP/release-download/ai-guard-$RELEASE_TAG-frontend.tar.gz" \
+              -- "ai-guard-$RELEASE_TAG-frontend/licenses/vite-LICENSE.md"
+            printf '\n'
+          } > "$licenses_out"
+          chmod 0644 "$licenses_out"
+          test -s "$licenses_out"
+
+          if ! jq -e '.gate == "PASS" and .critical == 0 and .high_fixable == 0' "$RUNNER_TEMP/ovpt-work/deps-audit.json" >/dev/null; then
+            echo "::error::Dependency audit fail-closed gate FAILED (cargo-deny or npm runtime vulnerabilities)"
+            cat "$RUNNER_TEMP/ovpt-work/deps-audit.json"
+            exit 1
+          fi
+
+      - name: Render ovpt.release.v1 notes & manifest and compute SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual_script_sha=$(shasum -a 256 .github/scripts/render_release_notes.py | awk '{print $1}')
+          if [[ "$actual_script_sha" != "$RENDER_SCRIPT_SHA256" ]]; then
+            echo "::error::Canonical script .github/scripts/render_release_notes.py SHA-256 mismatch: got $actual_script_sha, expected $RENDER_SCRIPT_SHA256"
+            exit 1
+          fi
+
+          notes_md="$RUNNER_TEMP/ovpt-work/release-notes-$RELEASE_TAG.md"
+          manifest_json="$RUNNER_TEMP/ovpt-assets/release-manifest-$RELEASE_TAG.json"
+          ci_run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+          python3 .github/scripts/render_release_notes.py \
+            --manifest .github/release-manifest.json \
+            --tag "$RELEASE_TAG" \
+            --commit-sha "$RELEASE_SHA" \
+            --prerelease "$IS_PRERELEASE" \
+            --ci-run-url "$ci_run_url" \
+            --repo-dir "$GITHUB_WORKSPACE" \
+            --images-digests "$RUNNER_TEMP/ovpt-work/images-digests.json" \
+            --scout-summary "$RUNNER_TEMP/ovpt-work/scout-summary.json" \
+            --deps-audit "$RUNNER_TEMP/ovpt-work/deps-audit.json" \
+            --binaries "$RUNNER_TEMP/ovpt-work/binaries.json" \
+            --assets-dir "$RUNNER_TEMP/ovpt-assets" \
+            --out-md "$notes_md" \
+            --out-json "$manifest_json" \
+            --fail-on-gate
+
+          test -s "$notes_md"
+          jq -e --arg tag "$RELEASE_TAG" '.schema == "ovpt.release.v1" and .product == "ai-guard" and .tag == $tag and .security_gate == "PASS"' "$manifest_json" >/dev/null
+
+          # Generate SHA256SUMS.txt covering 100% of all release assets sorted by filename.
+          (
+            cd "$RUNNER_TEMP/ovpt-assets"
+            LC_ALL=C find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort |
+              xargs -r shasum -a 256 > SHA256SUMS.txt
+            shasum -a 256 -c SHA256SUMS.txt
+          )
+
+      - name: Zero-secret audit across all release outputs, SBOMs, and security reports
+        shell: bash
+        env:
+          CHECK_GH_TOKEN: ${{ github.token }}
+          CHECK_DH_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          CHECK_SCOUT_PW: ${{ secrets.DOCKER_SCOUT_HUB_PASSWORD }}
+          CHECK_CVE_BOT: ${{ secrets.CVE_BOT_TOKEN }}
+        run: |
+          set -euo pipefail
+          notes_md="$RUNNER_TEMP/ovpt-work/release-notes-$RELEASE_TAG.md"
+          python3 - "$notes_md" "$RUNNER_TEMP/ovpt-assets" "$RUNNER_TEMP/ovpt-sec" "$RUNNER_TEMP/ovpt-work/sbom-images" <<'PY'
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          notes_path = Path(sys.argv[1])
+          assets_dir = Path(sys.argv[2])
+          sec_dir = Path(sys.argv[3])
+          img_sbom_dir = Path(sys.argv[4])
+
+          patterns = [
+              ("docker_oat", re.compile(r"dckr_oat_[A-Za-z0-9_-]{8,}")),
+              ("docker_pat", re.compile(r"dckr_pat_[A-Za-z0-9_-]{8,}")),
+              ("github_token", re.compile(r"(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{20,}")),
+              ("github_pat", re.compile(r"github_pat_[A-Za-z0-9_]{20,}")),
+              ("aws_key", re.compile(r"AKIA[0-9A-Z]{16}")),
+              ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+              ("openai_key", re.compile(r"sk-[A-Za-z0-9]{24,}")),
+          ]
+          env_secrets = [
+              os.environ.get(name, "")
+              for name in ("CHECK_GH_TOKEN", "CHECK_DH_TOKEN", "CHECK_SCOUT_PW", "CHECK_CVE_BOT")
+          ]
+          env_secrets = [s for s in env_secrets if len(s) >= 8]
+
+          targets = [notes_path]
+          for p in sorted(assets_dir.iterdir()):
+              if p.is_file() and (p.suffix in (".json", ".txt", ".md") or p.name == "SHA256SUMS"):
+                  targets.append(p)
+          for p in sorted(sec_dir.iterdir()):
+              if p.is_file():
+                  targets.append(p)
+          if img_sbom_dir.is_dir():
+              for p in sorted(img_sbom_dir.iterdir()):
+                  if p.is_file():
+                      targets.append(p)
+
+          violations = []
+          for path in targets:
+              text = path.read_text(encoding="utf-8", errors="ignore")
+              for label, rx in patterns:
+                  if rx.search(text):
+                      violations.append(f"{path.name}: matched secret pattern {label}")
+              for idx, secret in enumerate(env_secrets):
+                  if secret in text:
+                      violations.append(f"{path.name}: leaked runtime secret #{idx}")
+
+          if violations:
+              for v in violations:
+                  print(f"::error::Zero-secret audit failed: {v}", file=sys.stderr)
+              raise SystemExit(1)
+          print(f"Zero-secret audit PASS across {len(targets)} files.")
+          PY
+
+          # Render canonical notes into GitHub Actions Step Summary.
+          {
+            if [[ "$DRY_RUN" == "true" ]]; then
+              printf '> **Mode `dry_run=true`** — Zéro tag Git créé, zéro re-tag OCI, zéro attestation, zéro GitHub Release publiée.\n\n'
+            fi
+            cat "$notes_md"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # Assemble downloadable dry-run / release bundle directory.
+          install -d "$RUNNER_TEMP/ovpt-bundle"
+          install -m 0644 "$notes_md" "$RUNNER_TEMP/ovpt-bundle/release-notes-$RELEASE_TAG.md"
+          cp -p "$RUNNER_TEMP/ovpt-assets/"* "$RUNNER_TEMP/ovpt-bundle/"
+
+      - name: Upload ovpt.release.v1 release bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-bundle-${{ needs.verify.outputs.tag }}
+          path: ${{ runner.temp }}/ovpt-bundle/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Log in to Docker Hub (post-gate live release re-tag only)
+        if: needs.verify.outputs.dry_run != 'true' && steps.oci_meta.outputs.dockerhub_enabled == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Re-tag verified OCI image to release tag without rebuild (post-gate live release only)
+        if: needs.verify.outputs.dry_run != 'true'
+        shell: bash
+        env:
+          GHCR_REPO: ${{ steps.oci_meta.outputs.ghcr_repo }}
+          DOCKERHUB_REPO: ${{ steps.oci_meta.outputs.dockerhub_repo }}
+          DOCKERHUB_ENABLED: ${{ steps.oci_meta.outputs.dockerhub_enabled }}
+          RESOLVED_DIGEST: ${{ steps.oci_resolve.outputs.digest }}
+        run: |
+          set -euo pipefail
+          inspect_digest() {
+            local ref=$1
+            local err_file
+            err_file=$(mktemp "$RUNNER_TEMP/oci-promote-inspect.XXXXXX")
+            set +e
+            local out
+            out=$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}' 2>"$err_file")
+            local rc=$?
+            set -e
+            if [[ "$rc" -eq 0 && "$out" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              rm -f "$err_file"
+              printf '%s\n' "$out"
+              return 0
+            fi
+            if grep -Eiq 'not found|manifest unknown|NAME_UNKNOWN|404' "$err_file"; then
+              rm -f "$err_file"
+              return 2
+            fi
+            echo "::error::OCI registry inspect failed closed for $ref (rc=$rc):" >&2
+            cat "$err_file" >&2
+            rm -f "$err_file"
+            return 1
+          }
+
+          promote_tag() {
+            local target_ref=$1
+            local source_ref=$2
+            local existing=""
+            if existing=$(inspect_digest "$target_ref"); then
+              if [[ "$existing" != "$RESOLVED_DIGEST" ]]; then
+                echo "::error::Immutable tag ${target_ref} already points to ${existing} != ${RESOLVED_DIGEST}; refusing overwrite"
+                exit 1
+              fi
+            else
+              local irc=$?
+              if [[ "$irc" -ne 2 ]]; then
+                exit 1
+              fi
+              docker buildx imagetools create --tag "$target_ref" "$source_ref"
+            fi
+            local verified
+            verified=$(inspect_digest "$target_ref")
+            if [[ "$verified" != "$RESOLVED_DIGEST" ]]; then
+              echo "::error::Promoted tag ${target_ref} digest (${verified}) differs from ${RESOLVED_DIGEST}"
+              exit 1
+            fi
+          }
+
+          promote_tag "${GHCR_REPO}:${RELEASE_TAG}" "${GHCR_REPO}@${RESOLVED_DIGEST}"
+          if [[ "$DOCKERHUB_ENABLED" == "true" ]]; then
+            promote_tag "${DOCKERHUB_REPO}:${RELEASE_TAG}" "${GHCR_REPO}@${RESOLVED_DIGEST}"
+          else
+            existing_dh_tag=$(inspect_digest "${DOCKERHUB_REPO}:${RELEASE_TAG}" || true)
+            if [[ "$existing_dh_tag" != "$RESOLVED_DIGEST" ]]; then
+              echo "::error::Docker Hub credentials unavailable and ${DOCKERHUB_REPO}:${RELEASE_TAG} (${existing_dh_tag:-missing}) does not match ${RESOLVED_DIGEST}"
+              exit 1
+            fi
+          fi
+
+      - name: Attest SLSA v1 Build Provenance (live release only)
+        if: needs.verify.outputs.dry_run != 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/ovpt-assets/*
+
+      - name: Verify assets and prepare or publish the GitHub Release
+        if: needs.verify.outputs.dry_run != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          verify_tag() {
+            local ref
+            ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG")
+            jq -e --arg ref "refs/tags/$RELEASE_TAG" --arg type "$RELEASE_TAG_TYPE" --arg object "$RELEASE_TAG_OBJECT" '
+              .ref == $ref and .object.type == $type and .object.sha == $object
+            ' <<< "$ref" >/dev/null
+          }
+
+          cd "$RUNNER_TEMP/ovpt-assets"
+          read -r -a native_targets <<< "$NATIVE_TARGETS"
+          test "${#native_targets[@]}" -gt 0
+          archives=()
+          for target in "${native_targets[@]}"; do
+            archives+=("ai-guard-$RELEASE_TAG-$target.tar.gz")
+          done
+          archives+=(
+            "ai-guard-$RELEASE_TAG-frontend.tar.gz"
+            "ai-guard-$RELEASE_TAG-release-metadata.tar.gz"
+          )
+          sbom="ai-guard-$RELEASE_TAG-sbom.cdx.json"
           files=("${archives[@]}" "$sbom" SHA256SUMS)
+          files+=(
+            "sbom-source-$RELEASE_TAG.cdx.json"
+            "sbom-images-$RELEASE_TAG.tar.gz"
+            "security-reports-$RELEASE_TAG.tar.gz"
+            "third-party-licenses-$RELEASE_TAG.txt"
+            "release-manifest-$RELEASE_TAG.json"
+            "SHA256SUMS.txt"
+          )
           expected=$(
             for file in "${files[@]}"; do
               checksum=$(shasum -a 256 "$file") || exit 1
@@ -765,6 +1711,7 @@ jobs:
           )
           owner="ai-guard-release: $RELEASE_TAG $RELEASE_SHA $GITHUB_RUN_ID"
           upload_prefix="https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/"
+          notes_md="$RUNNER_TEMP/ovpt-work/release-notes-$RELEASE_TAG.md"
 
           while IFS= read -r line; do
             if [[ "$line" == "ai-guard-release: "* ]]; then
@@ -804,10 +1751,8 @@ jobs:
           draft=$(find_release)
           if [[ "$draft" == '[]' ]]; then
             {
-              if [[ -n "$RELEASE_NOTES" ]]; then
-                printf '%s\n\n' "$RELEASE_NOTES"
-              fi
-              printf 'Commit %s\n\nCI %s\n\n%s\n' "$RELEASE_SHA" "$CI_URL" "$owner"
+              cat "$notes_md"
+              printf '\n%s\n' "$owner"
             } > "$RUNNER_TEMP/release-notes"
             verify_tag
             create_args=(
@@ -866,9 +1811,16 @@ jobs:
           ' <<< "$final" >/dev/null
           verify_tag
           if [[ "$KEEP_DRAFT" == "false" ]]; then
-            published=$(gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$draft_id" -F draft=false)
+            published=$(gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$draft_id" -F draft=false -F body=@"$notes_md")
             jq -e --argjson id "$draft_id" --arg tag "$RELEASE_TAG" --arg prerelease "$IS_PRERELEASE" '
               .id == $id and .tag_name == $tag and .draft == false and .prerelease == ($prerelease == "true")
             ' <<< "$published" >/dev/null
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$notes_md"
             verify_tag
           fi
+
+      - name: Clean up ephemeral Docker and Scout directories
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "${DOCKER_CONFIG:-}" "$RUNNER_TEMP/docker-scout-tmp" "$RUNNER_TEMP/docker-scout-cache" "$RUNNER_TEMP/scout-cli-plugins"

@@ -44,6 +44,8 @@ jobs:
         run: cargo test --locked --offline --lib --bins --example provider-matrix --example third_party_notices --no-fail-fast
       - name: Check release archives with the operator CLI
         run: cargo test --locked --offline --test release_workflow_guard
+      - name: OVPT release pipeline zero-AI contract unit tests
+        run: python3 -B -m unittest tests/release/test_ovpt_release_pipeline.py -v
       - name: Check provider selection with the diagnostic CLI
         run: >-
           cargo test --locked --offline --test diagnose_cli --
