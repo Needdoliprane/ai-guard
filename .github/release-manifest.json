@@ -1,0 +1,51 @@
+{
+  "schema": "ovpt.release.v1",
+  "product_name": "OVPT AI-Guard",
+  "slug": "ai-guard",
+  "github_repository": "Needdoliprane/ai-guard",
+  "visibility": "public",
+  "license": "Apache-2.0",
+  "profiles": [
+    "Local Open-Source",
+    "OVPT Cloud",
+    "OVPT Airgap"
+  ],
+  "images": [
+    {
+      "service": "ai-guard-control-dockerhub",
+      "registry": "dockerhub",
+      "repository": "dolicorp/ai-guard-control",
+      "url": "https://hub.docker.com/r/dolicorp/ai-guard-control",
+      "platforms": [
+        "linux/amd64"
+      ],
+      "optional": false
+    },
+    {
+      "service": "ai-guard-control-ghcr",
+      "registry": "ghcr",
+      "repository": "needdoliprane/ai-guard-control",
+      "url": "https://github.com/Needdoliprane/ai-guard/pkgs/container/ai-guard-control",
+      "platforms": [
+        "linux/amd64"
+      ],
+      "optional": false
+    }
+  ],
+  "binaries_patterns": [
+    "ai-guard-*-x86_64-unknown-linux-gnu.tar.gz",
+    "ai-guard-*-aarch64-unknown-linux-gnu.tar.gz",
+    "ai-guard-*-aarch64-apple-darwin.tar.gz",
+    "ai-guard-*-x86_64-apple-darwin.tar.gz",
+    "ai-guard-*-frontend.tar.gz"
+  ],
+  "migrations_globs": [
+    "schema/**",
+    "schemas/**",
+    "src/audit/egress/schema.rs",
+    "src/audit/control16_catalog.rs",
+    "src/mysql_storage/owned_origin/preparation/**",
+    "deploy/kubernetes/**",
+    "deploy/k8s/**"
+  ]
+}
