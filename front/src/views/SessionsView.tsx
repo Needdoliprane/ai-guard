@@ -309,13 +309,50 @@ export function SessionsView({
 
     const workspacesEnabled = capabilities?.features.aifm_mode2_enabled !== false;
     setSessionsLoadError(null);
-    const [targetsRes, resourcesRes, workersRes, psRes, wsRes, ephRes] = await Promise.allSettled([
+    const persistentRead = Promise.allSettled([
+      persistentEnabled ? api.persistentSessions(controller.signal) : Promise.resolve(null),
+    ]).then(([psRes]) => {
+      if (controller.signal.aborted) return;
+      if (psRes.status === "fulfilled" && psRes.value) {
+        const rows = psRes.value;
+        setPsReadFailed(false);
+        setPersistentSessions(rows);
+        setPsDrafts((current) => {
+          if (!current.size) return current;
+          const active = new Set(rows.filter(persistentSessionActive).map((s) => s.session_id));
+          return new Map([...current].filter(([id]) => active.has(id)));
+        });
+        const refreshRecord = (record: PersistentSessionRecordV1 | null) =>
+          rows.find((row) => row.session_id === record?.session_id) ?? null;
+        setPsInspectRecord(refreshRecord);
+        setPsRevokeTarget((current) => {
+          const refreshed = refreshRecord(current);
+          return refreshed && persistentSessionActive(refreshed) ? refreshed : null;
+        });
+        if (rows.length < 2) setPsSearch("");
+        setPsSelectedId((prev) =>
+          prev && rows.some((s) => s.session_id === prev)
+            ? prev
+            : rows[0]?.session_id ?? null,
+        );
+      } else if (psRes.status === "rejected" && !(psRes.reason instanceof HumanSuperseded)) {
+        setPsReadFailed(true);
+        setPersistentSessions([]);
+        setPsSelectedId(null);
+        setPsInspectRecord(null);
+        setPsRevokeTarget(null);
+        setPsLastExec(null);
+        setPsLastCheckpoint(null);
+      }
+      setPsLoading(false);
+    });
+
+    const [targetsRes, resourcesRes, workersRes, wsRes, ephRes] = await Promise.allSettled([
       offers.prepare && context.mode === "personal"
         ? api.sessionTargets(null, controller.signal)
         : Promise.resolve(null),
       api.resources(null, controller.signal, 50),
       canWorkers ? api.workers(null, controller.signal, 50) : Promise.resolve(null),
-      persistentEnabled ? api.persistentSessions(controller.signal) : Promise.resolve(null),
       workspacesEnabled && typeof api.listPersistentWorkspaces === "function"
         ? api.listPersistentWorkspaces(controller.signal)
         : Promise.resolve([]),
@@ -354,37 +391,6 @@ export function SessionsView({
       firstSessionErr ??= workersRes.reason instanceof Error ? workersRes.reason.message : t("unavailable");
     }
     setSessionsLoadError(firstSessionErr);
-    if (psRes.status === "fulfilled" && psRes.value) {
-      const rows = psRes.value;
-      setPsReadFailed(false);
-      setPersistentSessions(rows);
-      setPsDrafts((current) => {
-        if (!current.size) return current;
-        const active = new Set(rows.filter(persistentSessionActive).map((s) => s.session_id));
-        return new Map([...current].filter(([id]) => active.has(id)));
-      });
-      const refreshRecord = (record: PersistentSessionRecordV1 | null) =>
-        rows.find((row) => row.session_id === record?.session_id) ?? null;
-      setPsInspectRecord(refreshRecord);
-      setPsRevokeTarget((current) => {
-        const refreshed = refreshRecord(current);
-        return refreshed && persistentSessionActive(refreshed) ? refreshed : null;
-      });
-      if (rows.length < 2) setPsSearch("");
-      setPsSelectedId((prev) =>
-        prev && rows.some((s) => s.session_id === prev)
-          ? prev
-          : rows[0]?.session_id ?? null,
-      );
-    } else if (psRes.status === "rejected" && !(psRes.reason instanceof HumanSuperseded)) {
-      setPsReadFailed(true);
-      setPersistentSessions([]);
-      setPsSelectedId(null);
-      setPsInspectRecord(null);
-      setPsRevokeTarget(null);
-      setPsLastExec(null);
-      setPsLastCheckpoint(null);
-    }
     if (wsRes.status === "fulfilled" && wsRes.value) {
       const wsRows = wsRes.value;
       setUnleashWorkspaces(wsRows);
@@ -410,7 +416,7 @@ export function SessionsView({
     hasLoadedOnceRef.current = true;
     setTargetsLoading(false);
     setSessionsLoading(false);
-    setPsLoading(false);
+    await persistentRead;
   }, [api, canWorkers, capabilities?.features.aifm_mode2_enabled, context.mode, offers.prepare, persistentEnabled, t]);
 
   useEffect(() => {

@@ -540,3 +540,21 @@ for (const [locale, pending] of [
     assert.equal(calls, 2);
   });
 }
+
+for (const outcome of ["row", "error", "empty"]) {
+  test(`persistent result publishes ${outcome} before unrelated resources settle`, async () => {
+    const slow = Promise.withResolvers();
+    const ui = await dashboard({
+      resources: () => slow.promise,
+      persistentSessions: async () => {
+        if (outcome === "error") throw new Error("temporary outage");
+        return outcome === "row" ? [running(uuid)] : [];
+      },
+    });
+    const early = persistentReadState(ui);
+    slow.resolve({ items: [] });
+    await ui.settle();
+    assert.deepEqual(early, [outcome]);
+    assert.deepEqual(persistentReadState(ui), [outcome]);
+  });
+}
