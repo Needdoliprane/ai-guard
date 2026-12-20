@@ -588,3 +588,49 @@ test("persistent selection and draft survive a temporary list failure and reorde
   assert.equal(ui.get("ps-exec-input").value, "draft A");
   assert.equal(reads, 3);
 });
+
+test("session resources follow a page with only projects and return to it after retry", async () => {
+  const calls = [];
+  const projects = Array.from({ length: 50 }, (_, i) =>
+    ({ ...resource(uuid), resource: { kind: "project", resource_id: "project-" + i } }));
+  const ui = await dashboard({
+    resources: async (cursor, signal, limit) => {
+      calls.push([cursor, limit]);
+      if (calls.length === 2) throw new Error("outage");
+      if (cursor === "page-b") return { items: [resource(uuid)], has_more: false, next_cursor: null };
+      return { items: projects, has_more: true, next_cursor: "page-b" };
+    },
+  });
+  assert.equal(Boolean(ui.get("sessions-empty-guide")), false, "an incomplete list has no empty verdict");
+  const next = ui.get("sessions-resources-next").onClick;
+  next();
+  next();
+  await ui.settle();
+  assert.equal(ui.get("sessions-resources-error").role, "alert");
+  ui.get("sessions-resources-next").onClick();
+  await ui.settle();
+  assert.ok(ui.get(uuid));
+  assert.equal(ui.get("sessions-resources-error"), undefined);
+  assert.equal(ui.get("sessions-resources-next"), undefined);
+  ui.get("sessions-resources-prev").onClick();
+  await ui.settle();
+  assert.equal(ui.get(uuid), undefined);
+  assert.ok(ui.get("sessions-resources-next"));
+  assert.deepEqual(calls, [[null, 50], ["page-b", 50], ["page-b", 50], [null, 50]]);
+});
+
+test("session resources do not report an empty list when the first read fails", async () => {
+  let failed = true;
+  const ui = await dashboard({ resources: async () => {
+    if (failed) throw new Error("");
+    return { items: [], has_more: false, next_cursor: null };
+  } });
+  assert.equal(Boolean(ui.get("sessions-empty-guide")), false, "failure and emptiness are exclusive");
+  const alert = ui.get("sessions-load-error");
+  assert.equal(alert.role, "alert");
+  failed = false;
+  alert.children.find(child => child.props?.onClick).props.onClick();
+  await ui.settle();
+  assert.ok(ui.get("sessions-empty-guide"));
+  assert.equal(ui.get("sessions-load-error"), undefined);
+});

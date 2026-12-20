@@ -242,6 +242,11 @@ export function SessionsView({
   const [workers, setWorkers] = useState<HumanWorker[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(true);
   const [sessionsLoadError, setSessionsLoadError] = useState<string | null>(null);
+  const resourceHistory = useRef<(string | null)[]>([null]);
+  const resourceBusy = useRef(false);
+  const [resourcePage, setResourcePage] = useState<{ next: string | null; index: number } | null>(null);
+  const [resourceError, setResourceError] = useState<string | null>(null);
+  const [resourcePending, setResourcePending] = useState(false);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [loadedConversation, setConversation] = useState<SessionConversationViewV1 | null>(null);
   const conversation = loadedConversation?.session_id === selectedSessionId ? loadedConversation : null;
@@ -270,6 +275,7 @@ export function SessionsView({
   const hasLoadedOnceRef = useRef(false);
   useEffect(() => {
     hasLoadedOnceRef.current = false;
+    resourceHistory.current = [null];
   }, [context.id]);
 
   useEffect(() => {
@@ -294,6 +300,39 @@ export function SessionsView({
     [locale, targets],
   );
 
+  const showSessionPage = useCallback((page: { items: HumanResource[]; next_cursor: string | null }, history: (string | null)[]) => {
+    const rows = page.items.filter(row => row.resource.kind === "session");
+    resourceHistory.current = history;
+    setResourcePage({ next: page.next_cursor ?? null, index: history.length });
+    setSessions(rows);
+    setSelectedSessionId(prev => prev && rows.some(row => row.resource.resource_id === prev)
+      ? prev : rows[0]?.resource.resource_id ?? null);
+  }, []);
+
+  const navigateSessions = async (direction: "prev" | "next") => {
+    const signal = abortRef.current?.signal;
+    if (!signal || signal.aborted || resourceBusy.current || !resourcePage) return;
+    if (direction === "next" ? !resourcePage.next : resourcePage.index === 1) return;
+    const history = direction === "next"
+      ? [...resourceHistory.current, resourcePage.next]
+      : resourceHistory.current.slice(0, -1);
+    resourceBusy.current = true;
+    setResourcePending(true);
+    setResourceError(null);
+    try {
+      const result = await api.resources(history.at(-1) ?? null, signal, 50);
+      if (!signal.aborted) showSessionPage(result, history);
+    } catch (reason) {
+      if (!signal.aborted && !(reason instanceof HumanSuperseded))
+        setResourceError((reason instanceof Error && reason.message.trim()) || t("unavailable"));
+    } finally {
+      if (!signal.aborted) {
+        resourceBusy.current = false;
+        setResourcePending(false);
+      }
+    }
+  };
+
   const loadTargetsAndSessions = useCallback(async () => {
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -309,6 +348,9 @@ export function SessionsView({
 
     const workspacesEnabled = capabilities?.features.aifm_mode2_enabled !== false;
     setSessionsLoadError(null);
+    resourceBusy.current = true;
+    setResourcePending(true);
+    setResourceError(null);
     const persistentRead = Promise.allSettled([
       persistentEnabled ? api.persistentSessions(controller.signal) : Promise.resolve(null),
     ]).then(([psRes]) => {
@@ -355,7 +397,7 @@ export function SessionsView({
       offers.prepare && context.mode === "personal"
         ? api.sessionTargets(null, controller.signal)
         : Promise.resolve(null),
-      api.resources(null, controller.signal, 50),
+      api.resources(resourceHistory.current.at(-1) ?? null, controller.signal, 50),
       canWorkers ? api.workers(null, controller.signal, 50) : Promise.resolve(null),
       workspacesEnabled && typeof api.listPersistentWorkspaces === "function"
         ? api.listPersistentWorkspaces(controller.signal)
@@ -376,17 +418,15 @@ export function SessionsView({
       setTargets([]);
       firstSessionErr ??= targetsRes.reason instanceof Error ? targetsRes.reason.message : t("unavailable");
     }
+    resourceBusy.current = false;
+    setResourcePending(false);
     if (resourcesRes.status === "fulfilled" && resourcesRes.value) {
-      const onlySessions = resourcesRes.value.items.filter((r) => r.resource.kind === "session");
-      setSessions(onlySessions);
-      setSelectedSessionId((prev) =>
-        prev && onlySessions.some((s) => s.resource.resource_id === prev)
-          ? prev
-          : onlySessions[0]?.resource.resource_id ?? prev,
-      );
+      showSessionPage(resourcesRes.value, resourceHistory.current);
     } else if (resourcesRes.status === "rejected" && !(resourcesRes.reason instanceof HumanSuperseded)) {
       setSessions([]);
-      firstSessionErr ??= resourcesRes.reason instanceof Error ? resourcesRes.reason.message : t("unavailable");
+      setResourcePage(null);
+      resourceHistory.current = [null];
+      firstSessionErr = (resourcesRes.reason instanceof Error && resourcesRes.reason.message.trim()) || t("unavailable");
     }
     if (workersRes.status === "fulfilled" && workersRes.value) {
       setWorkers(workersRes.value.items);
@@ -421,7 +461,7 @@ export function SessionsView({
     setTargetsLoading(false);
     setSessionsLoading(false);
     await persistentRead;
-  }, [api, canWorkers, capabilities?.features.aifm_mode2_enabled, context.mode, offers.prepare, persistentEnabled, t]);
+  }, [api, canWorkers, capabilities?.features.aifm_mode2_enabled, context.mode, offers.prepare, persistentEnabled, showSessionPage, t]);
 
   useEffect(() => {
     void loadTargetsAndSessions();
@@ -729,6 +769,7 @@ export function SessionsView({
       const receipt = launchJourney.receipt;
       if (phase !== "launched" || !receipt) throw new Error(launchFailureText());
       setLaunchReceipt(receipt);
+      resourceHistory.current = [null];
       setSelectedSessionId(receipt.session_id);
       toast.success(locale === "fr" ? "Session lancée et auditée." : "Session launched and audited.");
       await loadTargetsAndSessions();
@@ -1452,7 +1493,7 @@ export function SessionsView({
           so admins see Ephemeral Sandboxes & Persistent Workspaces cleanly above the fold. */}
       {(() => {
         const collapsePersonalDeck =
-          context.mode === "administration" && !offers.prepare && sessions.length === 0;
+          context.mode === "administration" && !offers.prepare && sessions.length === 0 && resourcePage?.index === 1 && !resourcePage.next;
         const deckBody = (
           <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
         {/* Left Column: Create New Nominative Session */}
@@ -1705,8 +1746,22 @@ export function SessionsView({
           />
 
           <div className="px-5 pb-5 space-y-5 flex-1">
+            {resourceError && <p role="alert" data-testid="sessions-resources-error">{resourceError}</p>}
+            {resourcePage && (resourcePage.next || resourcePage.index > 1) ? (
+              <nav className="flex items-center gap-2" aria-label={locale === "fr" ? "Pages de ressources" : "Resource pages"}>
+                {resourcePage.index > 1 && <Button data-testid="sessions-resources-prev" loading={resourcePending} onClick={() => void navigateSessions("prev")}>
+                  {locale === "fr" ? "Précédente" : "Previous"}
+                </Button>}
+                <span>Page {resourcePage.index}</span>
+                {resourcePage.next && <Button data-testid="sessions-resources-next" loading={resourcePending} onClick={() => void navigateSessions("next")}>
+                  {locale === "fr" ? "Suivante" : "Next"}
+                </Button>}
+              </nav>
+            ) : null}
             {sessionsLoading ? (
               <p className="text-xs text-[var(--ink-muted)]">{t("loading")}</p>
+            ) : !resourcePage ? null : sessions.length === 0 && (resourcePage.next || resourcePage.index > 1) ? (
+              <p>{locale === "fr" ? "Aucune session sur cette page." : "No sessions on this page."}</p>
             ) : sessions.length === 0 ? (
               <div className="space-y-4" data-testid="sessions-empty-guide">
                 <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/60 p-4 space-y-3">
