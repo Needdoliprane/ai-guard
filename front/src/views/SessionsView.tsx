@@ -338,7 +338,11 @@ export function SessionsView({
       } else if (psRes.status === "rejected" && !(psRes.reason instanceof HumanSuperseded)) {
         setPsReadFailed(true);
         setPersistentSessions([]);
-        setPsSelectedId(null);
+        // Keep only the selection key across a transient server failure. A successful
+        // read will reselect it only if the same session appears in the new list.
+        if (!(psRes.reason instanceof HumanApiError && psRes.reason.status >= 500)) {
+          setPsSelectedId(null);
+        }
         setPsInspectRecord(null);
         setPsRevokeTarget(null);
         setPsLastExec(null);

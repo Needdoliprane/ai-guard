@@ -558,3 +558,33 @@ for (const outcome of ["row", "error", "empty"]) {
     assert.deepEqual(persistentReadState(ui), [outcome]);
   });
 }
+
+test("persistent selection and draft survive a temporary list failure and reorder", async () => {
+  const third = "33333333-3333-4333-8333-333333333333";
+  let reads = 0;
+  const ui = await dashboard({
+    persistentSessions: async () => {
+      reads++;
+      if (reads === 2) throw new HumanApiError(503, "unavailable", "Unavailable");
+      if (reads === 3) return [running(third), running(uuid), running(secondUuid)];
+      return [running(uuid), running(secondUuid)];
+    },
+  });
+  const edit = value => { ui.get("ps-exec-input").onChange({ target: { value } }); ui.render(); };
+  edit("draft A");
+  ui.get("Session isolée #2").onClick();
+  ui.render();
+  edit("draft B");
+  const section = ui.get("persistent-sessions-section");
+  section.children.find(child => child.props.action).props.action.props.onClick();
+  await ui.settle();
+  assert.deepEqual(persistentReadState(ui), ["error"]);
+  assert.equal(ui.get("ps-exec-input"), undefined);
+  ui.get("ps-load-error").children.find(child => child.props.onClick).props.onClick();
+  await ui.settle();
+  assert.equal(ui.get("ps-exec-input").value, "draft B");
+  ui.get("Session isolée #2").onClick();
+  ui.render();
+  assert.equal(ui.get("ps-exec-input").value, "draft A");
+  assert.equal(reads, 3);
+});
