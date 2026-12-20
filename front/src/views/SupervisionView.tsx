@@ -111,6 +111,29 @@ export function SupervisionView({
       setDetail(null);
       firstErr ??= rRes.reason instanceof Error ? rRes.reason.message : t("unavailable");
     }
+    // The drawer describes one row of the latest page, even if a refresh moved it.
+    setDetail((current): DetailItem | null => {
+      if (!current) return null;
+      if (current.kind === "worker" && wRes.status === "fulfilled" && wRes.value) {
+        const rows = wRes.value.items;
+        const index = rows.findIndex((item) => item.worker_id === current.item.worker_id);
+        return index < 0 ? null : { kind: "worker", item: rows[index]!, index };
+      }
+      if (current.kind === "broker" && bRes.status === "fulfilled" && bRes.value) {
+        const rows = bRes.value.items;
+        const index = rows.findIndex((item) => item.broker_id === current.item.broker_id);
+        return index < 0 ? null : { kind: "broker", item: rows[index]!, index };
+      }
+      if (current.kind === "resource" && rRes.status === "fulfilled" && rRes.value) {
+        const rows = rRes.value.items;
+        const { kind, resource_id } = current.item.resource;
+        const index = rows.findIndex((item) =>
+          item.resource.kind === kind && item.resource.resource_id === resource_id,
+        );
+        return index < 0 ? null : { kind: "resource", item: rows[index]!, index };
+      }
+      return null;
+    });
     setError(firstErr);
     setLoading(false);
   }, [api, canBrokers, canResources, canWorkers, t]);
