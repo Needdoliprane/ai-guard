@@ -124,6 +124,11 @@ struct OwnedFixture {
 }
 impl OwnedFixture {
     fn native(unscoped_records: u64) -> Self {
+        Self::native_with(policy_and_capacity(unscoped_records))
+    }
+    fn native_with(
+        (policy, plan): (AuthenticationAuditPolicyV1, AuthenticationCapacityPlanV1),
+    ) -> Self {
         use crate::human_authority::{
             HumanAuthorityClosureV1, HumanSourcesConfigurationV1, OwnedHumanSources,
         };
@@ -138,7 +143,6 @@ impl OwnedFixture {
             .unwrap()
             .unwrap();
         let installation = Uuid::new_v4();
-        let (policy, plan) = policy_and_capacity(unscoped_records);
         let path = source_dir.path().join("authentication.sqlite");
         let fresh = AuthenticationAudit::create_fresh_owned_source(
             &path,
@@ -783,17 +787,11 @@ async fn auth5_startup_stale_cas_refuses_without_changing_revision_head_incarnat
     owner.drain().await.unwrap();
 }
 
-// CLD-088: one realm account without membership floods unscoped; every later
-// startup incarnation must still be funded by the half attempts cannot spend.
-#[test]
-fn non_member_flood_cannot_spend_the_startup_incarnation_half() {
-    let fixture = OwnedFixture::native(16);
-    let path = fixture.source.descriptor().storage_binding.path();
-    let installation = fixture.source.descriptor().installation_id;
-    let policy = fixture.audit.inner.policy.clone();
-    let epoch = fixture.owner.try_write_epoch().unwrap();
-    let mut attempts = 0;
-    let refusal = loop {
+// CLD-088: one realm account without membership retries verified admissions,
+// each ending rejected, until unscoped refuses one for capacity.
+fn flood_non_member(f: &OwnedFixture) -> usize {
+    for attempts in 0..1_000 {
+        let epoch = f.owner.try_write_epoch().unwrap();
         let b = AuthenticationSessionBindingV1 {
             session_id: Uuid::new_v4(),
             access_fingerprint: AuthenticationTokenFingerprintV1::access_token(&format!(
@@ -810,22 +808,28 @@ fn non_member_flood_cannot_spend_the_startup_incarnation_half() {
             vec![],
         )
         .unwrap();
-        let pending = match fixture.audit.begin_verified_initial_with_candidates_owned(
+        let pending = match f.audit.begin_verified_initial_with_candidates_owned(
             &epoch,
-            &fixture.source,
+            &f.source,
             initial.clone(),
             b.principal.clone(),
             b.access_fingerprint,
             candidates,
         ) {
             Ok(pending) => pending,
-            Err(error) => break error,
+            Err(error) => {
+                assert_eq!(
+                    error.downcast_ref::<AuthenticationAuditFailureV1>(),
+                    Some(&AuthenticationAuditFailureV1::Capacity),
+                    "attempt {attempts} refused by {error:#}"
+                );
+                return attempts;
+            }
         };
-        fixture
-            .audit
+        f.audit
             .append_typed_owned(
                 &epoch,
-                &fixture.source,
+                &f.source,
                 result(
                     &initial,
                     pending.receipt,
@@ -835,32 +839,68 @@ fn non_member_flood_cannot_spend_the_startup_incarnation_half() {
                 ),
             )
             .unwrap();
-        attempts += 1;
-        assert!(attempts < 64, "the unscoped part never refused an attempt");
-    };
-    assert_eq!(
-        refusal.downcast_ref::<AuthenticationAuditFailureV1>(),
-        Some(&AuthenticationAuditFailureV1::Capacity)
-    );
-    drop(fixture.audit);
+    }
+    panic!("the unscoped part never refused an attempt");
+}
+
+// Appends startup incarnations until the ledger refuses one for capacity.
+fn count_startups(f: OwnedFixture) -> u64 {
+    let path = f.source.descriptor().storage_binding.path();
+    let installation = f.source.descriptor().installation_id;
+    let policy = f.audit.inner.policy.clone();
+    drop(f.audit);
     let startup = AuthenticationAudit::open_review_startup(
         &path,
         installation,
         policy,
         Redactor::new(vec![]),
-        &fixture.source,
+        &f.source,
     )
     .unwrap();
     let mut startups = 0;
-    while startup
-        .append_incarnation(&epoch, &fixture.source, Uuid::new_v4(), startups + 1)
-        .is_ok()
-    {
+    loop {
+        let epoch = f.owner.try_write_epoch().unwrap();
+        if let Err(error) =
+            startup.append_incarnation(&epoch, &f.source, Uuid::new_v4(), startups + 1)
+        {
+            assert_eq!(
+                error.downcast_ref::<AuthenticationAuditFailureV1>(),
+                Some(&AuthenticationAuditFailureV1::Capacity),
+                "startup {startups} refused by {error:#}"
+            );
+            return startups;
+        }
         startups += 1;
     }
+}
+
+#[test]
+fn non_member_flood_cannot_spend_the_startup_incarnation_half() {
+    let fixture = OwnedFixture::native(16);
+    let attempts = flood_non_member(&fixture);
+    let startups = count_startups(fixture);
     assert!(
         startups >= 16 / 2,
         "{attempts} non-member attempts left {startups} startups"
+    );
+}
+
+// Same guarantee when serialized bytes, not records, bind the unscoped part.
+#[test]
+fn non_member_flood_cannot_spend_the_startup_byte_half() {
+    let byte_bound = || {
+        let (mut policy, mut plan) = policy_and_capacity(10_000);
+        policy.max_records += 10_000;
+        plan.unscoped.max_serialized_bytes = 120_000;
+        OwnedFixture::native_with((policy, plan))
+    };
+    let unflooded = count_startups(byte_bound());
+    let fixture = byte_bound();
+    let attempts = flood_non_member(&fixture);
+    let startups = count_startups(fixture);
+    assert!(
+        startups * 2 >= unflooded,
+        "{attempts} byte-bound attempts left {startups} of {unflooded} startups"
     );
 }
 
@@ -896,14 +936,12 @@ fn authority_charge_preserves_existing_unscoped_terminal_promise() {
             candidates,
         )
         .unwrap();
-    let access = AuthenticationSourceAccess::write(&epoch, &fixture.source).unwrap();
-    let before = fixture.audit.verify_owned(&access).unwrap();
     drop(fixture.audit);
 
     let startup = AuthenticationAudit::open_review_startup(
         &path,
         installation,
-        policy,
+        policy.clone(),
         Redactor::new(vec![]),
         &fixture.source,
     )
@@ -913,6 +951,21 @@ fn authority_charge_preserves_existing_unscoped_terminal_promise() {
             .append_incarnation(&epoch, &fixture.source, Uuid::new_v4(), revision)
             .unwrap();
     }
+    let access = AuthenticationSourceAccess::write(&epoch, &fixture.source).unwrap();
+    let before = startup
+        .retain(&epoch, &fixture.source)
+        .unwrap()
+        .verify_owned(&access)
+        .unwrap();
+
+    let startup = AuthenticationAudit::open_review_startup(
+        &path,
+        installation,
+        policy,
+        Redactor::new(vec![]),
+        &fixture.source,
+    )
+    .unwrap();
     let error = startup
         .append_incarnation(&epoch, &fixture.source, Uuid::new_v4(), 5)
         .unwrap_err();
@@ -922,10 +975,7 @@ fn authority_charge_preserves_existing_unscoped_terminal_promise() {
     );
     let audit = startup.retain(&epoch, &fixture.source).unwrap();
     let access = AuthenticationSourceAccess::write(&epoch, &fixture.source).unwrap();
-    assert_eq!(
-        audit.verify_owned(&access).unwrap().records,
-        before.records + 4
-    );
+    assert_eq!(audit.verify_owned(&access).unwrap(), before);
     audit
         .append_typed_owned(
             &epoch,
@@ -942,7 +992,7 @@ fn authority_charge_preserves_existing_unscoped_terminal_promise() {
     let access = AuthenticationSourceAccess::write(&epoch, &fixture.source).unwrap();
     assert_eq!(
         audit.verify_owned(&access).unwrap().records,
-        before.records + 5
+        before.records + 1
     );
     assert_eq!(audit.format_version_owned(&access).unwrap(), 5);
     drop(epoch);
