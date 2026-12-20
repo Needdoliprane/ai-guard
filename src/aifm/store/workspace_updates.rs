@@ -92,3 +92,107 @@ fn repeated_kill_preserves_the_first_confirmation() {
         assert_eq!(row, (3, 300, 300, "first".into()));
     }
 }
+
+#[test]
+fn workspace_list_is_one_read_for_every_filter() {
+    use super::{AifmStore, PERSISTENT_WORKSPACES_SCHEMA, Redactor};
+    use rusqlite::{
+        Connection, params,
+        trace::{TraceEvent, TraceEventCodes},
+    };
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, AtomicUsize, Ordering},
+    };
+    use uuid::Uuid;
+
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(PERSISTENT_WORKSPACES_SCHEMA).unwrap();
+    let installation = Uuid::from_u128(10);
+    let tenant = Uuid::from_u128(11);
+    let group = Uuid::from_u128(12);
+    let tx = db.transaction().unwrap();
+    {
+        let mut insert = tx.prepare(
+            "INSERT INTO persistent_workspaces (
+                workspace_id, installation_id, tenant_id, owner_principal_id, owner_display_name,
+                label, state, generation, runtime_kind, image_digest, image_ref, volume_name,
+                workload_name, ui_base_path, resources_json, idle_sleep_secs, ttl_secs,
+                c14_relay_config_json, proxy_hmac_key_hex, created_at, updated_at, last_active_at,
+                expires_at, data_workspace_id
+            ) VALUES (?1,?2,?3,?4,'Alice','Équipe','STOPPED',1,'docker','digest','fixture',
+                ?1,?1,'/','{}',1800,604800,
+                '{\"relay_url\":\"https://example.invalid\",\"model_profile_id\":\"a\",\"guardport_url\":\"https://example.invalid\"}',
+                hex(zeroblob(32)),?5,?5,?5,?5+604800,?6)"
+        ).unwrap();
+        for i in 1..=10_001_u32 {
+            insert
+                .execute(params![
+                    Uuid::from_u128(u128::from(i)).to_string(),
+                    installation.to_string(),
+                    tenant.to_string(),
+                    if i % 2 == 0 { "alice" } else { "bob" },
+                    i,
+                    (i % 3 == 0).then(|| group.to_string()),
+                ])
+                .unwrap();
+        }
+    }
+    tx.commit().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    db.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(move |event: TraceEvent<'_>| {
+            if let TraceEvent::Stmt(_, sql) = event
+                && sql.trim_start().starts_with("SELECT")
+            {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }
+        }),
+    )
+    .unwrap();
+    let store = AifmStore {
+        db: Mutex::new(db),
+        db_path: Default::default(),
+        installation_id: installation,
+        tenant_id: tenant,
+        redactor: Redactor::new(Vec::new()),
+        last_audit_seq: AtomicI64::new(0),
+    };
+    let mut counts = Vec::new();
+    for (owner, scope, expected) in [
+        (Some("absent"), None, 0),
+        (Some("alice"), Some(group), 1666),
+        (Some("bob"), None, 5001),
+        (None, Some(group), 3333),
+        (None, None, 10001),
+    ] {
+        calls.store(0, Ordering::SeqCst);
+        let rows = store
+            .list_persistent_workspaces(installation, tenant, owner, scope)
+            .unwrap();
+        let selects = calls.load(Ordering::SeqCst);
+        eprintln!("rows={} selects={selects}", rows.len());
+        counts.push(selects);
+        assert_eq!(rows.len(), expected);
+        assert!(
+            rows.windows(2)
+                .all(|pair| pair[0].created_at > pair[1].created_at)
+        );
+        assert!(
+            rows.iter()
+                .all(|row| owner.is_none_or(|o| row.owner_principal_id == o)
+                    && scope.is_none_or(|id| row.data_workspace_id == Some(id)))
+        );
+        if let Some(first) = rows.first() {
+            let item = store
+                .get_persistent_workspace(installation, tenant, first.workspace_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(first, &item);
+            assert_eq!(calls.load(Ordering::SeqCst), selects + 1);
+        }
+    }
+    assert_eq!(counts, [1; 5]);
+}

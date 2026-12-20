@@ -60,6 +60,7 @@ walkdir = "2"
 zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+rusqlite = { version = "0.41.1", features = ["trace"] }
 tower = { version = "0.5", features = ["util"] }
 
 [[example]]
