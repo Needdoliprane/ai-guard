@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ai-guard-unleash-workspace-worker
+  namespace: ai-guard
+imagePullSecrets:
+  - name: ovtp-registry-pull
