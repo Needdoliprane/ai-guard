@@ -21,7 +21,7 @@ const running = session_id => ({
   image_ref: "test", exec_count: 0, checkpoint_count: 0,
 });
 
-async function dashboard(overrides) {
+async function dashboard(overrides, locale = "fr") {
   const slots = [], effects = [];
   let cursor, tree;
   function useState(initial) {
@@ -43,7 +43,7 @@ async function dashboard(overrides) {
       return effect;
     }, deps),
   };
-  const view = {}, i18n = { locale: "fr", t: key => key };
+  const view = {}, i18n = { locale, t: key => key };
   load(view, name => {
     if (name === "react") return hooks;
     if (name.endsWith(".tsx")) return { useI18n: () => i18n, useToast: () => ({ success() {}, error() {} }) };
@@ -505,3 +505,38 @@ test("persistent workspace row exposes safe UI proxy link when RUNNING and struc
   assert.equal(drawer.summary.primaryRefId, uuid);
   assert.ok(drawer.techEntries.some(e => e.value === "b".repeat(64)));
 });
+
+function persistentReadState(ui) {
+  const states = [];
+  function walk(node) {
+    if (!node?.props) return;
+    if (node.props.role === "status") states.push(node.props.children);
+    if (["Aucune session isolée active", "No active isolated sessions"].includes(node.props.title)) states.push("empty");
+    if (node.props["data-testid"] === "ps-load-error" && node.props.role === "alert") states.push("error");
+    if (node.props["data-testid"] === "persistent-session-card") states.push("row");
+    for (const child of [node.props.children].flat(2)) walk(child);
+  }
+  walk({ props: ui.get("persistent-sessions-section") });
+  return states;
+}
+
+for (const [locale, pending] of [
+  ["fr", "Chargement des sessions isolées…"], ["en", "Loading isolated sessions…"],
+]) {
+  test(`persistent loading shows one status through failure, retry and an empty result in ${locale}`, async () => {
+    const first = Promise.withResolvers(), second = Promise.withResolvers();
+    let calls = 0;
+    const ui = await dashboard({ persistentSessions: () => (++calls === 1 ? first : second).promise }, locale);
+    assert.deepEqual(persistentReadState(ui), [pending]);
+    first.reject(new Error("Service unavailable"));
+    await ui.settle();
+    assert.deepEqual(persistentReadState(ui), ["error"]);
+    ui.get("ps-load-error").children.find(child => child.props.onClick).props.onClick();
+    await ui.settle();
+    assert.deepEqual(persistentReadState(ui), [pending]);
+    second.resolve([]);
+    await ui.settle();
+    assert.deepEqual(persistentReadState(ui), ["empty"]);
+    assert.equal(calls, 2);
+  });
+}

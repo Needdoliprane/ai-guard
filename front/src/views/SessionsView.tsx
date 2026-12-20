@@ -301,7 +301,10 @@ export function SessionsView({
     if (!hasLoadedOnceRef.current) {
       setSessionsLoading(true);
       if (offers.prepare && context.mode === "personal") setTargetsLoading(true);
-      if (persistentEnabled) setPsLoading(true);
+    }
+    if (persistentEnabled) {
+      setPsLoading(true);
+      setPsReadFailed(false);
     }
 
     const workspacesEnabled = capabilities?.features.aifm_mode2_enabled !== false;
