@@ -42,6 +42,7 @@ RUN cargo build --jobs "$CARGO_BUILD_JOBS" --release --locked --bin agentsandbox
 
 FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 LABEL ai-guard.image.recipe="images/control.Dockerfile"
+ARG CVE_BASE_REFRESH=0
 RUN DEBIAN_FRONTEND=noninteractive apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get upgrade --yes \
     && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends ca-certificates libgcc-s1 \
