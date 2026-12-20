@@ -783,14 +783,96 @@ async fn auth5_startup_stale_cas_refuses_without_changing_revision_head_incarnat
     owner.drain().await.unwrap();
 }
 
+// CLD-088: one realm account without membership floods unscoped; every later
+// startup incarnation must still be funded by the half attempts cannot spend.
+#[test]
+fn non_member_flood_cannot_spend_the_startup_incarnation_half() {
+    let fixture = OwnedFixture::native(16);
+    let path = fixture.source.descriptor().storage_binding.path();
+    let installation = fixture.source.descriptor().installation_id;
+    let policy = fixture.audit.inner.policy.clone();
+    let epoch = fixture.owner.try_write_epoch().unwrap();
+    let mut attempts = 0;
+    let refusal = loop {
+        let b = AuthenticationSessionBindingV1 {
+            session_id: Uuid::new_v4(),
+            access_fingerprint: AuthenticationTokenFingerprintV1::access_token(&format!(
+                "synthetic-non-member-{attempts}"
+            )),
+            ..binding()
+        };
+        let initial = AuthenticationRecordV1 {
+            principal: None,
+            ..intention(&b, AuthenticationActionV1::SessionAdmission)
+        };
+        let candidates = AuthenticationTenantCandidatesV1::from_verified_memberships(
+            b.principal.clone(),
+            vec![],
+        )
+        .unwrap();
+        let pending = match fixture.audit.begin_verified_initial_with_candidates_owned(
+            &epoch,
+            &fixture.source,
+            initial.clone(),
+            b.principal.clone(),
+            b.access_fingerprint,
+            candidates,
+        ) {
+            Ok(pending) => pending,
+            Err(error) => break error,
+        };
+        fixture
+            .audit
+            .append_typed_owned(
+                &epoch,
+                &fixture.source,
+                result(
+                    &initial,
+                    pending.receipt,
+                    b.principal,
+                    AuthenticationOutcomeV1::Rejected,
+                    AuthenticationReasonV1::NoMembership,
+                ),
+            )
+            .unwrap();
+        attempts += 1;
+        assert!(attempts < 64, "the unscoped part never refused an attempt");
+    };
+    assert_eq!(
+        refusal.downcast_ref::<AuthenticationAuditFailureV1>(),
+        Some(&AuthenticationAuditFailureV1::Capacity)
+    );
+    drop(fixture.audit);
+    let startup = AuthenticationAudit::open_review_startup(
+        &path,
+        installation,
+        policy,
+        Redactor::new(vec![]),
+        &fixture.source,
+    )
+    .unwrap();
+    let mut startups = 0;
+    while startup
+        .append_incarnation(&epoch, &fixture.source, Uuid::new_v4(), startups + 1)
+        .is_ok()
+    {
+        startups += 1;
+    }
+    assert!(
+        startups >= 16 / 2,
+        "{attempts} non-member attempts left {startups} startups"
+    );
+}
+
 // Break: charging an authority incarnation consumes the already-promised unscoped terminal slot.
 #[test]
 fn authority_charge_preserves_existing_unscoped_terminal_promise() {
     use crate::human_authority::{HumanSourcesConfigurationV1, OwnedHumanSources};
 
-    // Unscoped capacity = 4: 1 native anchor + 1 rev-1 incarnation + 1 unscoped initial
-    // + 1 reserved terminal promise leaves zero spare slots for another incarnation.
-    let fixture = OwnedFixture::native(4);
+    // Unscoped capacity = 8: 1 native anchor + 1 rev-1 incarnation + 1 unscoped initial
+    // + 1 reserved terminal promise fill the half an attempt may use; four more
+    // startups then leave zero spare slots for another incarnation.
+    let fixture = OwnedFixture::native(8);
     let path = fixture.source.descriptor().storage_binding.path();
     let installation = fixture.source.descriptor().installation_id;
     let policy = fixture.audit.inner.policy.clone();
@@ -826,8 +908,13 @@ fn authority_charge_preserves_existing_unscoped_terminal_promise() {
         &fixture.source,
     )
     .unwrap();
+    for revision in 1..5 {
+        startup
+            .append_incarnation(&epoch, &fixture.source, Uuid::new_v4(), revision)
+            .unwrap();
+    }
     let error = startup
-        .append_incarnation(&epoch, &fixture.source, Uuid::new_v4(), 1)
+        .append_incarnation(&epoch, &fixture.source, Uuid::new_v4(), 5)
         .unwrap_err();
     assert_eq!(
         error.downcast_ref::<AuthenticationAuditFailureV1>(),
@@ -835,7 +922,10 @@ fn authority_charge_preserves_existing_unscoped_terminal_promise() {
     );
     let audit = startup.retain(&epoch, &fixture.source).unwrap();
     let access = AuthenticationSourceAccess::write(&epoch, &fixture.source).unwrap();
-    assert_eq!(audit.verify_owned(&access).unwrap(), before);
+    assert_eq!(
+        audit.verify_owned(&access).unwrap().records,
+        before.records + 4
+    );
     audit
         .append_typed_owned(
             &epoch,
@@ -852,7 +942,7 @@ fn authority_charge_preserves_existing_unscoped_terminal_promise() {
     let access = AuthenticationSourceAccess::write(&epoch, &fixture.source).unwrap();
     assert_eq!(
         audit.verify_owned(&access).unwrap().records,
-        before.records + 1
+        before.records + 5
     );
     assert_eq!(audit.format_version_owned(&access).unwrap(), 5);
     drop(epoch);
@@ -860,7 +950,7 @@ fn authority_charge_preserves_existing_unscoped_terminal_promise() {
 
     // Reopening under a brand-new owner while an unscoped terminal promise is pending
     // must likewise refuse append_incarnation with Capacity without mutating SQLite.
-    let reopen_fixture = OwnedFixture::native(4);
+    let reopen_fixture = OwnedFixture::native(8);
     let closure = reopen_fixture.source.closure().clone();
     let reopen_path = closure.sources[0].storage_binding.path();
     let reopen_installation = closure.installation_id;
@@ -886,6 +976,20 @@ fn authority_charge_preserves_existing_unscoped_terminal_promise() {
                 candidates2,
             )
             .unwrap();
+        drop(reopen_fixture.audit);
+        let startup = AuthenticationAudit::open_review_startup(
+            &reopen_path,
+            reopen_installation,
+            reopen_policy.clone(),
+            Redactor::new(vec![]),
+            &reopen_fixture.source,
+        )
+        .unwrap();
+        for revision in 1..5 {
+            startup
+                .append_incarnation(&epoch2, &reopen_fixture.source, Uuid::new_v4(), revision)
+                .unwrap();
+        }
     }
     let observer = rusqlite::Connection::open_with_flags(
         &reopen_path,
@@ -919,7 +1023,6 @@ fn authority_charge_preserves_existing_unscoped_terminal_promise() {
         files,
     )
     .unwrap();
-    drop(reopen_fixture.audit);
     drop(reopen_fixture.source);
     drop(reopen_fixture.owner);
     let new_owner = OwnedHumanSources::acquire(manifest, actual).unwrap();
@@ -936,7 +1039,7 @@ fn authority_charge_preserves_existing_unscoped_terminal_promise() {
     )
     .unwrap();
     let reopen_err = new_startup
-        .append_incarnation(&new_epoch, &new_source, Uuid::new_v4(), 1)
+        .append_incarnation(&new_epoch, &new_source, Uuid::new_v4(), 5)
         .unwrap_err();
     assert_eq!(
         reopen_err.downcast_ref::<AuthenticationAuditFailureV1>(),
