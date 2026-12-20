@@ -2024,7 +2024,7 @@ impl PersistentSessionManager {
                 if remove_workspace_volume {
                     self.runtime.remove_volume(&rec.workspace_volume)?;
                 }
-                self.store.mark_terminated(
+                let committed = self.store.record_termination(
                     &rec.tenant_id,
                     rec.session_id,
                     PersistentSessionStateV1::Expired,
@@ -2035,7 +2035,9 @@ impl PersistentSessionManager {
                 if let Ok(mut cache) = self.active_cache.lock() {
                     cache.remove(&rec.session_id);
                 }
-                summary.expired_sessions.push(rec.session_id);
+                if committed {
+                    summary.expired_sessions.push(rec.session_id);
+                }
             }
         }
         Ok(summary)

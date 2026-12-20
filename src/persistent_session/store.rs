@@ -367,6 +367,27 @@ impl PersistentSessionStore {
         actor_id: &str,
         now_ms: i64,
     ) -> Result<(), PersistentSessionError> {
+        self.record_termination(
+            tenant_id,
+            session_id,
+            terminal_state,
+            reason,
+            actor_id,
+            now_ms,
+        )
+        .map(|_| ())
+    }
+
+    /// True only when this transaction committed the transition.
+    pub(super) fn record_termination(
+        &self,
+        tenant_id: &str,
+        session_id: Uuid,
+        terminal_state: PersistentSessionStateV1,
+        reason: &str,
+        actor_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, PersistentSessionError> {
         let tenant_store = self
             .open_existing_tenant(tenant_id)?
             .ok_or(PersistentSessionError::NotFound(session_id))?;
@@ -991,7 +1012,7 @@ impl TenantPersistentSessionStore {
         reason: &str,
         actor_id: &str,
         now_ms: i64,
-    ) -> Result<(), PersistentSessionError> {
+    ) -> Result<bool, PersistentSessionError> {
         let mut conn = self
             .conn
             .lock()
@@ -999,11 +1020,13 @@ impl TenantPersistentSessionStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
-        // A late runtime probe must preserve a stop already committed by another caller.
-        if terminal_state == PersistentSessionStateV1::Stopped
-            && !self.current_state(&tx, session_id)?.is_active()
+        // An overlapping stop or reaper may already have finalized this session.
+        if matches!(
+            terminal_state,
+            PersistentSessionStateV1::Stopped | PersistentSessionStateV1::Expired
+        ) && !self.current_state(&tx, session_id)?.is_active()
         {
-            return Ok(());
+            return Ok(false);
         }
         let safe_reason: String = reason.chars().take(256).collect();
         tx.execute(
@@ -1030,7 +1053,7 @@ impl TenantPersistentSessionStore {
         )?;
         tx.commit()
             .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
-        Ok(())
+        Ok(true)
     }
 
     fn append_audit(
