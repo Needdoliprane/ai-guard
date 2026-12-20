@@ -974,6 +974,19 @@ pub fn extract_workspace_with_report_checking_secrets<R: Read>(
     let original = original
         .canonicalize()
         .context("original project must still be identifiable")?;
+    extract_new_export(reader, destination, Some(&original), limits, known_secrets)
+}
+
+/// Publish an untrusted archive into a brand-new directory under the export
+/// policy. `None`: no host project exists (Kubernetes PVC export).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn extract_new_export<R: Read>(
+    reader: R,
+    destination: &Path,
+    original: Option<&Path>,
+    limits: Limits,
+    known_secrets: &[String],
+) -> Result<ExportReport> {
     let name = destination
         .file_name()
         .context("export needs a new directory name")?;
@@ -984,7 +997,7 @@ pub fn extract_workspace_with_report_checking_secrets<R: Read>(
         .canonicalize()
         .context("export parent must already exist")?;
     let destination = parent.join(name);
-    if destination.starts_with(&original) {
+    if original.is_some_and(|original| destination.starts_with(original)) {
         bail!("export into the original project is forbidden; choose a separate directory");
     }
     if fs::symlink_metadata(&destination).is_ok() {

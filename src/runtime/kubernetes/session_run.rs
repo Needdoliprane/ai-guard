@@ -205,9 +205,8 @@ pub(crate) enum SessionExportEndV2 {
     DestinationFailed,
 }
 
-/// Drives a protocol v3 ExportPod, verifies archive SHA-256 and `scan_workspace_archive`,
-/// and extracts into a brand-new exclusive destination directory (never overwriting an
-/// existing directory or following symlinks).
+/// Drives a protocol v3 ExportPod, verifies archive SHA-256 and publishes the
+/// worker tree into a brand-new destination under the local export policy.
 pub(crate) async fn run_export(
     mut channel: SessionChannelV3,
     destination: &Path,
@@ -322,91 +321,30 @@ pub(crate) async fn run_export(
     report
 }
 
+/// The worker wrote this tree: publish it only through the local export
+/// policy (reserved names such as `.git` omitted, Git-shaped trees refused,
+/// files `0644`, atomic publication, nothing published on refusal).
 fn extract_export_archive(
     archive: &[u8],
     destination: &Path,
 ) -> Result<(usize, u64, String), SessionExportEndV2> {
     use sha2::{Digest, Sha256};
-    use std::io::{Read, Write};
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-    let manifest =
-        crate::workspace::scan_workspace_archive(archive, crate::workspace::Limits::default())
-            .map_err(|_| SessionExportEndV2::InvalidArchive)?;
-    let manifest_bytes =
-        serde_json::to_vec(&manifest).map_err(|_| SessionExportEndV2::InvalidArchive)?;
-    let manifest_sha256 = hex::encode(Sha256::digest(&manifest_bytes));
 
     // Destination MUST be brand-new (never overwrite the original project).
     if destination.exists() || destination.symlink_metadata().is_ok() {
         return Err(SessionExportEndV2::DestinationFailed);
     }
-    std::fs::create_dir(destination).map_err(|_| SessionExportEndV2::DestinationFailed)?;
-    let mut files = 0_usize;
-    let mut bytes = 0_u64;
-    let mut entries = tar::Archive::new(archive);
-    for entry in entries
-        .entries()
-        .map_err(|_| SessionExportEndV2::InvalidArchive)?
-    {
-        let mut entry = entry.map_err(|_| SessionExportEndV2::InvalidArchive)?;
-        let rel = entry
-            .path()
-            .map_err(|_| SessionExportEndV2::InvalidArchive)
-            .and_then(|p| {
-                crate::workspace::validate_relative_path(&p)
-                    .map_err(|_| SessionExportEndV2::InvalidArchive)
-            })?;
-        let target = destination.join(&rel);
-        let kind = entry.header().entry_type();
-        if kind.is_dir() {
-            std::fs::create_dir_all(&target).map_err(|_| SessionExportEndV2::DestinationFailed)?;
-            continue;
-        }
-        if !kind.is_file() {
-            return Err(SessionExportEndV2::InvalidArchive);
-        }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|_| SessionExportEndV2::DestinationFailed)?;
-        }
-        let key = rel.to_str().ok_or(SessionExportEndV2::InvalidArchive)?;
-        let fp = manifest
-            .get(key)
-            .ok_or(SessionExportEndV2::InvalidArchive)?;
-        let mode = match fp.mode {
-            Some(m @ (0o644 | 0o755)) => m,
-            _ => return Err(SessionExportEndV2::InvalidArchive),
-        };
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&target)
-            .map_err(|_| SessionExportEndV2::DestinationFailed)?;
-        let mut buf = [0_u8; 16 * 1024];
-        let mut written = 0_u64;
-        let mut hasher = Sha256::new();
-        loop {
-            let n = entry
-                .read(&mut buf)
-                .map_err(|_| SessionExportEndV2::InvalidArchive)?;
-            if n == 0 {
-                break;
-            }
-            written += n as u64;
-            hasher.update(&buf[..n]);
-            file.write_all(&buf[..n])
-                .map_err(|_| SessionExportEndV2::DestinationFailed)?;
-        }
-        if written != fp.bytes || hex::encode(hasher.finalize()) != fp.sha256 {
-            return Err(SessionExportEndV2::InvalidArchive);
-        }
-        file.set_permissions(std::fs::Permissions::from_mode(mode))
-            .map_err(|_| SessionExportEndV2::DestinationFailed)?;
-        files += 1;
-        bytes += written;
-    }
-    Ok((files, bytes, manifest_sha256))
+    let limits = crate::workspace::Limits::default();
+    let report = crate::workspace::extract_new_export(archive, destination, None, limits, &[])
+        .map_err(|_| SessionExportEndV2::InvalidArchive)?;
+    let manifest_bytes =
+        serde_json::to_vec(&report.manifest).map_err(|_| SessionExportEndV2::InvalidArchive)?;
+    let bytes = report.manifest.values().map(|file| file.bytes).sum();
+    Ok((
+        report.manifest.len(),
+        bytes,
+        hex::encode(Sha256::digest(&manifest_bytes)),
+    ))
 }
 
 impl Run<'_> {

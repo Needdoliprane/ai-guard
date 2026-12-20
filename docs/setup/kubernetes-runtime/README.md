@@ -929,7 +929,10 @@ Session Pod (`kubernetes-session-v3`), after Ready:
 A `stop` before `start` is answered by `refused` with `stopped`. Export Pod
 (`kubernetes-workspace-export-v3`): broker `start` (or `stop`), then worker
 ARCHIVE frames and `archive_end` with the byte count and SHA-256 of the tar it
-wrote, or `refused`. In both modes nothing is sent after Ready until the broker
+wrote, or `refused`. The broker publishes that worker-written tree only through
+the local export policy (reserved names omitted, Git-directory-shaped trees
+refused, files `0644`, atomic publication into a new directory). In both modes
+nothing is sent after Ready until the broker
 speaks. The broker bracket therefore stays as in section 11: a byte after
 Ready and before identity two is refused.
 
