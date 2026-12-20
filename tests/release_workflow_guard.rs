@@ -1807,7 +1807,7 @@ fn aud_guard_011_slsa_and_spdx_jq_filters_reject_wrong_revision_and_missing_fiel
 }
 
 const CANONICAL_RENDER_SCRIPT_SHA256: &str =
-    "8f35109f302dd1dd666bfbeb214cec5fea4026392ae60f7fa8e543e8a65f8031";
+    "67e044dfdb9dbcfc044fa7f2b7db946d3a0c1b21b35f69079f99f3306cd16574";
 
 #[test]
 fn ovpt_release_v1_canonical_script_sha256_and_manifest_contract() {
@@ -1935,7 +1935,7 @@ fn ovpt_release_v1_workflow_enforces_github_hosted_sha_pinning_scout_sbom_slsa_a
     for required in [
         "push:\n    tags:\n      - 'v[0-9]+.[0-9]+.[0-9]+*'",
         "dry_run:",
-        "RENDER_SCRIPT_SHA256: 8f35109f302dd1dd666bfbeb214cec5fea4026392ae60f7fa8e543e8a65f8031",
+        "RENDER_SCRIPT_SHA256: 67e044dfdb9dbcfc044fa7f2b7db946d3a0c1b21b35f69079f99f3306cd16574",
         "python3 .github/scripts/render_release_notes.py",
         "--manifest .github/release-manifest.json",
         "--fail-on-gate",
@@ -2096,6 +2096,124 @@ fn ovpt_release_v1_workflow_enforces_github_hosted_sha_pinning_scout_sbom_slsa_a
         assert!(
             push_text.lines().any(|line| line == expected),
             "push tag selection missing {expected}; got:\n{push_text}"
+        );
+    }
+
+    // Case C: CalVer vYY.MM.DD.FIX dry_run=true (v26.12.20.0-rc.0) and live push (v26.12.20.0)
+    let out_calver_dry = scratch.path().join("out-calver-dry.txt");
+    let res_calver_dry = Command::new("/bin/bash")
+        .arg("-c")
+        .arg(selection)
+        .env_clear()
+        .envs([
+            ("PATH", "/usr/bin:/bin"),
+            ("LC_ALL", "C.UTF-8"),
+            ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+            ("GITHUB_REF", "refs/heads/main"),
+            ("INPUT_TAG", "v26.12.20.0-rc.0"),
+            ("INPUT_VERSION", ""),
+            ("INPUT_RELEASE_NAME", ""),
+            ("INPUT_PRERELEASE", "auto"),
+            ("INPUT_DRAFT", "true"),
+            ("INPUT_DRY_RUN", "true"),
+            ("INPUT_RELEASE_NOTES", ""),
+            ("INPUT_PLATFORMS", "all"),
+        ])
+        .env("TMPDIR", scratch.path())
+        .env("GITHUB_OUTPUT", &out_calver_dry)
+        .output()
+        .expect("run verify selection for CalVer dry_run=true");
+    assert_eq!(
+        res_calver_dry.status.code(),
+        Some(0),
+        "CalVer dry_run selection failed: {}",
+        String::from_utf8_lossy(&res_calver_dry.stderr)
+    );
+    let calver_dry_text = fs::read_to_string(&out_calver_dry).unwrap();
+    for expected in [
+        "tag=v26.12.20.0-rc.0",
+        "tag_mode=dry_run",
+        "dry_run=true",
+        "prerelease=true",
+    ] {
+        assert!(
+            calver_dry_text.lines().any(|line| line == expected),
+            "CalVer dry_run selection missing {expected}; got:\n{calver_dry_text}"
+        );
+    }
+
+    let out_calver_push = scratch.path().join("out-calver-push.txt");
+    let res_calver_push = Command::new("/bin/bash")
+        .arg("-c")
+        .arg(selection)
+        .env_clear()
+        .envs([
+            ("PATH", "/usr/bin:/bin"),
+            ("LC_ALL", "C.UTF-8"),
+            ("GITHUB_EVENT_NAME", "push"),
+            ("GITHUB_REF", "refs/tags/v26.12.20.0"),
+            ("INPUT_TAG", ""),
+            ("INPUT_VERSION", ""),
+            ("INPUT_RELEASE_NAME", ""),
+            ("INPUT_PRERELEASE", ""),
+            ("INPUT_DRAFT", ""),
+            ("INPUT_DRY_RUN", "true"),
+            ("INPUT_RELEASE_NOTES", ""),
+            ("INPUT_PLATFORMS", ""),
+        ])
+        .env("TMPDIR", scratch.path())
+        .env("GITHUB_OUTPUT", &out_calver_push)
+        .output()
+        .expect("run verify selection for CalVer push tag");
+    assert_eq!(
+        res_calver_push.status.code(),
+        Some(0),
+        "CalVer push tag selection failed: {}",
+        String::from_utf8_lossy(&res_calver_push.stderr)
+    );
+    let calver_push_text = fs::read_to_string(&out_calver_push).unwrap();
+    for expected in [
+        "tag=v26.12.20.0",
+        "tag_mode=existing",
+        "dry_run=false",
+        "keep_draft=false",
+        "prerelease=false",
+    ] {
+        assert!(
+            calver_push_text.lines().any(|line| line == expected),
+            "CalVer push tag selection missing {expected}; got:\n{calver_push_text}"
+        );
+    }
+
+    // Case D: Reject invalid CalVer tags (4-digit year, invalid month, missing v prefix)
+    for bad_tag in ["v2026.12.20.0", "v26.13.01.0", "26.12.20.0", "v26.12.32.0"] {
+        let out_bad = scratch.path().join(format!("out-bad-{bad_tag}.txt"));
+        let res_bad = Command::new("/bin/bash")
+            .arg("-c")
+            .arg(selection)
+            .env_clear()
+            .envs([
+                ("PATH", "/usr/bin:/bin"),
+                ("LC_ALL", "C.UTF-8"),
+                ("GITHUB_EVENT_NAME", "workflow_dispatch"),
+                ("GITHUB_REF", "refs/heads/main"),
+                ("INPUT_TAG", bad_tag),
+                ("INPUT_VERSION", ""),
+                ("INPUT_RELEASE_NAME", ""),
+                ("INPUT_PRERELEASE", "auto"),
+                ("INPUT_DRAFT", "true"),
+                ("INPUT_DRY_RUN", "true"),
+                ("INPUT_RELEASE_NOTES", ""),
+                ("INPUT_PLATFORMS", "all"),
+            ])
+            .env("TMPDIR", scratch.path())
+            .env("GITHUB_OUTPUT", &out_bad)
+            .output()
+            .expect("run verify selection for bad CalVer tag");
+        assert_eq!(
+            res_bad.status.code(),
+            Some(1),
+            "invalid CalVer tag {bad_tag} must be rejected"
         );
     }
 }
