@@ -867,6 +867,26 @@ impl OidcGateway {
         proof: &OidcHumanProof,
         owned: &human_sources::OwnedHumanGateway,
     ) -> ApiResult<()> {
+        // Fast fail-closed in-memory check before taking a read epoch so a
+        // genuinely expired, revoked, rotated or mapping-stale OIDC session is
+        // always refused with 401 even while another user holds the write gate.
+        {
+            let registry = self.registry.lock().map_err(|_| audit_unavailable())?;
+            let Some(session) = registry.sessions.get(&proof.authentication_id) else {
+                return Err(credential_invalid());
+            };
+            if session.proof.digest != proof.digest
+                || session.proof.generation != proof.generation
+                || session.proof.principal != proof.principal
+                || session.proof.mapping_revision != proof.mapping_revision
+                || proof.mapping_revision != self.config.mapping.revision
+                || session.proof.ceiling != proof.ceiling
+                || session.rotating
+                || !session_fresh(session)
+            {
+                return Err(credential_invalid());
+            }
+        }
         owned.with_authentication_read_retryable(|source| {
             self.reauthenticate_at_retryable(proof, Some(source))
         })

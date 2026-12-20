@@ -493,7 +493,7 @@ impl OwnedHumanGateway {
                     );
                     continue;
                 }
-                Err(_) => return Err(unavailable()),
+                Err(error) => return Err(epoch_failure(error)),
             };
             let access =
                 AuthenticationSourceAccess::read(&epoch, source).map_err(|_| unavailable())?;

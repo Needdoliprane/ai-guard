@@ -399,3 +399,11 @@ test("UX-18/19 (M74): localized FR modal control errors (audit_unavailable) & ca
   assert.match(darkBlock, /--ink:\s*#f2f4eb;/i);
   assert.match(darkBlock, /--focus-ring:\s*#8a8aff;/i);
 });
+
+test("P2-CONC-01 (M159): App.tsx clears stale context cards immediately on invalidation and cleanly reloads identity without auto-select", () => {
+  const appSrc = readFileSync(join(frontRoot, "src", "App.tsx"), "utf8");
+  assert.match(appSrc, /reloadingIdentityOnInvalidation/);
+  assert.match(appSrc, /setIdentity\(\(prev\) => \(prev \? \{ \.\.\.prev, contexts: \[\] \} : prev\)\)/);
+  assert.match(appSrc, /!client\.readBudgetStopped/);
+  assert.match(appSrc, /client\s*\.\s*identity\(\)/);
+});

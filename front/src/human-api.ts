@@ -159,6 +159,7 @@ export class HumanApiClient {
   static readonly #abortUnwindGraceMs = 300;
   static readonly #maxAbortUnwindGraceMs = 4000;
   static readonly #transientCapacityRetryDelaysMs = [400, 900] as const;
+  static readonly #transientBusyRetryDelaysMs = [400, 1200, 2500] as const;
   #token: string;
   #fetcher: typeof fetch;
   #handlers: Handlers;
@@ -211,11 +212,15 @@ export class HumanApiClient {
     }
     if (error.status === 401) { this.close(); this.#handlers.onAuthentication(error); }
     else if (withdrawOffers || ["context_required", "context_invalid", "context_expired", "context_revoked"].includes(error.code)) {
+      let clearedIdentity: HumanIdentity | undefined;
       if (withdrawOffers) {
-        if (this.#identity) this.#identity = { ...this.#identity, contexts: [] };
+        if (this.#identity) {
+          this.#identity = { ...this.#identity, contexts: [] };
+          clearedIdentity = structuredClone(this.#identity);
+        }
         this.#operatorReadAllowed = false;
       }
-      this.clearContext(); this.#handlers.onContextInvalidated(error);
+      this.clearContext(); this.#handlers.onContextInvalidated(error, clearedIdentity);
     }
     throw error;
   }
@@ -486,14 +491,17 @@ export class HumanApiClient {
         let value: unknown = null;
         try { value = (await this.#json(response, snapshot)).value; } catch { this.#assert(snapshot); }
         const parsedError = this.#parseError(value, response.status);
-        const retryDelayMs = HumanApiClient.#transientCapacityRetryDelaysMs[attempt];
-        if (
-          isRetryableRead &&
-          retryDelayMs !== undefined &&
+        const retryDelayMs =
           parsedError.status === 429 &&
           parsedError.code === "capacity_exhausted" &&
           parsedError.retryAction === "retry"
-        ) {
+            ? HumanApiClient.#transientCapacityRetryDelaysMs[attempt]
+            : parsedError.status === 503 &&
+                parsedError.code === "identity_unavailable" &&
+                parsedError.retryAction === "retry"
+              ? HumanApiClient.#transientBusyRetryDelaysMs[attempt]
+              : undefined;
+        if (isRetryableRead && retryDelayMs !== undefined) {
           attempt += 1;
           await this.#sleepAbortable(retryDelayMs, queueSignal, snapshot);
           continue;

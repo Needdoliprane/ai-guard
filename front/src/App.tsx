@@ -275,6 +275,7 @@ function WorkspaceApp() {
       setMobileMenuOpen(false);
       setUsageNavigation(INITIAL_USAGE_NAVIGATION);
 
+      let reloadingIdentityOnInvalidation = false;
       const client = new HumanApiClient(bearer, {
         onAuthentication: (err) => {
           if (apiRef.current !== client) return;
@@ -295,8 +296,37 @@ function WorkspaceApp() {
           setPaletteOpen(false);
           setSimulatorOpen(false);
           setUsageNavigation(INITIAL_USAGE_NAVIGATION);
-          if (freshIdentity) setIdentity(freshIdentity);
+          // P2-CONC-01: never keep stale unselectable context cards when offers were
+          // withdrawn or invalidated. Immediately reflect the cleared/fresh identity,
+          // then cleanly reload `/api/v1/human/identity` (without auto-selecting any
+          // context, preserving explicit human confirmation).
+          if (freshIdentity) {
+            setIdentity(freshIdentity);
+          } else {
+            setIdentity((prev) => (prev ? { ...prev, contexts: [] } : prev));
+          }
           toast.info(errorMessage(err, localeRef.current));
+          if (
+            (!freshIdentity || freshIdentity.contexts.length === 0) &&
+            !client.readBudgetStopped &&
+            !reloadingIdentityOnInvalidation
+          ) {
+            reloadingIdentityOnInvalidation = true;
+            setIdentityLoading(true);
+            void client
+              .identity()
+              .then((reloaded) => {
+                if (apiRef.current !== client) return;
+                setIdentity(reloaded);
+              })
+              .catch(() => {
+                // Fail-closed: keep contexts empty until explicit retry ("Relire mes accès").
+              })
+              .finally(() => {
+                reloadingIdentityOnInvalidation = false;
+                if (apiRef.current === client) setIdentityLoading(false);
+              });
+          }
         },
         onReadBudgetExhausted: (err) => {
           toast.error(errorMessage(err, localeRef.current));
