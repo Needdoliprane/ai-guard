@@ -104,3 +104,32 @@ for (const [source, factory, item, cap] of [
     assert.equal(loaded(), cap * 100 - 1);
   });
 }
+
+for (const [source, factory, item] of [
+  ["workers", workersPage, fleetWorker], ["resources", resourcesPage, sessionResource],
+]) {
+  test(`${source} refreshes the inspected row when a later page overlaps it`, async () => {
+    let finish;
+    const api = {
+      workers: async () => workersPage([]), brokers: async () => brokersPage([]),
+      resources: async () => resourcesPage([]),
+      [source]: async cursor => cursor ? new Promise(resolve => { finish = resolve; })
+        : factory([{ ...item(1), revision: "17" }], { has_more: true, next_cursor: "next-a" }),
+    };
+    const draw = view("views/SupervisionView", "SupervisionView",
+      { api, context: adminContext(), principal, refreshSignal: 0 });
+    const drawer = () => draw().find(p => p.dataTestId === "supervision-inspection-drawer");
+    draw();
+    await setImmediate();
+    draw().find(p => p.onValueChange).onValueChange(source);
+    draw().find(p => p["data-testid"] === "supervision-more-" + source).onClick();
+    draw().find(p => p.children === "inspect").onClick();
+    const id = drawer().summary.primaryRefId;
+    assert.equal(drawer().rawJson.revision, "17");
+    finish(factory([item(2), { ...item(1), revision: "18" }]));
+    await setImmediate();
+    assert.equal(drawer().summary.primaryRefId, id);
+    assert.equal(drawer().rawJson.revision, "18");
+    assert.equal(draw().filter(p => p.children === "inspect").length, 2);
+  });
+}

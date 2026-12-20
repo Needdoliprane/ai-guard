@@ -194,6 +194,14 @@ export function SupervisionView({
         if (signal.aborted) return;
         windowRef.current = { ...windowRef.current, ...next };
         setPages(windowRef.current);
+        // The merge keeps existing positions, but replaces repeated rows with their latest values.
+        setDetail(current => {
+          if (current?.kind === "worker" && next.workers)
+            return { ...current, item: next.workers.items[current.index]! };
+          if (current?.kind === "resource" && next.resources)
+            return { ...current, item: next.resources.items[current.index]! };
+          return current;
+        });
         setMoreStatus(null);
       } catch (reason) {
         if (!signal.aborted) setMoreStatus(reason instanceof HumanSuperseded ? null :
