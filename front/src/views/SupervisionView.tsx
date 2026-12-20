@@ -68,9 +68,9 @@ export function SupervisionView({
   const defaultTab = canWorkers ? "workers" : canBrokers ? "brokers" : "resources";
   const [tab, setTab] = useState<string>(defaultTab);
   const [search, setSearch] = useState("");
-  const [workers, setWorkers] = useState<HumanWorker[]>([]);
-  const [brokers, setBrokers] = useState<HumanBroker[]>([]);
-  const [resources, setResources] = useState<HumanResource[]>([]);
+  const [workers, setWorkers] = useState<HumanWorker[] | null>(null);
+  const [brokers, setBrokers] = useState<HumanBroker[] | null>(null);
+  const [resources, setResources] = useState<HumanResource[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [detail, setDetail] = useState<DetailItem | null>(null);
@@ -95,21 +95,21 @@ export function SupervisionView({
     let firstErr: string | null = null;
     if (wRes.status === "fulfilled" && wRes.value) setWorkers(wRes.value.items);
     else if (wRes.status === "rejected" && !(wRes.reason instanceof HumanSuperseded)) {
-      setWorkers([]);
+      setWorkers(null);
       setDetail(null);
-      firstErr ??= wRes.reason instanceof Error ? wRes.reason.message : t("unavailable");
+      firstErr ??= (wRes.reason instanceof Error && wRes.reason.message.trim()) || t("unavailable");
     }
     if (bRes.status === "fulfilled" && bRes.value) setBrokers(bRes.value.items);
     else if (bRes.status === "rejected" && !(bRes.reason instanceof HumanSuperseded)) {
-      setBrokers([]);
+      setBrokers(null);
       setDetail(null);
-      firstErr ??= bRes.reason instanceof Error ? bRes.reason.message : t("unavailable");
+      firstErr ??= (bRes.reason instanceof Error && bRes.reason.message.trim()) || t("unavailable");
     }
     if (rRes.status === "fulfilled" && rRes.value) setResources(rRes.value.items);
     else if (rRes.status === "rejected" && !(rRes.reason instanceof HumanSuperseded)) {
-      setResources([]);
+      setResources(null);
       setDetail(null);
-      firstErr ??= rRes.reason instanceof Error ? rRes.reason.message : t("unavailable");
+      firstErr ??= (rRes.reason instanceof Error && rRes.reason.message.trim()) || t("unavailable");
     }
     // The drawer describes one row of the latest page, even if a refresh moved it.
     setDetail((current): DetailItem | null => {
@@ -147,7 +147,7 @@ export function SupervisionView({
 
   const filteredWorkers = useMemo(
     () =>
-      workers
+      (workers ?? [])
         .map((item, index) => ({
           item,
           index,
@@ -163,7 +163,7 @@ export function SupervisionView({
 
   const filteredBrokers = useMemo(
     () =>
-      brokers
+      (brokers ?? [])
         .map((item, index) => ({
           item,
           index,
@@ -179,7 +179,7 @@ export function SupervisionView({
 
   const filteredResources = useMemo(
     () =>
-      resources
+      (resources ?? [])
         .map((item, index) => ({
           item,
           index,
@@ -247,7 +247,7 @@ export function SupervisionView({
             >
               <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
               <span>{t("workers")}</span>
-              <span className="opacity-70 tabular-nums">{workers.length}</span>
+              <span className="opacity-70 tabular-nums">{workers?.length ?? "—"}</span>
             </Tabs.Trigger>
           ) : null}
           {canBrokers ? (
@@ -258,7 +258,7 @@ export function SupervisionView({
             >
               <Server className="h-3.5 w-3.5" aria-hidden="true" />
               <span>{t("brokers")}</span>
-              <span className="opacity-70 tabular-nums">{brokers.length}</span>
+              <span className="opacity-70 tabular-nums">{brokers?.length ?? "—"}</span>
             </Tabs.Trigger>
           ) : null}
           {canResources ? (
@@ -269,7 +269,7 @@ export function SupervisionView({
             >
               <Layers className="h-3.5 w-3.5" aria-hidden="true" />
               <span>{t("resources")}</span>
-              <span className="opacity-70 tabular-nums">{resources.length}</span>
+              <span className="opacity-70 tabular-nums">{resources?.length ?? "—"}</span>
             </Tabs.Trigger>
           ) : null}
         </Tabs.List>
@@ -279,7 +279,9 @@ export function SupervisionView({
         {/* Workers Tab */}
         {!loading && canWorkers ? (
           <Tabs.Content value="workers">
-            {filteredWorkers.length === 0 ? (
+            {workers === null ? (
+              <p>{t("unavailable")}</p>
+            ) : filteredWorkers.length === 0 ? (
               <div className="space-y-4">
                 <EmptyState
                   icon={<Cpu className="h-6 w-6" />}
@@ -385,7 +387,9 @@ export function SupervisionView({
         {/* Brokers Tab */}
         {!loading && canBrokers ? (
           <Tabs.Content value="brokers">
-            {filteredBrokers.length === 0 ? (
+            {brokers === null ? (
+              <p>{t("unavailable")}</p>
+            ) : filteredBrokers.length === 0 ? (
               <EmptyState
                 icon={<Server className="h-6 w-6" />}
                 title={t("noBrokersTitle")}
@@ -457,7 +461,9 @@ export function SupervisionView({
         {/* Resources Tab */}
         {!loading && canResources ? (
           <Tabs.Content value="resources">
-            {filteredResources.length === 0 ? (
+            {resources === null ? (
+              <p>{t("unavailable")}</p>
+            ) : filteredResources.length === 0 ? (
               <EmptyState icon={<Box className="h-6 w-6" />} title={t("noResourcesTitle")} description={t("noResourcesDesc")} />
             ) : (
               <Card className="overflow-hidden">
