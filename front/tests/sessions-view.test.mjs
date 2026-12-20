@@ -712,3 +712,40 @@ test("target picker distinguishes an unavailable first read from an exhausted ca
   assert.equal(picker().placeholder, "Aucune cible disponible");
   assert.equal(ui.get("sessions-load-error"), undefined);
 });
+
+for (const locale of ["fr", "en"]) {
+  test(`session resources retry the confirmed page and selected draft after a 503 in ${locale}`, async () => {
+    const calls = [];
+    const other = "33333333-3333-4333-8333-333333333333";
+    const ui = await dashboard({
+      persistentSessions: async () => [],
+      resources: async cursor => {
+        calls.push(cursor);
+        if (calls.length === 3) throw new HumanApiError(503, "unavailable", "Unavailable");
+        return cursor
+          ? { items: [resource(other), resource(secondUuid)], has_more: false, next_cursor: null }
+          : { items: [resource(uuid)], has_more: true, next_cursor: "page-b" };
+      },
+    }, locale);
+    const settle = async () => { await ui.settle(); await ui.settle(); };
+    ui.get("sessions-resources-next").onClick();
+    await settle();
+    ui.get(secondUuid).onClick();
+    await settle();
+    ui.get("session-instruction-input").onChange({ target: { value: "draft B" } });
+    ui.render();
+    ui.get("persistent-sessions-section").children.find(c => c.props.action).props.action.props.onClick();
+    await settle();
+    assert.equal(ui.get("session-instruction-input"), undefined);
+    ui.get("sessions-load-error").children.find(c => c.props?.onClick).props.onClick();
+    await settle();
+    assert.deepEqual(calls, [null, "page-b", "page-b", "page-b"]);
+    assert.ok(ui.get(secondUuid));
+    assert.equal(ui.get("session-instruction-input").value, "draft B");
+    ui.get("sessions-resources-prev").onClick();
+    await settle();
+    assert.ok(ui.get(uuid));
+    assert.equal(ui.get("session-instruction-input").value, "");
+    assert.equal(calls.at(-1), null);
+  });
+}

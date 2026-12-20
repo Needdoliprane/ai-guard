@@ -480,7 +480,10 @@ export function SessionsView({
     } else if (resourcesRes.status === "rejected" && !(resourcesRes.reason instanceof HumanSuperseded)) {
       setSessions([]);
       setResourcePage(null);
-      resourceHistory.current = [null];
+      // A server failure hides the rows but does not invalidate the last confirmed cursor.
+      if (!(resourcesRes.reason instanceof HumanApiError && resourcesRes.reason.status >= 500)) {
+        resourceHistory.current = [null];
+      }
       firstSessionErr = (resourcesRes.reason instanceof Error && resourcesRes.reason.message.trim()) || t("unavailable");
     }
     if (workersRes.status === "fulfilled" && workersRes.value) {
