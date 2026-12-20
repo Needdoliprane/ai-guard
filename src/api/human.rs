@@ -1132,6 +1132,14 @@ pub(super) fn reject_control_collision(
     }
     Ok(())
 }
+#[cfg(test)]
+pub(super) fn authenticate_oidc_for_test(
+    state: &GatewayState,
+    token: &str,
+) -> ApiResult<VerifiedHuman> {
+    authenticate_oidc(state, token)
+}
+
 fn authenticate_oidc(state: &GatewayState, token: &str) -> ApiResult<VerifiedHuman> {
     let owned = state.owned_human.as_ref();
     let oidc = state.oidc.as_ref().ok_or_else(|| {
@@ -1213,7 +1221,13 @@ fn reauthenticate_with_wait(
                     .as_ref()
                     .ok_or_else(human_sources::unavailable)?
                     .reauthenticate_owned(session, owned);
-                if result.is_err() {
+                // P2-CONC-01: only retire live OIDC contexts on actual authentication/authorization
+                // refusal (401/403). Transient 503 contention (e.g. another operator's concurrent
+                // `/auth/oidc/callback` write-epoch on NFSv4.1) still fails closed for this request
+                // without invalidating unrelated valid contexts.
+                if let Err((status, _)) = &result
+                    && matches!(*status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+                {
                     state.human.retire_oidc_contexts(session);
                 }
                 return result;

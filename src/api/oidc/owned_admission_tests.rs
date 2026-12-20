@@ -4552,3 +4552,165 @@ async fn m138_guard_telemetry_egress_follows_authorized_data_workspaces() -> any
     }
     Ok(())
 }
+
+/// P2-CONC-01: write-epoch contention during another user's `/auth/oidc/callback`
+/// must fail closed with transient 503 (`retry_action="retry"`) without retiring
+/// the active user's OIDC contexts, while real revocation/expiry still fails
+/// closed with 401 and retires contexts immediately even under contention.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_conc_01_write_epoch_contention_never_retires_oidc_contexts_and_real_revocation_stays_fail_closed()
+-> anyhow::Result<()> {
+    let files = owned_tempdir()?;
+    let root = files.path().join("native");
+    let (issuer, client) = prepare(&root, 16, false)?;
+    let (state, oidc, public, native) = owned_routers(&root).await?;
+
+    let reader = reader_token(&issuer, &client, "p2-conc-01-reader");
+    admit_native_session(&public, &native, &reader).await?;
+    let (id_status, identity) =
+        call(&public, "/api/v1/human/identity", Some(&reader), None).await?;
+    assert_eq!(id_status, StatusCode::OK, "{identity}");
+    let ctx_id = identity["contexts"]
+        .as_array()
+        .unwrap()
+        .first()
+        .expect("reader context")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let proof = oidc
+        .registry
+        .lock()
+        .unwrap()
+        .sessions
+        .values()
+        .find(|session| session.proof.digest == raw_digest(&reader))
+        .expect("reader proof")
+        .proof
+        .clone();
+    assert!(state.human.live_oidc_contexts(&proof) > 0);
+
+    // Baseline read succeeds.
+    let (base_status, base_body) = read_resources(&public, &reader, &ctx_id).await?;
+    assert_eq!(base_status, StatusCode::OK, "{base_body}");
+
+    // Obtain a real verified human proof BEFORE contention starts (exactly matching
+    // an in-flight request that passed `FromRequestParts` and reaches `reauthenticate`
+    // inside `resources_sync` / `egress` / `brokers` while another user's `/auth/oidc/callback`
+    // queues for the exclusive write epoch).
+    let verified = crate::api::human::authenticate_oidc_for_test(&state, &reader)
+        .expect("baseline OIDC authentication must succeed");
+
+    // 1. Reproduce NFSv4.1 /auth/oidc/callback write-epoch contention:
+    //    hold one read epoch while a concurrent authentication writer waits on the
+    //    exclusive write epoch (`writers_waiting > 0`), and invoke `reauthenticate`
+    //    via a concurrent reader request.
+    let owned = state.owned_human.as_ref().unwrap().clone();
+    let held_reader = owned.owner.try_read_epoch()?;
+    let owned_for_writer = owned.clone();
+    let writer_task = tokio::spawn(async move {
+        let write_epoch = owned_for_writer.authentication_write_epoch().await;
+        drop(write_epoch);
+    });
+    owned.write_epoch_waiting.notified().await;
+    // Wait briefly until `writers_waiting > 0` is visible to `try_read_epoch()`.
+    let spin_deadline = Instant::now() + Duration::from_secs(2);
+    while !owned.owner.has_writer_waiting() && Instant::now() < spin_deadline {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        owned.owner.has_writer_waiting(),
+        "writer must be queued on the human authority gate"
+    );
+
+    let busy_err = crate::api::human::reauthenticate(&state, &verified)
+        .expect_err("write-epoch contention must fail closed with 503");
+    assert_eq!(
+        busy_err.0,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "transient contention must return 503, got {:?}",
+        busy_err
+    );
+    assert_eq!(busy_err.1.0["error"]["code"], "identity_unavailable");
+    assert_eq!(
+        busy_err.1.0["error"]["retry_action"], "retry",
+        "transient GateBusy must guide clients to retry, got {}",
+        busy_err.1.0
+    );
+    assert!(
+        state.human.live_oidc_contexts(&proof) > 0,
+        "P2-CONC-01: transient 503 GateBusy must NEVER retire valid OIDC contexts"
+    );
+
+    // Release contention and let writer finish.
+    drop(held_reader);
+    writer_task.await?;
+
+    // Immediately after contention clears, the exact same context MUST still succeed (200 OK, never 403 context_revoked).
+    let (after_status, after_body) = read_resources(&public, &reader, &ctx_id).await?;
+    assert_eq!(
+        after_status,
+        StatusCode::OK,
+        "same context must remain valid after transient contention: {after_body}"
+    );
+
+    // 2. Concurrent OIDC admission of User B alongside User A reads must never return 403 context_revoked.
+    let peer = reader_token(&issuer, &client, "p2-conc-01-peer");
+    let pub_a = public.clone();
+    let reader_tok = reader.clone();
+    let ctx_a = ctx_id.clone();
+    let (admit_b, reads_a) =
+        tokio::join!(admit_native_session(&public, &native, &peer), async move {
+            let mut statuses = Vec::new();
+            for _ in 0..4 {
+                let (st, body) = read_resources(&pub_a, &reader_tok, &ctx_a).await?;
+                assert_ne!(
+                    st,
+                    StatusCode::FORBIDDEN,
+                    "concurrent OIDC admission must never cause 403 context_revoked: {body}"
+                );
+                assert!(
+                    st == StatusCode::OK || st == StatusCode::SERVICE_UNAVAILABLE,
+                    "unexpected status under concurrent OIDC admission: {st} {body}"
+                );
+                statuses.push(st);
+            }
+            anyhow::Ok(statuses)
+        });
+    admit_b?;
+    let _ = reads_a?;
+    assert!(
+        state.human.live_oidc_contexts(&proof) > 0,
+        "reader contexts must survive peer OIDC admission"
+    );
+    let (post_status, post_body) = read_resources(&public, &reader, &ctx_id).await?;
+    assert_eq!(post_status, StatusCode::OK, "{post_body}");
+
+    // 3. Fail-closed negative security oracle: real session expiry/revocation MUST STILL
+    //    return 401 credential_invalid and retire OIDC contexts immediately, even while a
+    //    write epoch is held.
+    oidc.registry
+        .lock()
+        .unwrap()
+        .sessions
+        .values_mut()
+        .find(|session| session.proof.digest == raw_digest(&reader))
+        .unwrap()
+        .proof
+        .deadline = Instant::now();
+    let write_gate = owned.owner.try_write_epoch()?;
+    let revoked_err = crate::api::human::reauthenticate(&state, &verified)
+        .expect_err("expired/revoked OIDC session must fail closed with 401");
+    drop(write_gate);
+    assert_eq!(
+        (revoked_err.0, revoked_err.1.0["error"]["code"].clone()),
+        (StatusCode::UNAUTHORIZED, json!("credential_invalid")),
+        "real expiry/revocation must return 401 credential_invalid even under held write epoch"
+    );
+    assert_eq!(
+        state.human.live_oidc_contexts(&proof),
+        0,
+        "real 401 refusal must retire all OIDC contexts immediately"
+    );
+    Ok(())
+}
