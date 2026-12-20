@@ -655,14 +655,11 @@ mod tests {
         );
     }
 
-    /// CLD-068: a CONNECT flood from one source IP must not cost one TokenReview each (then one
-    /// gateway evaluation and one durable audit row); the budget is a burst of 32, then 1 per 250 ms.
-    #[tokio::test]
-    async fn cld_068_one_source_ip_cannot_drive_unbounded_token_reviews() {
+    /// Mediator whose TokenReview peer rejects every token: `peer.requests()` counts the reviews.
+    fn forged_token_mediator(
+        peer: &SessionTestPeer,
+    ) -> (tempfile::TempDir, PreparedWebEgressMediator) {
         use crate::runtime::kubernetes::session_test_peer::PeerReply;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpStream;
-        let peer = SessionTestPeer::start().await;
         peer.respond(|_| PeerReply::json(201, &json!({"status": {"authenticated": false}})));
         let dir = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
@@ -689,21 +686,35 @@ mod tests {
             "k8s_token_file": k8s
         }))
         .unwrap();
-        let prepared = prepare_from_config(&cfg).unwrap();
+        (dir, prepare_from_config(&cfg).unwrap())
+    }
+
+    /// One CONNECT with a forged token, read until the mediator closes; false without TCP.
+    async fn forged_connect(addr: SocketAddr) -> bool {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(mut s) = tokio::net::TcpStream::connect(addr).await else {
+            return false;
+        };
+        let _ = s
+            .write_all(b"CONNECT docs.example.org:443 HTTP/1.1\r\nHost: docs.example.org:443\r\nProxy-Authorization: Bearer forged-token-0123456789\r\n\r\n")
+            .await;
+        let _ = s.read_to_end(&mut Vec::new()).await;
+        true
+    }
+
+    /// CLD-068: a CONNECT flood from one source IP must not cost one TokenReview each (then one
+    /// gateway evaluation and one durable audit row); the budget is a burst of 32, then 1 per 250 ms.
+    #[tokio::test]
+    async fn cld_068_one_source_ip_cannot_drive_unbounded_token_reviews() {
+        let peer = SessionTestPeer::start().await;
+        let (_dir, prepared) = forged_token_mediator(&peer);
         let listener = TcpListener::bind(prepared.listen_addr).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(serve_listener(listener, prepared.mediator));
-        let connect = || async move {
-            let mut s = TcpStream::connect(addr).await.unwrap();
-            let _ = s
-                .write_all(b"CONNECT docs.example.org:443 HTTP/1.1\r\nHost: docs.example.org:443\r\nProxy-Authorization: Bearer forged-token-0123456789\r\n\r\n")
-                .await;
-            let _ = s.read_to_end(&mut Vec::new()).await;
-        };
 
         let start = std::time::Instant::now();
         for _ in 0..100 {
-            connect().await;
+            assert!(forged_connect(addr).await);
         }
         let reviews = peer.requests().len();
         let budget = 32 + start.elapsed().as_millis() as usize / 250 + 1;
@@ -712,8 +723,65 @@ mod tests {
             "CLD-068: 100 back-to-back CONNECTs from one IP cost {reviews} TokenReviews (budget {budget})"
         );
         tokio::time::sleep(Duration::from_millis(300)).await;
-        connect().await;
+        assert!(forged_connect(addr).await);
         assert_eq!(peer.requests().len(), reviews + 1, "the budget refills");
+        server.abort();
+    }
+
+    /// CLD-068: the listener keeps one budget per source IP, closed at accept when spent. A
+    /// dual-stack listener sees 127.0.0.1 as ::ffff:127.0.0.1, another IP than ::1.
+    #[tokio::test]
+    async fn cld_068_listener_keeps_one_budget_per_source_ip() {
+        use tokio::io::AsyncReadExt;
+        let skip =
+            |why: &str| eprintln!("SKIP cld_068_listener_keeps_one_budget_per_source_ip: {why}");
+        let peer = SessionTestPeer::start().await;
+        let (_dir, prepared) = forged_token_mediator(&peer);
+        let Ok(listener) = TcpListener::bind("[::]:0").await else {
+            return skip("no IPv6 listener");
+        };
+        let port = listener.local_addr().unwrap().port();
+        let v4 = SocketAddr::from(([127, 0, 0, 1], port));
+        let v6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
+        let server = tokio::spawn(serve_listener(listener, prepared.mediator));
+        if !forged_connect(v4).await {
+            return skip("IPv6-only listener");
+        }
+        for _ in 1..60 {
+            forged_connect(v4).await;
+        }
+        let spent = peer.requests().len();
+        assert!(
+            (NEW_CONNECTION_BURST as usize..60).contains(&spent),
+            "127.0.0.1 spends its budget: {spent} TokenReviews"
+        );
+        if !forged_connect(v6).await {
+            return skip("no ::1");
+        }
+        assert_eq!(
+            peer.requests().len(),
+            spent + 1,
+            "CLD-068: ::1 must keep its own budget once 127.0.0.1 has spent its"
+        );
+        // Over budget, a silent connection is closed at once, not after the 5 s head deadline.
+        let silent: Vec<_> = (0..5)
+            .map(|_| {
+                tokio::spawn(async move {
+                    let started = Instant::now();
+                    let mut s = tokio::net::TcpStream::connect(v4).await.unwrap();
+                    let _ = s.read_to_end(&mut Vec::new()).await;
+                    started.elapsed() < Duration::from_secs(1)
+                })
+            })
+            .collect();
+        let mut quick = 0;
+        for task in silent {
+            quick += usize::from(task.await.unwrap());
+        }
+        assert!(
+            quick >= 4,
+            "closed at accept: {quick}/5 (one may take a refill)"
+        );
         server.abort();
     }
 
