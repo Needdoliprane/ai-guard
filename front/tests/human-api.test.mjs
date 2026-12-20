@@ -619,3 +619,92 @@ test("HumanApiClient ne réessaie jamais un 429 close_unused_streams ni audit_re
     client.close();
   }
 });
+
+test("P2-CONC-01 : un 403 withdrawOffers transmet une identité purgée (contexts=[]) à onContextInvalidated pour éviter toute carte périmée", async () => {
+  const seen = [];
+  const client = new HumanApiClient(
+    "private-human-bearer-123456789",
+    {
+      onAuthentication: (error) => seen.push(["auth", error.code]),
+      onContextInvalidated: (error, freshIdentity) =>
+        seen.push(["context", error.code, freshIdentity?.contexts?.length ?? "missing"]),
+    },
+    async (path) => {
+      if (identityRoute(path)) return Response.json(identity());
+      return errorResponse(403, "permission_denied", "review_permissions");
+    },
+  );
+  try {
+    await client.identity();
+    client.selectContext("context-a");
+    await assert.rejects(client.egressPolicies(), (err) => err instanceof HumanApiError && err.status === 403);
+    assert.equal(client.context, null);
+    assert.deepEqual(
+      seen,
+      [["context", "permission_denied", 0]],
+      "withdrawOffers doit fournir une identité vidée (contexts=[]) afin que l’écran ne conserve aucune carte périmée",
+    );
+    assert.throws(() => client.selectContext("context-a"), /proposé/);
+  } finally {
+    client.close();
+  }
+});
+
+test("P2-CONC-01 : HumanApiClient réessaie un GET 503 identity_unavailable (retry_action=retry) sans toucher aux POST ni aux refus contact_operator/audit_unavailable", async () => {
+  let getCalls = 0;
+  let postCalls = 0;
+  let operatorCalls = 0;
+  let auditCalls = 0;
+  const { client } = make(async (path, options) => {
+    if (identityRoute(path)) return Response.json(identity());
+    if (options.method === "POST") {
+      postCalls += 1;
+      return errorResponse(503, "identity_unavailable", "retry");
+    }
+    if (path.includes("q=operator")) {
+      operatorCalls += 1;
+      return errorResponse(503, "identity_unavailable", "contact_operator");
+    }
+    if (path.includes("q=audit")) {
+      auditCalls += 1;
+      return errorResponse(503, "audit_unavailable", "retry");
+    }
+    getCalls += 1;
+    if (getCalls <= 2) {
+      return errorResponse(503, "identity_unavailable", "retry");
+    }
+    return Response.json(page("context-a", [resource("context-a")]));
+  });
+  try {
+    await client.identity();
+    client.selectContext("context-a");
+    const res = await client.resources(null);
+    assert.equal(res.items.length, 1);
+    assert.equal(getCalls, 3, "2 échecs 503 GateBusy retry transitoires puis succès au 3e essai");
+
+    await assert.rejects(
+      client.simulatePolicy({
+        kind: "action",
+        action_kind: "network_connect",
+        target: "api.github.com:443",
+        isolation_mode: "strict",
+      }),
+      (err) => err instanceof HumanApiError && err.status === 503 && err.code === "identity_unavailable",
+    );
+    assert.equal(postCalls, 1, "aucun retry automatique sur POST");
+
+    await assert.rejects(
+      client.resources(null, undefined, 25, "operator"),
+      (err) => err instanceof HumanApiError && err.status === 503 && err.retryAction === "contact_operator",
+    );
+    assert.equal(operatorCalls, 1, "aucun retry sur contact_operator");
+
+    await assert.rejects(
+      client.resources(null, undefined, 25, "audit"),
+      (err) => err instanceof HumanApiError && err.status === 503 && err.code === "audit_unavailable",
+    );
+    assert.equal(auditCalls, 1, "aucun retry sur audit_unavailable");
+  } finally {
+    client.close();
+  }
+});

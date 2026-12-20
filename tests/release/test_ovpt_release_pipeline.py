@@ -22,7 +22,7 @@ RELEASE_WF_PATH = REPO_ROOT / ".github" / "workflows" / "release.yaml"
 OCI_WF_PATH = REPO_ROOT / ".github" / "workflows" / "publish-oci-control.yaml"
 
 CANONICAL_SCRIPT_SHA256 = (
-    "8f35109f302dd1dd666bfbeb214cec5fea4026392ae60f7fa8e543e8a65f8031"
+    "67e044dfdb9dbcfc044fa7f2b7db946d3a0c1b21b35f69079f99f3306cd16574"
 )
 ALLOWED_GITHUB_RUNNERS = {
     "ubuntu-24.04",
@@ -162,31 +162,31 @@ class TestOvptReleasePipeline(unittest.TestCase):
             )
             binaries_payload = [
                 {
-                    "name": "ai-guard-v1.0.1-rc.0-x86_64-unknown-linux-gnu.tar.gz",
+                    "name": "ai-guard-v26.12.20.0-rc.0-x86_64-unknown-linux-gnu.tar.gz",
                     "platform": "linux/amd64",
                     "size_bytes": 12_500_000,
                     "sha256": "1" * 64,
                 },
                 {
-                    "name": "ai-guard-v1.0.1-rc.0-aarch64-unknown-linux-gnu.tar.gz",
+                    "name": "ai-guard-v26.12.20.0-rc.0-aarch64-unknown-linux-gnu.tar.gz",
                     "platform": "linux/arm64",
                     "size_bytes": 11_900_000,
                     "sha256": "2" * 64,
                 },
                 {
-                    "name": "ai-guard-v1.0.1-rc.0-aarch64-apple-darwin.tar.gz",
+                    "name": "ai-guard-v26.12.20.0-rc.0-aarch64-apple-darwin.tar.gz",
                     "platform": "darwin/arm64",
                     "size_bytes": 11_400_000,
                     "sha256": "3" * 64,
                 },
                 {
-                    "name": "ai-guard-v1.0.1-rc.0-x86_64-apple-darwin.tar.gz",
+                    "name": "ai-guard-v26.12.20.0-rc.0-x86_64-apple-darwin.tar.gz",
                     "platform": "darwin/amd64",
                     "size_bytes": 12_100_000,
                     "sha256": "4" * 64,
                 },
                 {
-                    "name": "ai-guard-v1.0.1-rc.0-frontend.tar.gz",
+                    "name": "ai-guard-v26.12.20.0-rc.0-frontend.tar.gz",
                     "platform": "web/static",
                     "size_bytes": 820_000,
                     "sha256": "5" * 64,
@@ -195,15 +195,15 @@ class TestOvptReleasePipeline(unittest.TestCase):
             binaries_path.write_text(json.dumps(binaries_payload), encoding="utf-8")
 
             for fname in (
-                "sbom-source-v1.0.1-rc.0.cdx.json",
-                "sbom-images-v1.0.1-rc.0.tar.gz",
-                "security-reports-v1.0.1-rc.0.tar.gz",
-                "third-party-licenses-v1.0.1-rc.0.txt",
+                "sbom-source-v26.12.20.0-rc.0.cdx.json",
+                "sbom-images-v26.12.20.0-rc.0.tar.gz",
+                "security-reports-v26.12.20.0-rc.0.tar.gz",
+                "third-party-licenses-v26.12.20.0-rc.0.txt",
             ):
                 (assets_dir / fname).write_text("fixture-payload\n", encoding="utf-8")
 
-            out_md = tdir / "release-notes-v1.0.1-rc.0.md"
-            out_json = tdir / "release-manifest-v1.0.1-rc.0.json"
+            out_md = tdir / "release-notes-v26.12.20.0-rc.0.md"
+            out_json = tdir / "release-manifest-v26.12.20.0-rc.0.json"
 
             proc = subprocess.run(
                 [
@@ -212,11 +212,11 @@ class TestOvptReleasePipeline(unittest.TestCase):
                     "--manifest",
                     str(MANIFEST_PATH),
                     "--tag",
-                    "v1.0.1-rc.0",
+                    "v26.12.20.0-rc.0",
                     "--commit-sha",
                     "ea39f9271ae68206fefb0c647887f921f1aba17f",
                     "--released-at",
-                    "2026-12-19T12:00:00Z",
+                    "2026-12-20T12:00:00Z",
                     "--prerelease",
                     "auto",
                     "--ci-run-url",
@@ -249,7 +249,7 @@ class TestOvptReleasePipeline(unittest.TestCase):
             receipt = json.loads(out_json.read_text(encoding="utf-8"))
 
             for needle in [
-                "# OVPT AI-Guard — `v1.0.1-rc.0`",
+                "# OVPT AI-Guard — `v26.12.20.0-rc.0`",
                 "**Canal** : `Pre-release`",
                 "`Local Open-Source` · `OVPT Cloud` · `OVPT Airgap`",
                 "## 1. Nouveautés & Changements",
@@ -257,19 +257,19 @@ class TestOvptReleasePipeline(unittest.TestCase):
                 "Docker Hub (`dolicorp/ai-guard-control`)",
                 "https://hub.docker.com/r/dolicorp/ai-guard-control",
                 "GHCR (`ghcr.io/needdoliprane/ai-guard-control`)",
-                f"docker pull dolicorp/ai-guard-control:v1.0.1-rc.0@{digest}",
-                f"docker pull ghcr.io/needdoliprane/ai-guard-control:v1.0.1-rc.0@{digest}",
+                f"docker pull dolicorp/ai-guard-control:v26.12.20.0-rc.0@{digest}",
+                f"docker pull ghcr.io/needdoliprane/ai-guard-control:v26.12.20.0-rc.0@{digest}",
                 "## 3. Binaires & Installeurs Natifs",
-                "ai-guard-v1.0.1-rc.0-x86_64-unknown-linux-gnu.tar.gz",
-                "ai-guard-v1.0.1-rc.0-frontend.tar.gz",
+                "ai-guard-v26.12.20.0-rc.0-x86_64-unknown-linux-gnu.tar.gz",
+                "ai-guard-v26.12.20.0-rc.0-frontend.tar.gz",
                 "## 4. Sécurité & Supply Chain (Docker Scout · Trivy · Dépendances)",
                 "`PASS — 0 Critique · 0 Élevée corrigeable`",
                 "## 5. SBOM, Licences, Intégrité & Provenance",
-                "`sbom-source-v1.0.1-rc.0.cdx.json`",
-                "`sbom-images-v1.0.1-rc.0.tar.gz`",
-                "`security-reports-v1.0.1-rc.0.tar.gz`",
-                "`third-party-licenses-v1.0.1-rc.0.txt`",
-                "`release-manifest-v1.0.1-rc.0.json`",
+                "`sbom-source-v26.12.20.0-rc.0.cdx.json`",
+                "`sbom-images-v26.12.20.0-rc.0.tar.gz`",
+                "`security-reports-v26.12.20.0-rc.0.tar.gz`",
+                "`third-party-licenses-v26.12.20.0-rc.0.txt`",
+                "`release-manifest-v26.12.20.0-rc.0.json`",
                 "`SHA256SUMS.txt`",
                 "`actions/attest-build-provenance`",
                 "gh attestation verify SHA256SUMS.txt -R Needdoliprane/ai-guard",
@@ -280,7 +280,7 @@ class TestOvptReleasePipeline(unittest.TestCase):
             self.assertEqual(receipt["schema"], "ovpt.release.v1")
             self.assertEqual(receipt["product"], "ai-guard")
             self.assertEqual(receipt["repository"], "Needdoliprane/ai-guard")
-            self.assertEqual(receipt["tag"], "v1.0.1-rc.0")
+            self.assertEqual(receipt["tag"], "v26.12.20.0-rc.0")
             self.assertTrue(receipt["prerelease"])
             self.assertEqual(receipt["security_gate"], "PASS")
             self.assertEqual(len(receipt["images"]), 2)
@@ -329,7 +329,7 @@ class TestOvptReleasePipeline(unittest.TestCase):
                     "--manifest",
                     str(MANIFEST_PATH),
                     "--tag",
-                    "v1.0.1",
+                    "v26.12.20.0",
                     "--commit-sha",
                     head_sha,
                     "--prerelease",
@@ -437,7 +437,7 @@ class TestOvptReleasePipeline(unittest.TestCase):
                         "--manifest",
                         str(MANIFEST_PATH),
                         "--tag",
-                        "v1.0.1",
+                        "v26.12.20.0",
                         "--commit-sha",
                         "a" * 40,
                         "--repo-dir",
@@ -699,6 +699,82 @@ class TestOvptReleasePipeline(unittest.TestCase):
             )
             self.assertEqual(fail_proc.returncode, 1)
             self.assertIn("docker_oat", fail_proc.stderr)
+
+    def test_render_release_notes_calver_v1_1_and_legacy_previous_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            repo = tdir / "repo"
+            repo.mkdir()
+            _run_git(repo, "init")
+            _run_git(repo, "config", "user.name", "OVPT Test")
+            _run_git(repo, "config", "user.email", "test@ovpt.invalid")
+
+            (repo / "README.md").write_text("v1.0.0\n", encoding="utf-8")
+            _run_git(repo, "add", "README.md")
+            _run_git(repo, "commit", "-m", "chore: release 1.0.0")
+            _run_git(repo, "tag", "v1.0.0")
+
+            (repo / "README.md").write_text("v26.12.20.0\n", encoding="utf-8")
+            _run_git(repo, "add", "README.md")
+            _run_git(repo, "commit", "-m", "fix(conc): resolve P2-CONC-01 OIDC write-epoch contention")
+            head_sha = _run_git(repo, "rev-parse", "HEAD")
+
+            for tag, expect_pre in (("v26.12.20.0-rc.0", True), ("v26.12.20.0", False)):
+                out_md = tdir / f"notes-{tag}.md"
+                out_json = tdir / f"manifest-{tag}.json"
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(RENDER_SCRIPT),
+                        "--manifest",
+                        str(MANIFEST_PATH),
+                        "--tag",
+                        tag,
+                        "--commit-sha",
+                        head_sha,
+                        "--prerelease",
+                        "auto",
+                        "--repo-dir",
+                        str(repo),
+                        "--out-md",
+                        str(out_md),
+                        "--out-json",
+                        str(out_json),
+                        "--fail-on-gate",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, f"tag={tag} stderr={proc.stderr}")
+                receipt = json.loads(out_json.read_text(encoding="utf-8"))
+                self.assertEqual(receipt["tag"], tag)
+                self.assertEqual(receipt["previous_tag"], "v1.0.0")
+                self.assertEqual(receipt["prerelease"], expect_pre)
+
+            for bad_tag in ("26.12.20.0", "v2026.12.20.0", "v26.13.01.0"):
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(RENDER_SCRIPT),
+                        "--manifest",
+                        str(MANIFEST_PATH),
+                        "--tag",
+                        bad_tag,
+                        "--commit-sha",
+                        head_sha,
+                        "--repo-dir",
+                        str(repo),
+                        "--out-md",
+                        str(tdir / "bad.md"),
+                        "--out-json",
+                        str(tdir / "bad.json"),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0, f"invalid tag {bad_tag} must be rejected")
 
 
 if __name__ == "__main__":

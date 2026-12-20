@@ -55,6 +55,7 @@ ARG CLAUDE_ACTIVITY_PROFILE=""
 LABEL ai-guard.image.recipe="images/worker.Dockerfile" \
     ai-guard.provider.codex.requested-version="${CODEX_VERSION}" \
     ai-guard.provider.claude-code.requested-version="${CLAUDE_CODE_VERSION}"
+ARG CVE_BASE_REFRESH=0
 RUN DEBIAN_FRONTEND=noninteractive apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get upgrade --yes \
     && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends bash git python3 python3-pip python3-venv curl ca-certificates build-essential pkg-config tar coreutils findutils \
