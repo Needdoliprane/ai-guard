@@ -55,7 +55,7 @@ async function dashboard(overrides, locale = "fr") {
   };
   const allowed = ["granted", "own_and_shared", "available"];
   const operations = catalogue({ session_message_send: allowed, session_launch_prepare: allowed, session_launch: allowed });
-  api.sessionTargets = async () => ({ items: [{ launch_target_id: uuid, revision: "5", display_name: "Test" }] });
+  api.sessionTargets ??= async () => ({ items: [{ launch_target_id: uuid, revision: "5", display_name: "Test" }] });
   function render() {
     cursor = 0;
     const capabilities = { features: { persistent_sessions_enabled: Boolean(api.persistentSessions) } };
@@ -632,5 +632,83 @@ test("session resources do not report an empty list when the first read fails", 
   alert.children.find(child => child.props?.onClick).props.onClick();
   await ui.settle();
   assert.ok(ui.get("sessions-empty-guide"));
+  assert.equal(ui.get("sessions-load-error"), undefined);
+});
+
+test("target picker continues past an empty page and refreshes the selected revision", async () => {
+  const calls = [];
+  const a = "a".repeat(1082), b = "b".repeat(1082);
+  const target = { launch_target_id: uuid, display_name: "Atelier", revision: "5" };
+  const ui = await dashboard({
+    sessionTargets: async cursor => {
+      calls.push(cursor);
+      if (cursor === a) return { items: [target], next_cursor: b, has_more: true };
+      if (cursor === b) return { items: [
+        { ...target, revision: "9007199254740993" }, { ...target, launch_target_id: secondUuid },
+      ], next_cursor: null, has_more: false };
+      return { items: [], next_cursor: a, has_more: true };
+    },
+  });
+  const picker = () => ui.get("session-target-combobox");
+  const more = () => ui.get("session-targets-more");
+  assert.notEqual(picker().placeholder, "Aucune cible disponible");
+  assert.ok(more());
+  const activate = more().onClick;
+  activate();
+  activate();
+  await ui.settle();
+  assert.equal(picker().options.length, 1);
+  picker().onChange(uuid);
+  ui.render();
+  more().onClick();
+  await ui.settle();
+  assert.equal(more(), undefined);
+  assert.deepEqual(calls, [null, a, b]);
+  assert.deepEqual(picker().options.map(x => x.value), [uuid, secondUuid]);
+  assert.equal(picker().value, uuid);
+  assert.match(picker().options[0].hint, /9007199254740993/);
+});
+
+test("target picker retains the last page and cursor after a failed continuation", async () => {
+  const calls = [];
+  const cursor = "c".repeat(1082);
+  const first = { launch_target_id: uuid, revision: "7", display_name: "First" };
+  const ui = await dashboard({
+    sessionTargets: async next => {
+      calls.push(next);
+      if (!next) return { items: [first], next_cursor: cursor, has_more: true };
+      if (calls.length === 2) throw new Error("unavailable");
+      return { items: [{ ...first, launch_target_id: secondUuid }], next_cursor: null, has_more: false };
+    },
+  });
+  const more = () => ui.get("session-targets-more");
+  assert.ok(more(), "a page with a continuation must expose the next read");
+  more().onClick();
+  await ui.settle();
+  assert.equal(ui.get("session-targets-error").role, "alert");
+  assert.equal(ui.get("session-target-combobox").options.length, 1);
+  more().onClick();
+  await ui.settle();
+  assert.equal(ui.get("session-targets-error"), undefined);
+  assert.equal(ui.get("session-target-combobox").options.length, 2);
+  assert.deepEqual(calls, [null, cursor, cursor]);
+});
+
+test("target picker distinguishes an unavailable first read from an exhausted catalogue", async () => {
+  let failed = true;
+  const ui = await dashboard({
+    sessionTargets: async () => {
+      if (failed) throw new Error("");
+      return { items: [], has_more: false, next_cursor: null };
+    },
+  });
+  const picker = () => ui.get("session-target-combobox");
+  assert.notEqual(picker().placeholder, "Aucune cible disponible");
+  const alert = ui.get("sessions-load-error");
+  assert.equal(alert.role, "alert");
+  failed = false;
+  alert.children.find(child => child.props?.onClick).props.onClick();
+  await ui.settle();
+  assert.equal(picker().placeholder, "Aucune cible disponible");
   assert.equal(ui.get("sessions-load-error"), undefined);
 });

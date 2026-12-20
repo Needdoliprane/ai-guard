@@ -224,6 +224,11 @@ export function SessionsView({
   // Targets & Nominative Launch Journey state
   const [targets, setTargets] = useState<SessionLaunchTarget[]>([]);
   const [targetsLoading, setTargetsLoading] = useState(false);
+  const targetDepth = useRef(1);
+  const [targetsReadFailed, setTargetsReadFailed] = useState(false);
+  const targetBusy = useRef(false);
+  const [targetNext, setTargetNext] = useState<string | null>(null);
+  const [targetError, setTargetError] = useState<string | null>(null);
   const [selectedTargetId, setSelectedTargetId] = useState("");
   const [useConversation, setUseConversation] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -275,6 +280,7 @@ export function SessionsView({
   const hasLoadedOnceRef = useRef(false);
   useEffect(() => {
     hasLoadedOnceRef.current = false;
+    targetDepth.current = 1;
     resourceHistory.current = [null];
   }, [context.id]);
 
@@ -299,6 +305,47 @@ export function SessionsView({
       })),
     [locale, targets],
   );
+
+  const readTargetWindow = useCallback(async (signal: AbortSignal) => {
+    const rows = new Map<string, SessionLaunchTarget>();
+    let cursor: string | null = null;
+    let pages = 0;
+    do {
+      signal.throwIfAborted();
+      const page = await api.sessionTargets(cursor, signal);
+      for (const row of page.items) rows.set(row.launch_target_id, row);
+      cursor = page.next_cursor ?? null;
+      pages++;
+    } while (cursor && pages < targetDepth.current);
+    return { items: [...rows.values()], next: cursor, pages };
+  }, [api]);
+
+  const loadMoreTargets = async () => {
+    const signal = abortRef.current?.signal;
+    if (!targetNext || !signal || signal.aborted || targetBusy.current) return;
+    targetBusy.current = true;
+    setTargetsLoading(true);
+    setTargetError(null);
+    try {
+      const page = await api.sessionTargets(targetNext, signal);
+      if (signal.aborted) return;
+      setTargets(previous => {
+        const rows = new Map(previous.map(row => [row.launch_target_id, row]));
+        for (const row of page.items) rows.set(row.launch_target_id, row);
+        return [...rows.values()];
+      });
+      targetDepth.current++;
+      setTargetNext(page.next_cursor);
+    } catch (reason) {
+      if (!signal.aborted && !(reason instanceof HumanSuperseded))
+        setTargetError((reason instanceof Error && reason.message.trim()) || t("unavailable"));
+    } finally {
+      if (!signal.aborted) {
+        targetBusy.current = false;
+        setTargetsLoading(false);
+      }
+    }
+  };
 
   const showSessionPage = useCallback((page: { items: HumanResource[]; next_cursor: string | null }, history: (string | null)[]) => {
     const rows = page.items.filter(row => row.resource.kind === "session");
@@ -351,6 +398,8 @@ export function SessionsView({
     resourceBusy.current = true;
     setResourcePending(true);
     setResourceError(null);
+    targetBusy.current = true;
+    setTargetError(null);
     const persistentRead = Promise.allSettled([
       persistentEnabled ? api.persistentSessions(controller.signal) : Promise.resolve(null),
     ]).then(([psRes]) => {
@@ -395,7 +444,7 @@ export function SessionsView({
 
     const [targetsRes, resourcesRes, workersRes, wsRes, ephRes] = await Promise.allSettled([
       offers.prepare && context.mode === "personal"
-        ? api.sessionTargets(null, controller.signal)
+        ? readTargetWindow(controller.signal)
         : Promise.resolve(null),
       api.resources(resourceHistory.current.at(-1) ?? null, controller.signal, 50),
       canWorkers ? api.workers(null, controller.signal, 50) : Promise.resolve(null),
@@ -412,11 +461,17 @@ export function SessionsView({
     if (controller.signal.aborted) return;
 
     let firstSessionErr: string | null = null;
+    targetBusy.current = false;
+    setTargetsReadFailed(targetsRes.status === "rejected");
     if (targetsRes.status === "fulfilled" && targetsRes.value) {
+      targetDepth.current = targetsRes.value.pages;
+      setTargetNext(targetsRes.value.next);
       setTargets(targetsRes.value.items);
     } else if (targetsRes.status === "rejected" && !(targetsRes.reason instanceof HumanSuperseded)) {
       setTargets([]);
-      firstSessionErr ??= targetsRes.reason instanceof Error ? targetsRes.reason.message : t("unavailable");
+      setTargetNext(null);
+      targetDepth.current = 1;
+      firstSessionErr ??= (targetsRes.reason instanceof Error && targetsRes.reason.message.trim()) || t("unavailable");
     }
     resourceBusy.current = false;
     setResourcePending(false);
@@ -461,7 +516,7 @@ export function SessionsView({
     setTargetsLoading(false);
     setSessionsLoading(false);
     await persistentRead;
-  }, [api, canWorkers, capabilities?.features.aifm_mode2_enabled, context.mode, offers.prepare, persistentEnabled, showSessionPage, t]);
+  }, [api, canWorkers, capabilities?.features.aifm_mode2_enabled, context.mode, offers.prepare, persistentEnabled, readTargetWindow, showSessionPage, t]);
 
   useEffect(() => {
     void loadTargetsAndSessions();
@@ -1554,6 +1609,9 @@ export function SessionsView({
                   placeholder={
                     targetsLoading
                       ? t("loading")
+                      : targetsReadFailed ? t("unavailable")
+                      : targets.length === 0 && targetNext
+                        ? locale === "fr" ? "Aucune cible sur cette page" : "No targets on this page"
                       : targets.length === 0
                         ? locale === "fr"
                           ? "Aucune cible disponible"
@@ -1564,6 +1622,13 @@ export function SessionsView({
                   options={targetOptions}
                   dataTestId="session-target-combobox"
                 />
+                {targetError && <p role="alert" data-testid="session-targets-error">{targetError}</p>}
+                {targetNext && (
+                  <Button data-testid="session-targets-more" size="sm" loading={targetsLoading}
+                    disabled={launchBusy || prepareReceipt !== null} onClick={() => void loadMoreTargets()}>
+                    {locale === "fr" ? "Charger la suite des cibles" : "Load more targets"}
+                  </Button>
+                )}
                 {context.mode === "administration" && targets.length === 0 ? (
                   <p className="text-xs text-[var(--ink-muted)] leading-relaxed">
                     {locale === "fr"
