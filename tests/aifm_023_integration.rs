@@ -4397,6 +4397,26 @@ async fn case_12_aifm_config_file_loading_and_token_redaction() {
     assert_eq!(live.load().generation, 1);
     assert!(!redactor.text(secret_tok).contains(secret_tok));
 
+    // CLD-094: a checkpoint budget that cannot hold one 64 MiB archive is refused at startup.
+    let mut cfg_tiny_budget = cfg_json.clone();
+    cfg_tiny_budget["checkpoint_budget_bytes"] = json!(1 << 20);
+    cfg_tiny_budget["state_dir"] = json!(dir.path().join("state-tiny-budget"));
+    let cfg_tiny_budget_path = dir.path().join("aifm-config-tiny-budget.json");
+    private_write(
+        &cfg_tiny_budget_path,
+        &serde_json::to_vec_pretty(&cfg_tiny_budget).unwrap(),
+    );
+    let refused = AifmService::open_from_config(
+        &cfg_tiny_budget_path,
+        Policy::default_aifm(),
+        &policy_bytes,
+        None,
+        &Redactor::new(vec![]),
+    )
+    .err()
+    .expect("CLD-094: a checkpoint budget below 64 MiB must be refused");
+    assert!(format!("{refused:#}").contains("checkpoint_budget_bytes"));
+
     // Verify refusal audit redacts any canary secret before SQLite / WAL persistence (11-006).
     svc.store()
         .record_refusal(

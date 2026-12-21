@@ -3947,3 +3947,129 @@ async fn opus_035_036_114_ws_traffic_storage_accounting_and_autonomous_sweep() {
         .unwrap();
     assert_eq!(rec_killed.storage_bytes_used, 0);
 }
+
+/// CLD-094: statvfs sees the node disk under the DEV/QA `emptyDir` (`sizeLimit: 512Mi`), so the
+/// checkpoint budget, not free space, must keep the archives inside the state volume.
+#[tokio::test]
+async fn cld_094_checkpoints_stay_within_the_512mi_state_volume() {
+    const STATE_VOLUME_LIMIT: u64 = 512 * 1024 * 1024;
+    let gw = boot_test_gateway().await;
+    let client = reqwest::Client::new();
+    let base = format!(
+        "http://{}/api/v1/installations/{}/persistent-workspaces",
+        gw.addr, gw.installation_id
+    );
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut statuses = Vec::new();
+    for round in 0..2 {
+        let created: Value = client
+            .post(&base)
+            .bearer_auth(AIFM_OP_TOKEN)
+            .json(&create_workspace_payload(
+                "alice@entreprise-a",
+                "Alice Martin",
+                &format!("cld094 {round}"),
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ws_id = created["workspace_id"].as_str().unwrap();
+        let start = client
+            .post(format!("{base}/{ws_id}/start"))
+            .bearer_auth(AIFM_OP_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(start.status(), StatusCode::OK);
+        // 56 MiB written by the user into /workspace that gzip cannot shrink.
+        let blob: Vec<u8> = (0..56 * 1024 * 1024 / 8)
+            .flat_map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed.to_le_bytes()
+            })
+            .collect();
+        let volume = gw
+            .backend
+            .volume_dir(created["volume_name"].as_str().unwrap());
+        fs::write(volume.join("blob.bin"), blob).unwrap();
+        for _ in 0..5 {
+            gw.clock.advance(1);
+            let resp = client
+                .post(format!("{base}/{ws_id}/checkpoint"))
+                .bearer_auth(AIFM_OP_TOKEN)
+                .send()
+                .await
+                .unwrap();
+            statuses.push(resp.status());
+        }
+        let pause = client
+            .post(format!("{base}/{ws_id}/pause"))
+            .bearer_auth(AIFM_OP_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pause.status(), StatusCode::OK);
+    }
+    let dir = gw
+        ._temp
+        .path()
+        .join("aifm_state/persistent-workspace-checkpoints");
+    let (mut archives, mut bytes) = (0, 0);
+    for entry in fs::read_dir(&dir).unwrap() {
+        archives += 1;
+        bytes += entry.unwrap().metadata().unwrap().len();
+    }
+    assert!(
+        bytes <= STATE_VOLUME_LIMIT,
+        "CLD-094: {archives} archives hold {bytes} bytes, beyond the 512Mi state volume: {statuses:?}"
+    );
+    assert!(
+        statuses
+            .iter()
+            .all(|s| *s == StatusCode::OK || *s == StatusCode::SERVICE_UNAVAILABLE),
+        "{statuses:?}"
+    );
+    let accepted = statuses.iter().filter(|s| **s == StatusCode::OK).count();
+    assert_eq!(archives, accepted, "a refused checkpoint leaves no archive");
+}
+
+/// CLD-094: a capture in flight holds its 64 MiB maximum until it is recorded.
+#[tokio::test]
+async fn cld_094_a_capture_in_flight_holds_its_maximum_in_the_budget() {
+    let gw = boot_test_gateway().await;
+    gw.service
+        .attach_checkpoint_budget(65 * 1024 * 1024)
+        .unwrap();
+    let client = reqwest::Client::new();
+    let (ws_id, _, _) = provision_workspace(&gw, &client).await;
+    let url = format!(
+        "http://{}/api/v1/installations/{}/persistent-workspaces/{ws_id}/checkpoint",
+        gw.addr, gw.installation_id
+    );
+    let checkpoint = || client.post(&url).bearer_auth(AIFM_OP_TOKEN).send();
+    let (written_tx, written) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    *gw.backend.hold_checkpoint.lock().unwrap() = Some((written_tx, release_rx));
+    let first = tokio::spawn(checkpoint());
+    tokio::time::timeout(Duration::from_secs(5), written)
+        .await
+        .expect("first archive written")
+        .unwrap();
+    assert_eq!(
+        checkpoint().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a second capture must not start while the first may still grow to 64 MiB"
+    );
+    release.send(()).unwrap();
+    assert_eq!(first.await.unwrap().unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        checkpoint().await.unwrap().status(),
+        StatusCode::OK,
+        "a recorded capture gives its reservation back"
+    );
+}

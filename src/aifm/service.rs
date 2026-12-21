@@ -23,14 +23,14 @@ use crate::{
         persistent_workspaces::{
             CreatePersistentWorkspaceRequestV1, DEFAULT_UI_SESSION_TTL_SECS,
             DEFAULT_UI_TICKET_TTL_SECS, IssueUiTicketRequestV1, KillPersistentWorkspaceRequestV1,
-            MAX_UI_TICKET_TTL_SECS, MIN_UI_TICKET_TTL_SECS, PERSISTENT_WORKSPACE_SCHEMA_V1,
-            PersistentWorkspaceActionRequestV1, PersistentWorkspaceBackend,
-            PersistentWorkspaceCheckpointResponseV1, PersistentWorkspaceDeleteResponseV1,
-            PersistentWorkspaceListResponseV1, PersistentWorkspaceRecordV1,
-            PersistentWorkspaceStateV1, UI_PROXY_PATH_PREFIX, UiProxyAccessError,
-            UiTicketResponseV1, VerifiedUiProxySessionV1, generate_proxy_hmac_key,
-            validate_principal_id, workspace_checkpoint_target, workspace_volume_name,
-            workspace_workload_name,
+            MAX_UI_TICKET_TTL_SECS, MAX_WORKSPACE_SNAPSHOT_BYTES, MIN_UI_TICKET_TTL_SECS,
+            PERSISTENT_WORKSPACE_SCHEMA_V1, PersistentWorkspaceActionRequestV1,
+            PersistentWorkspaceBackend, PersistentWorkspaceCheckpointResponseV1,
+            PersistentWorkspaceDeleteResponseV1, PersistentWorkspaceListResponseV1,
+            PersistentWorkspaceRecordV1, PersistentWorkspaceStateV1, UI_PROXY_PATH_PREFIX,
+            UiProxyAccessError, UiTicketResponseV1, VerifiedUiProxySessionV1,
+            generate_proxy_hmac_key, validate_principal_id, workspace_checkpoint_target,
+            workspace_volume_name, workspace_workload_name,
         },
         store::{
             ActivatePolicyOutcome, AifmStore, AifmStoreError, BeginJobCreateOutcome,
@@ -394,6 +394,10 @@ pub struct AifmConfigV1 {
     pub allowed_tenant_ids: Vec<Uuid>,
     pub installation_id: Uuid,
     pub state_dir: PathBuf,
+    /// CLD-094: bytes of checkpoint archives `state_dir` may hold, captures in flight included
+    /// (default 256 MiB, at least 64 MiB). Keep it below the size of the state volume.
+    #[serde(default)]
+    pub checkpoint_budget_bytes: Option<u64>,
     pub max_active_missions: u32,
     #[serde(default = "default_freshness_window")]
     pub policy_freshness_window_seconds: u64,
@@ -849,6 +853,8 @@ pub struct AifmService {
     ui_proxy_origin: std::sync::OnceLock<String>,
     data_workspace_policy: std::sync::OnceLock<DataWorkspacePolicyConfigV1>,
     state_dir: PathBuf,
+    checkpoint_budget: std::sync::OnceLock<u64>,
+    checkpoint_reserved: Mutex<u64>,
     persistent_workspace_backend: std::sync::OnceLock<Arc<dyn PersistentWorkspaceBackend>>,
     workspace_transitions: Mutex<HashMap<Uuid, bool>>,
     workspace_ui_revocations: tokio::sync::broadcast::Sender<(Uuid, u64)>,
@@ -985,6 +991,9 @@ impl AifmService {
                 .max_persistent_workspaces_per_data_workspace,
             data_workspace_quotas: config.data_workspace_quotas.clone(),
         })?;
+        if let Some(bytes) = config.checkpoint_budget_bytes {
+            service.attach_checkpoint_budget(bytes)?;
+        }
         if let Some(wp_cfg) = config.warm_pool {
             let wp_db = config.state_dir.join("aifm_warm_pool.sqlite");
             let mgr = WarmPoolManager::open_durable(&wp_db, wp_cfg)
@@ -1289,6 +1298,8 @@ impl AifmService {
             ui_proxy_origin: std::sync::OnceLock::new(),
             data_workspace_policy: std::sync::OnceLock::new(),
             state_dir: state_dir.to_path_buf(),
+            checkpoint_budget: std::sync::OnceLock::new(),
+            checkpoint_reserved: Mutex::new(0),
             persistent_workspace_backend: std::sync::OnceLock::new(),
             workspace_transitions: Mutex::new(HashMap::new()),
             workspace_ui_revocations: tokio::sync::broadcast::channel(256).0,
@@ -1452,6 +1463,17 @@ impl AifmService {
         self.persistent_workspace_backend
             .set(backend)
             .map_err(|_| anyhow::anyhow!("persistent workspace backend is already attached"))
+    }
+
+    /// CLD-094: Cap the checkpoint archives kept in `state_dir`, captures in flight included.
+    pub fn attach_checkpoint_budget(&self, bytes: u64) -> Result<()> {
+        ensure!(
+            bytes >= MAX_WORKSPACE_SNAPSHOT_BYTES,
+            "checkpoint_budget_bytes must hold at least one 64 MiB checkpoint"
+        );
+        self.checkpoint_budget
+            .set(bytes)
+            .map_err(|_| anyhow::anyhow!("AIFM checkpoint budget already attached"))
     }
 
     /// Subscribe to immediate UI proxy session invalidation broadcasts `(workspace_id, generation)`.
@@ -1875,6 +1897,7 @@ impl AifmService {
         // for a 64 MiB archive plus a 64 MiB SQLite WAL reserve.
         ensure_checkpoint_disk_headroom(&ckpt_dir, MIN_CHECKPOINT_DISK_FREE_BYTES)
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        let _reservation = self.reserve_checkpoint_bytes(&ckpt_dir)?;
         let now = self.clock.now_unix();
         let (checkpoint_id, archive) = workspace_checkpoint_target(workspace_id, now);
         let out_path = ckpt_dir.join(archive);
@@ -1906,6 +1929,28 @@ impl AifmService {
             let _ = std::fs::remove_file(ckpt_dir.join(archive));
         }
         Ok(receipt)
+    }
+
+    /// CLD-094: statvfs reads the node disk under an `emptyDir`, so the archives already in
+    /// `ckpt_dir` plus every capture in flight, counted at its 64 MiB maximum, must fit the budget.
+    fn reserve_checkpoint_bytes(
+        &self,
+        ckpt_dir: &Path,
+    ) -> std::result::Result<CheckpointReservation<'_>, AifmServiceError> {
+        let unavailable = || AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable);
+        let mut reserved = self.checkpoint_reserved.lock().map_err(|_| unavailable())?;
+        let mut used = *reserved;
+        for entry in std::fs::read_dir(ckpt_dir).map_err(|_| unavailable())? {
+            used = used.saturating_add(entry.and_then(|e| e.metadata()).map_or(0, |m| m.len()));
+        }
+        let budget = self.checkpoint_budget.get().copied();
+        if used.saturating_add(MAX_WORKSPACE_SNAPSHOT_BYTES)
+            > budget.unwrap_or(DEFAULT_CHECKPOINT_BUDGET)
+        {
+            return Err(unavailable());
+        }
+        *reserved += MAX_WORKSPACE_SNAPSHOT_BYTES;
+        Ok(CheckpointReservation(&self.checkpoint_reserved))
     }
 
     pub fn issue_persistent_workspace_ui_ticket(
@@ -6805,6 +6850,19 @@ fn workspace_ui_revoked(ks: &KillSwitchCoordinator, tenant: &str, owner: &str, w
 /// OPUS-036: Minimum free space required on the gateway state volume before starting a
 /// checkpoint capture (64 MiB max archive + 64 MiB safety margin for SQLite WAL).
 const MIN_CHECKPOINT_DISK_FREE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// CLD-094: Default checkpoint budget, half of the 512Mi `emptyDir` that DEV/QA mount on `/data`.
+const DEFAULT_CHECKPOINT_BUDGET: u64 = 256 * 1024 * 1024;
+
+/// CLD-094: Gives back the 64 MiB of a capture once it is recorded, refused or unwound.
+struct CheckpointReservation<'a>(&'a Mutex<u64>);
+
+impl Drop for CheckpointReservation<'_> {
+    fn drop(&mut self) {
+        let mut reserved = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *reserved = reserved.saturating_sub(MAX_WORKSPACE_SNAPSHOT_BYTES);
+    }
+}
 
 #[cfg(unix)]
 fn available_disk_bytes(path: &Path) -> std::io::Result<u64> {

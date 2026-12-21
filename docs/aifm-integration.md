@@ -299,6 +299,7 @@ Mode 2 is enabled exclusively by passing `--aifm-config <path>`, pointing to a *
 | `allowed_tenant_ids` | optional UUID array (`0..=64`, default `[]`) | Optional allowlist of additional canonical non-nil tenant UUIDs served by this installation (rejects `Uuid::nil()`, duplicates, and `> 64` entries; primary `tenant_id` may appear once). Each resource, quota, volume, revocation, UI proxy session, and audit row is strictly isolated under its effective tenant; the primary-tenant machine credential may select a secondary allowed tenant via the body `tenant_id` or optional `x-aiguard-tenant-id` header, while secondary-tenant credentials remain strictly pinned to their own `tenant_id` and cannot mutate installation-wide policy or `suspend-for-approval` (`ASTRA-009/010` freeze). |
 | `installation_id` | canonical non-nil UUID | Single installation served by this Mode 2 gateway instance |
 | `state_dir` | path | Private `0700` directory holding the companion store `aifm_control.sqlite` (`0600`) |
+| `checkpoint_budget_bytes` | optional integer `>= 67108864` (default `268435456`) | Cap on persistent workspace checkpoint archives in `state_dir`; each capture in flight counts as 64 MiB. A checkpoint that would exceed it returns `503` before capture. Keep it below the state volume size: under an `emptyDir`, `statvfs` reports the node disk, not `sizeLimit` (CLD-094). |
 | `max_active_missions` | integer `1..=1000` | Concurrent active mission quota enforced atomically before Kubernetes CREATE |
 | `policy_freshness_window_seconds` | integer `1..=300` (default `30`) | Maximum age of `observed_at` before `fresh` becomes `false` and launches block |
 | `watched_policy_file` | optional path | Optional watched policy file for disk-drift checks (defaults to gateway `--policy` when omitted) |
@@ -402,7 +403,7 @@ sequenceDiagram
 
 ## Incident, Recovery, and Shutdown Rules
 
-Workspace checkpoint archives use `ws-{workspace_id}-{unix_seconds}-{checkpoint_id}.tar.gz`. The ID matches the receipt, so two snapshots taken within the same second keep separate files. Only the five newest archives of each workspace are kept: older ones are deleted when a new checkpoint is recorded. A confirmed kill deletes every checkpoint archive of the workspace and its receipt, and clears `latest_checkpoint_sha256` and `latest_checkpoint_bytes`; the volume follows `remove_volume`.
+Workspace checkpoint archives use `ws-{workspace_id}-{unix_seconds}-{checkpoint_id}.tar.gz`. The ID matches the receipt, so two snapshots taken within the same second keep separate files. Only the five newest archives of each workspace are kept: older ones are deleted when a new checkpoint is recorded. All archives of the installation, plus 64 MiB per capture in flight, stay within `checkpoint_budget_bytes` (default 256 MiB): beyond it a checkpoint returns `503` and the existing archives are kept. A confirmed kill deletes every checkpoint archive of the workspace and its receipt, and clears `latest_checkpoint_sha256` and `latest_checkpoint_bytes`; the volume follows `remove_volume`.
 
 An interrupted read resumes at the next unread byte. A receipt requires a complete copy within the 64 MiB limit and a successful exit from the capture command.
 
