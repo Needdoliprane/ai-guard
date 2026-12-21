@@ -99,6 +99,7 @@ FROM_RE = re.compile(
     re.IGNORECASE,
 )
 EXPECTED_RUNS_ON = "${{ vars.CI_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}"
+ALLOWED_MERGE_METHODS = frozenset({"MERGE", "SQUASH", "REBASE"})
 PINNED_IMAGE_RE = re.compile(r"^([^:@\s]+):([^@\s]+)@(sha256:[0-9a-f]{64})$")
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*([^\s#]+)")
@@ -1393,7 +1394,7 @@ def scan_repository(
             df_path = repo_root / df_rel if df_rel else None
             target_stage = img.get("target")
             snapshot_pinned = bool(img.get("snapshot_pinned", False))
-            prefixes = list(img.get("tag_prefixes") or [f"{config.get('target_branch', 'main')}-", "sha-", "v"])
+            prefixes = list(img.get("tag_prefixes") or [f"{config.get('target_branch', 'dev')}-", "sha-", "v"])
 
             resolved: str | None = None
             scan_mode = "registry"
@@ -2304,15 +2305,30 @@ def validate_repo(repo_root: Path) -> list[str]:
             if wf_rel.endswith("cve-watch.yml") and re.search(r"secrets\.(CVE_BOT_TOKEN|DOCKERHUB_|DOCKER_SCOUT_)", line):
                 if "github.event_name != 'pull_request'" not in line:
                     errors.append(f"{wf_rel}:{lineno} secret must be guarded against pull_request")
+        code_lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
+        code_text = "\n".join(code_lines)
+        if re.search(r"(?m)^\s*gh\s+", code_text) or re.search(
+            r"(?:[;&|`(])\s*gh\s+(?:pr|issue|api|workflow|release|repo|run|auth)\b",
+            code_text,
+        ):
+            errors.append(f"{wf_rel} must not depend on gh CLI (absent on NAS self-hosted runner)")
+        if (
+            re.search(r"push\s+[^\n]*(?:--delete|-d)\s+[^\n]*\b(?:refs/heads/)?(?:dev|main)\b", code_text)
+            or re.search(r"push\s+[^\n]*\s+:(?:refs/heads/)?(?:dev|main)(?:\s|[\"']|$)", code_text)
+            or re.search(r"[\"']DELETE[\"'][^)]{0,200}git/refs/heads/(?:dev|main)\b", code_text)
+            or re.search(r"curl\b[^\n]*-X\s*DELETE[^\n]*git/refs/heads/(?:dev|main)\b", code_text)
+        ):
+            errors.append(f"{wf_rel} must never delete permanent branches dev or main")
         if wf_rel.endswith("cve-watch.yml"):
             if "actions: read" not in text:
                 errors.append(f"{wf_rel} missing 'actions: read' permission (required by upload-sarif)")
-            if re.search(r"(?m)^\s*git\s+add\s+(-A|--all|\.)(?:\s|$)", text):
+            if re.search(r"(?m)^\s*git\s+add\s+(-A|--all|\.)(?:\s|$)", code_text):
                 errors.append(f"{wf_rel} must not use 'git add -A/.' (stage only explicit remediation files)")
-            if re.search(r"(?m)^\s*gh\s+", text):
-                errors.append(f"{wf_rel} must not depend on gh CLI (absent on NAS self-hosted runner)")
         if wf_rel.endswith("cve-auto-tag.yml"):
-            if re.search(r"push\s+origin\s+[\"']?refs/tags/", text):
+            if (
+                re.search(r"push\s+origin\s+[\"']?refs/tags/", code_text)
+                or re.search(r"git/refs[\"'][^)]{0,200}refs/tags/", code_text)
+            ):
                 errors.append(f"{wf_rel} must not push solitary tags outside aligned CalVer release train")
 
     return errors
@@ -2347,7 +2363,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     ephemeral_log = out_dir / "cve-watch-ephemeral-images.txt"
     ephemeral_log.write_text("")
 
-    target_branch = os.environ.get("CVE_TARGET_BRANCH", "").strip() or str(config.get("target_branch", "main"))
+    target_branch = os.environ.get("CVE_TARGET_BRANCH", "").strip() or str(config.get("target_branch", "dev"))
     findings, scanners_status, images_scanned, pinned_checks = scan_repository(
         config=config,
         repo_root=repo_root,
@@ -2497,19 +2513,125 @@ def _ensure_gh_label(api_base: str, repo: str, token: str, name: str, color: str
         )
 
 
-def _enable_pr_auto_merge_graphql(api_base: str, token: str, pr_node_id: str) -> bool:
+def _enable_pr_auto_merge_graphql(
+    api_base: str,
+    token: str,
+    pr_node_id: str,
+    merge_method: str = "SQUASH",
+) -> bool:
+    method = str(merge_method or "").strip().upper()
+    if method not in ALLOWED_MERGE_METHODS:
+        raise ValueError(f"Unsupported GraphQL mergeMethod: {merge_method!r} (expected MERGE|SQUASH|REBASE)")
     if not pr_node_id:
         return False
-    gql_url = f"{api_base.rstrip('/')}/graphql"
     query = (
         "mutation($id: ID!) { "
-        "enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH}) "
+        f"enablePullRequestAutoMerge(input: {{pullRequestId: $id, mergeMethod: {method}}}) "
         "{ pullRequest { number } } }"
     )
     st, data = _gh_rest("POST", api_base, "graphql", token, {"query": query, "variables": {"id": pr_node_id}})
     if st != 200 or not isinstance(data, dict) or data.get("errors"):
         return False
     return True
+
+
+def cmd_sync_promote_pr(args: argparse.Namespace) -> int:
+    head_branch = args.head.strip()
+    base_branch = args.base.strip()
+    if not head_branch or not base_branch or head_branch == base_branch:
+        print(
+            f"ERROR: invalid promote branches (head={head_branch!r}, base={base_branch!r})",
+            file=sys.stderr,
+        )
+        return 1
+    token = os.environ.get("GH_TOKEN", "").strip()
+    if not token:
+        print("ERROR: GH_TOKEN absent for sync-promote-pr", file=sys.stderr)
+        return 1
+    repo = args.repo.strip()
+    if "/" not in repo:
+        print(f"ERROR: invalid repo format: {repo!r}", file=sys.stderr)
+        return 1
+    owner = repo.split("/", 1)[0]
+    api_base = args.api_url.strip()
+    promote_label = args.label.strip() or "automated-cve-promote"
+    title = args.title.strip() or f"chore(security): promote {head_branch} -> {base_branch} (CVE-Watch)"
+    body = Path(args.body_file).read_text(encoding="utf-8") if args.body_file and Path(args.body_file).is_file() else ""
+
+    base_q = urllib.parse.quote(base_branch, safe="")
+    head_q = urllib.parse.quote(head_branch, safe="")
+    st, cmp_obj = _gh_rest("GET", api_base, f"repos/{repo}/compare/{base_q}...{head_q}", token)
+    if st != 200 or not isinstance(cmp_obj, dict):
+        print(f"ERROR: compare {base_branch}...{head_branch} failed HTTP {st}", file=sys.stderr)
+        return 1
+    ahead_by = int(cmp_obj.get("ahead_by") or 0)
+    if ahead_by <= 0:
+        print(f"No commits ahead ({head_branch} -> {base_branch}, ahead_by={ahead_by}) — no-op.")
+        return 0
+
+    q = urllib.parse.urlencode({"state": "open", "base": base_branch, "head": f"{owner}:{head_branch}"})
+    st, prs = _gh_rest("GET", api_base, f"repos/{repo}/pulls?{q}", token)
+    if st != 200 or not isinstance(prs, list):
+        print(f"ERROR: list promote PRs failed HTTP {st}", file=sys.stderr)
+        return 1
+
+    existing = prs[0] if prs else None
+    _ensure_gh_label(api_base, repo, token, "security", "d73a4a", "Security fixes and audits")
+    if promote_label != "security":
+        _ensure_gh_label(
+            api_base,
+            repo,
+            token,
+            promote_label,
+            "0e8a16",
+            "Automated CVE-Watch promotion PR (dev -> main)",
+        )
+
+    if existing:
+        pr_num = int(existing["number"])
+        st, pr_obj = _gh_rest(
+            "PATCH",
+            api_base,
+            f"repos/{repo}/pulls/{pr_num}",
+            token,
+            {"title": title, "body": body},
+        )
+        if st not in (200, 201) or not isinstance(pr_obj, dict):
+            print(f"ERROR: update promote PR #{pr_num} failed HTTP {st}", file=sys.stderr)
+            return 1
+        pr_node_id = str(pr_obj.get("node_id") or existing.get("node_id") or "")
+        print(f"Updated promote PR #{pr_num} ({head_branch} -> {base_branch})")
+    else:
+        st, pr_obj = _gh_rest(
+            "POST",
+            api_base,
+            f"repos/{repo}/pulls",
+            token,
+            {"title": title, "head": head_branch, "base": base_branch, "body": body},
+        )
+        if st not in (200, 201) or not isinstance(pr_obj, dict):
+            print(f"ERROR: create promote PR failed HTTP {st}", file=sys.stderr)
+            return 1
+        pr_num = int(pr_obj["number"])
+        pr_node_id = str(pr_obj.get("node_id") or "")
+        print(f"Created promote PR #{pr_num} ({head_branch} -> {base_branch})")
+
+    labels = list(dict.fromkeys(["security", promote_label]))
+    _gh_rest(
+        "POST",
+        api_base,
+        f"repos/{repo}/issues/{pr_num}/labels",
+        token,
+        {"labels": labels},
+    )
+
+    if args.auto_merge == "true":
+        if not _enable_pr_auto_merge_graphql(api_base, token, pr_node_id, merge_method="MERGE"):
+            print(
+                "::warning::Auto-merge (MERGE) indisponible pour la PR de promotion "
+                "(activer Allow auto-merge et les checks requis)."
+            )
+    return 0
 
 
 def cmd_sync_pr(args: argparse.Namespace) -> int:
@@ -2704,6 +2826,20 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--auto-merge", default="false")
     sp.add_argument("--check-only", action="store_true")
     sp.set_defaults(func=cmd_sync_pr)
+
+    spp = sub.add_parser(
+        "sync-promote-pr",
+        help="Idempotently open/update dev -> main promotion PR via GitHub REST/GraphQL API (MERGE only, no gh CLI)",
+    )
+    spp.add_argument("--api-url", default="https://api.github.com")
+    spp.add_argument("--repo", required=True)
+    spp.add_argument("--head", default="dev")
+    spp.add_argument("--base", default="main")
+    spp.add_argument("--title", default="")
+    spp.add_argument("--body-file", default="")
+    spp.add_argument("--label", default="automated-cve-promote")
+    spp.add_argument("--auto-merge", default="false")
+    spp.set_defaults(func=cmd_sync_promote_pr)
 
     si = sub.add_parser("sync-issue", help="Create, update or close deduplicated CVE-Watch issue via GitHub REST API (no gh CLI)")
     si.add_argument("--api-url", default="https://api.github.com")
