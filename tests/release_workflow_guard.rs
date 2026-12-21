@@ -987,10 +987,11 @@ fn manual_release_workflow_supports_tag_dispatch_inputs_and_multi_platform_build
 fn publish_oci_control_workflow_enforces_supply_chain_attestations_oat_and_scout_gates() {
     let wf = workflow("publish-oci-control.yaml");
 
-    // Automatic triggers + manual dispatch preserved.
+    // Automatic `main` build trigger + manual dispatch preserved; release tags `v*` and
+    // `release: published` are owned exclusively by `release.yaml` (single-writer promotion
+    // without rebuild, eliminating the `v26.12.21.0` OCI re-tag race condition).
     for needle in [
         "workflow_dispatch:",
-        "tags:\n      - \"v*\"",
         "branches:\n      - main",
         "- images/control.Dockerfile",
         "- .dockerignore",
@@ -1000,11 +1001,20 @@ fn publish_oci_control_workflow_enforces_supply_chain_attestations_oat_and_scout
         "- front/**",
         "- policies/**",
         "- .github/workflows/publish-oci-control.yaml",
-        "release:\n    types:\n      - published",
     ] {
         assert!(
             wf.contains(needle),
             "publish-oci-control.yaml missing trigger clause: {needle}"
+        );
+    }
+    for forbidden_trigger in [
+        "tags:\n      - \"v*\"",
+        "tags:\n      - 'v*'",
+        "release:\n    types:\n      - published",
+    ] {
+        assert!(
+            !wf.contains(forbidden_trigger),
+            "publish-oci-control.yaml must not race release.yaml on {forbidden_trigger}"
         );
     }
 
@@ -1956,6 +1966,9 @@ fn ovpt_release_v1_workflow_enforces_github_hosted_sha_pinning_scout_sbom_slsa_a
         "if: needs.verify.outputs.dry_run != 'true'",
         "Dry-run mode enabled: zero Git tag created or mutated",
         "gh release edit \"$RELEASE_TAG\"",
+        "git diff --quiet \"$latest_build_sha\" \"$RELEASE_SHA\" -- \"${build_paths[@]}\"",
+        "verify_revision_label \"${GHCR_REPO}@${ghcr_d}\" \"$RELEASE_SHA\"",
+        "verify_revision_label \"${GHCR_REPO}@${build_d}\" \"$latest_build_sha\"",
     ] {
         assert!(
             wf.contains(required),

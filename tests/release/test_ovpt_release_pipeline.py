@@ -544,11 +544,26 @@ class TestOvptReleasePipeline(unittest.TestCase):
             "Live OCI re-tag, SLSA attestation, and GitHub Release must run strictly after all security gates",
         )
 
-        # 4. publish-oci-control.yaml remains preserved.
+        # 4. publish-oci-control.yaml remains preserved as single main-branch OCI builder
+        #    and MUST NOT race release.yaml on `push: tags: v*` or `release: published`.
         oci_wf = OCI_WF_PATH.read_text(encoding="utf-8")
         self.assertIn("publish-control-amd64:", oci_wf)
         self.assertIn("docker.io/${dh_ns}/ai-guard-control", oci_wf)
         self.assertIn("ghcr.io/${repo_lc}-control", oci_wf)
+        self.assertIn("branches:\n      - main", oci_wf)
+        self.assertNotIn('tags:\n      - "v*"', oci_wf)
+        self.assertNotIn("tags:\n      - 'v*'", oci_wf)
+        self.assertNotIn("release:\n    types:\n      - published", oci_wf)
+        self.assertIn(
+            'git diff --quiet "$latest_build_sha" "$RELEASE_SHA" -- "${build_paths[@]}"',
+            wf,
+            "release.yaml must verify zero build-path diff before promoting a build-path ancestor",
+        )
+        self.assertIn(
+            'verify_revision_label "${GHCR_REPO}@${ghcr_d}" "$RELEASE_SHA"',
+            wf,
+            "release.yaml must verify SLSA provenance revision for resolved sha-<short12> digest",
+        )
 
     def test_release_workflow_inline_scout_and_zero_secret_scripts(self) -> None:
         import textwrap
@@ -775,6 +790,233 @@ class TestOvptReleasePipeline(unittest.TestCase):
                     check=False,
                 )
                 self.assertNotEqual(proc.returncode, 0, f"invalid tag {bad_tag} must be rejected")
+
+    def test_release_workflow_oci_resolve_single_writer_and_fail_closed_behavior(self) -> None:
+        import os
+        import stat
+        import textwrap
+
+        wf = RELEASE_WF_PATH.read_text(encoding="utf-8")
+        marker = "      - name: Resolve OCI digests without rebuild (read-only pre-gate)\n"
+        start = wf.index(marker)
+        end = wf.index("\n      - name: Docker Scout CVE scan", start)
+        step_block = wf[start:end]
+        run_marker = "        run: |\n"
+        script = textwrap.dedent(step_block[step_block.index(run_marker) + len(run_marker) :])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            repo = tdir / "repo"
+            repo.mkdir()
+            _run_git(repo, "init")
+            _run_git(repo, "config", "user.name", "OVPT Test")
+            _run_git(repo, "config", "user.email", "test@ovpt.invalid")
+
+            # Commit 1: touches build path (src/)
+            (repo / "src").mkdir()
+            (repo / "src" / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
+            _run_git(repo, "add", ".")
+            _run_git(repo, "commit", "-m", "feat: build commit 1")
+            c1 = _run_git(repo, "rev-parse", "HEAD")
+
+            # Commit 2: docs-only (zero build-path diff vs c1)
+            (repo / "HANDOFF.md").write_text("docs update\n", encoding="utf-8")
+            _run_git(repo, "add", ".")
+            _run_git(repo, "commit", "-m", "docs: update handoff")
+            c2 = _run_git(repo, "rev-parse", "HEAD")
+
+            # Commit 3: touches build path (src/)
+            (repo / "src" / "main.rs").write_text("fn main() { let _ = 1; }\n", encoding="utf-8")
+            _run_git(repo, "add", ".")
+            _run_git(repo, "commit", "-m", "fix: build commit 3")
+            c3 = _run_git(repo, "rev-parse", "HEAD")
+
+            bin_dir = tdir / "bin"
+            bin_dir.mkdir()
+            docker_shim = bin_dir / "docker"
+            docker_shim.write_text(
+                textwrap.dedent(
+                    """\
+                    #!/usr/bin/env python3
+                    import json, os, sys
+                    state = json.loads(open(os.environ["FAKE_OCI_STATE"], encoding="utf-8").read())
+                    # Expected: docker buildx imagetools inspect <ref> --format <fmt>
+                    args = sys.argv[1:]
+                    ref = args[3]
+                    fmt = args[5]
+                    if fmt == "{{.Manifest.Digest}}":
+                        entry = state.get(ref)
+                        if not entry:
+                            print("ERROR: manifest unknown", file=sys.stderr)
+                            sys.exit(1)
+                        print(entry["digest"])
+                        sys.exit(0)
+                    if fmt == "{{json .Provenance}}":
+                        entry = state.get(ref)
+                        if not entry:
+                            print("ERROR: manifest unknown", file=sys.stderr)
+                            sys.exit(1)
+                        print(json.dumps({
+                            "SLSA": {
+                                "metadata": {
+                                    "https://mobyproject.org/buildkit@v1#metadata": {
+                                        "vcs": {"revision": entry["revision"]}
+                                    }
+                                }
+                            }
+                        }))
+                        sys.exit(0)
+                    sys.exit(2)
+                    """
+                ),
+                encoding="utf-8",
+            )
+            docker_shim.chmod(docker_shim.stat().st_mode | stat.S_IXUSR)
+
+            d1 = "sha256:" + "1" * 64
+            d3 = "sha256:" + "3" * 64
+            d_bad = "sha256:" + "9" * 64
+            ghcr = "ghcr.io/needdoliprane/ai-guard-control"
+            dh = "docker.io/dolicorp/ai-guard-control"
+
+            def run_case(
+                name: str,
+                release_sha: str,
+                release_tag: str,
+                dry_run: str,
+                registry: dict[str, dict[str, str]],
+            ) -> tuple[int, dict[str, str], str]:
+                case_tmp = tdir / f"tmp-{name}"
+                (case_tmp / "ovpt-work").mkdir(parents=True)
+                state_file = case_tmp / "oci-state.json"
+                state_file.write_text(json.dumps(registry), encoding="utf-8")
+                gh_out = case_tmp / "github_output.txt"
+                gh_out.write_text("", encoding="utf-8")
+                env = {
+                    "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                    "LC_ALL": "C",
+                    "RUNNER_TEMP": str(case_tmp),
+                    "GITHUB_OUTPUT": str(gh_out),
+                    "GHCR_REPO": ghcr,
+                    "DOCKERHUB_REPO": dh,
+                    "RELEASE_SHA": release_sha,
+                    "RELEASE_TAG": release_tag,
+                    "DRY_RUN": dry_run,
+                    "FAKE_OCI_STATE": str(state_file),
+                }
+                proc = subprocess.run(
+                    ["/bin/bash", "-c", script],
+                    cwd=str(repo),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                outputs = {}
+                for line in gh_out.read_text(encoding="utf-8").splitlines():
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        outputs[k] = v
+                return proc.returncode, outputs, proc.stdout + proc.stderr
+
+            # Case 1: Normal live tag cut on build commit c1 (sha-<c1> on GHCR & Docker Hub)
+            rc, out, log = run_case(
+                "live_exact_sha",
+                c1,
+                "v26.12.22.0",
+                "false",
+                {
+                    f"{ghcr}:sha-{c1[:12]}": {"digest": d1, "revision": c1},
+                    f"{ghcr}@{d1}": {"digest": d1, "revision": c1},
+                    f"{dh}:sha-{c1[:12]}": {"digest": d1, "revision": c1},
+                },
+            )
+            self.assertEqual(rc, 0, log)
+            self.assertEqual(out["digest"], d1)
+            self.assertEqual(out["source_tag"], f"sha-{c1[:12]}")
+            self.assertEqual(out["source_commit"], c1)
+
+            # Case 2: Live tag cut on docs-only commit c2 promotes zero-diff latest_build_sha c1
+            rc, out, log = run_case(
+                "live_docs_only_promotes_zero_diff_build",
+                c2,
+                "v26.12.22.0",
+                "false",
+                {
+                    f"{ghcr}:sha-{c1[:12]}": {"digest": d1, "revision": c1},
+                    f"{ghcr}@{d1}": {"digest": d1, "revision": c1},
+                    f"{dh}:sha-{c1[:12]}": {"digest": d1, "revision": c1},
+                },
+            )
+            self.assertEqual(rc, 0, log)
+            self.assertEqual(out["digest"], d1)
+            self.assertEqual(out["source_tag"], f"sha-{c1[:12]}")
+            self.assertEqual(out["source_commit"], c1)
+
+            # Case 3: Fail-closed when build commit c3 lacks sha-<c3> in live mode (never uses stale c1)
+            rc, _, log = run_case(
+                "live_build_commit_missing_fails_closed",
+                c3,
+                "v26.12.22.0",
+                "false",
+                {
+                    f"{ghcr}:sha-{c1[:12]}": {"digest": d1, "revision": c1},
+                    f"{ghcr}@{d1}": {"digest": d1, "revision": c1},
+                    f"{dh}:sha-{c1[:12]}": {"digest": d1, "revision": c1},
+                },
+            )
+            self.assertNotEqual(rc, 0, "Live release must fail closed when latest build commit is unpublished")
+            self.assertIn("No published GHCR OCI digest found", log)
+
+            # Case 4: Pre-existing :<tag> pointing to wrong commit fails closed immediately
+            rc, _, log = run_case(
+                "live_existing_tag_wrong_commit_fails_closed",
+                c3,
+                "v26.12.22.0",
+                "false",
+                {
+                    f"{ghcr}:v26.12.22.0": {"digest": d_bad, "revision": c1},
+                    f"{ghcr}@{d_bad}": {"digest": d_bad, "revision": c1},
+                    f"{ghcr}:sha-{c3[:12]}": {"digest": d3, "revision": c3},
+                    f"{ghcr}@{d3}": {"digest": d3, "revision": c3},
+                    f"{dh}:sha-{c3[:12]}": {"digest": d3, "revision": c3},
+                },
+            )
+            self.assertNotEqual(rc, 0, "Pre-existing tag with mismatched revision must fail closed")
+            self.assertIn("does not match commit", log)
+
+            # Case 5: Idempotent live retry when :<tag> already matches c3 on both GHCR & Docker Hub
+            rc, out, log = run_case(
+                "live_existing_tag_matching_commit_idempotent",
+                c3,
+                "v26.12.22.0",
+                "false",
+                {
+                    f"{ghcr}:v26.12.22.0": {"digest": d3, "revision": c3},
+                    f"{ghcr}@{d3}": {"digest": d3, "revision": c3},
+                    f"{dh}:v26.12.22.0": {"digest": d3, "revision": c3},
+                },
+            )
+            self.assertEqual(rc, 0, log)
+            self.assertEqual(out["digest"], d3)
+            self.assertEqual(out["source_tag"], "v26.12.22.0")
+            self.assertEqual(out["source_commit"], c3)
+
+            # Case 6: Dry-run on unpublished build commit c3 falls back cleanly to ancestor c1
+            rc, out, log = run_case(
+                "dry_run_ancestor_fallback",
+                c3,
+                "v26.12.22.0-rc.0",
+                "true",
+                {
+                    f"{ghcr}:sha-{c1[:12]}": {"digest": d1, "revision": c1},
+                    f"{ghcr}@{d1}": {"digest": d1, "revision": c1},
+                    f"{dh}:sha-{c1[:12]}": {"digest": d1, "revision": c1},
+                },
+            )
+            self.assertEqual(rc, 0, log)
+            self.assertEqual(out["digest"], d1)
+            self.assertEqual(out["source_commit"], c1)
 
 
 if __name__ == "__main__":
