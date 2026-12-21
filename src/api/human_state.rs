@@ -275,6 +275,81 @@ impl RegisteredContext {
         self.check_worker_state(state)?;
         self.cipher.seal(&self.worker_aad(query)?, state)
     }
+    fn persistent_session_aad<Q: Serialize>(&self, query: &Q) -> Result<Vec<u8>, StateFailure> {
+        self.aad(&("human_persistent_sessions_keyset_v2", query))
+    }
+    pub fn start_persistent_sessions<Q: Serialize>(
+        &self,
+        query: &Q,
+        token: Option<&str>,
+    ) -> Result<PersistentSessionCursorStateV1, StateFailure> {
+        self.ensure_valid()?;
+        let state = match token {
+            Some(token) => self
+                .cipher
+                .open_value(&self.persistent_session_aad(query)?, token)?,
+            None => PersistentSessionCursorStateV1 {
+                version: 2,
+                after_created_at_ms: None,
+                after_session_id: None,
+                pages: 0,
+                bytes: 0,
+                started_millis: self.elapsed_millis()?,
+                deadline_millis: self.deadline_millis()?,
+            },
+        };
+        self.check_persistent_session_state(&state)?;
+        Ok(state)
+    }
+    fn check_persistent_session_state(
+        &self,
+        state: &PersistentSessionCursorStateV1,
+    ) -> Result<(), StateFailure> {
+        let key_consistent = match (state.after_created_at_ms, state.after_session_id.as_ref()) {
+            (None, None) => true,
+            (Some(_), Some(value)) => uuid::Uuid::parse_str(value)
+                .is_ok_and(|id| !id.is_nil() && id.to_string() == *value),
+            _ => false,
+        };
+        if state.version != 2
+            || !key_consistent
+            || state.pages > 2000
+            || state.bytes > 64 * 1024 * 1024
+            || state.deadline_millis != self.deadline_millis()?
+            || state.started_millis > state.deadline_millis
+        {
+            return Err(StateFailure::InvalidCursor);
+        }
+        if self.elapsed_millis()? >= state.deadline_millis {
+            return Err(StateFailure::Expired);
+        }
+        Ok(())
+    }
+    pub fn advance_persistent_sessions(
+        &self,
+        mut state: PersistentSessionCursorStateV1,
+        bytes: usize,
+    ) -> Result<PersistentSessionCursorStateV1, StateFailure> {
+        self.check_persistent_session_state(&state)?;
+        state.pages = state.pages.checked_add(1).ok_or(StateFailure::Capacity)?;
+        state.bytes = state
+            .bytes
+            .checked_add(u64::try_from(bytes).map_err(|_| StateFailure::Capacity)?)
+            .ok_or(StateFailure::Capacity)?;
+        if state.pages > 2000 || state.bytes > 64 * 1024 * 1024 {
+            return Err(StateFailure::Capacity);
+        }
+        Ok(state)
+    }
+    pub fn seal_persistent_sessions<Q: Serialize>(
+        &self,
+        query: &Q,
+        state: &PersistentSessionCursorStateV1,
+    ) -> Result<String, StateFailure> {
+        self.check_persistent_session_state(state)?;
+        self.cipher
+            .seal(&self.persistent_session_aad(query)?, state)
+    }
 }
 fn add_budget(pages: &mut u32, total: &mut u64, bytes: usize) -> Result<(), StateFailure> {
     *pages = pages.checked_add(1).ok_or(StateFailure::Capacity)?;
@@ -291,6 +366,18 @@ fn add_budget(pages: &mut u32, total: &mut u64, bytes: usize) -> Result<(), Stat
 pub(super) struct BrokerCursorStateV1 {
     version: u32,
     pub after_broker_id: Option<String>,
+    pages: u32,
+    bytes: u64,
+    started_millis: u64,
+    deadline_millis: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PersistentSessionCursorStateV1 {
+    version: u32,
+    pub after_created_at_ms: Option<i64>,
+    pub after_session_id: Option<String>,
     pages: u32,
     bytes: u64,
     started_millis: u64,

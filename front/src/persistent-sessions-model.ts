@@ -113,6 +113,31 @@ export interface PersistentSessionRevocationOutcomeV1 {
   audit: AuditWriteStatusV1;
 }
 
+export interface PersistentSessionPageQueryV2 {
+  activeCursor?: string | null;
+  historyCursor?: string | null;
+  activeLimit?: number;
+  historyLimit?: number;
+  maxBytes?: number;
+}
+
+export interface PersistentSessionSegmentV2 {
+  items: PersistentSessionRecordV1[];
+  has_more: boolean;
+  next_cursor: string | null;
+}
+
+export interface PersistentSessionPageResponseV2 {
+  version: 2;
+  max_bytes: number;
+  active: PersistentSessionSegmentV2;
+  history: PersistentSessionSegmentV2;
+}
+
+export const PERSISTENT_SESSIONS_MAX_PAGE_ITEMS = 200;
+export const PERSISTENT_SESSIONS_MAX_PAGE_BYTES = 262_144;
+export const PERSISTENT_SESSIONS_MIN_PAGE_BYTES = 4_096;
+
 export const DEFAULT_PERSISTENT_HARDENING: Readonly<PersistentContainerHardeningV1> = Object.freeze({
   user_uid: 1000,
   user_gid: 1000,
@@ -138,6 +163,35 @@ const STATES = new Set<string>([
 
 export const persistentSessionUrls = {
   list: () => "/api/v1/human/persistent-sessions",
+  pages: (query?: PersistentSessionPageQueryV2) => {
+    const params = new URLSearchParams();
+    if (query?.activeCursor) {
+      requireContract(boundedText(query.activeCursor, 2048));
+      params.set("active_cursor", query.activeCursor);
+    }
+    if (query?.historyCursor) {
+      requireContract(boundedText(query.historyCursor, 2048));
+      params.set("history_cursor", query.historyCursor);
+    }
+    if (query?.activeLimit !== undefined) {
+      requireContract(nonNegInt(query.activeLimit) && query.activeLimit <= PERSISTENT_SESSIONS_MAX_PAGE_ITEMS);
+      params.set("active_limit", String(query.activeLimit));
+    }
+    if (query?.historyLimit !== undefined) {
+      requireContract(nonNegInt(query.historyLimit) && query.historyLimit <= PERSISTENT_SESSIONS_MAX_PAGE_ITEMS);
+      params.set("history_limit", String(query.historyLimit));
+    }
+    if (query?.maxBytes !== undefined) {
+      requireContract(
+        nonNegInt(query.maxBytes) &&
+          query.maxBytes >= PERSISTENT_SESSIONS_MIN_PAGE_BYTES &&
+          query.maxBytes <= PERSISTENT_SESSIONS_MAX_PAGE_BYTES,
+      );
+      params.set("max_bytes", String(query.maxBytes));
+    }
+    const qs = params.toString();
+    return qs ? `/api/v1/human/persistent-sessions/pages?${qs}` : "/api/v1/human/persistent-sessions/pages";
+  },
   create: () => "/api/v1/human/persistent-sessions",
   item: (sessionId: string) => {
     requireContract(nonNilUuid(sessionId));
@@ -273,6 +327,40 @@ export function parsePersistentSessionList(value: unknown): PersistentSessionRec
   closed(value, ["version", "sessions"]);
   requireContract(value.version === 1 && Array.isArray(value.sessions) && value.sessions.length <= 200);
   return value.sessions.map(parsePersistentSessionRecord);
+}
+
+function parsePersistentSessionSegmentV2(value: unknown): PersistentSessionSegmentV2 {
+  closed(value, ["items", "has_more", "next_cursor"]);
+  requireContract(
+    Array.isArray(value.items) &&
+      value.items.length <= PERSISTENT_SESSIONS_MAX_PAGE_ITEMS &&
+      typeof value.has_more === "boolean" &&
+      (value.next_cursor === null || boundedText(value.next_cursor, 2048)),
+  );
+  // Fail-closed continuation invariant (FIAB-046): never accept silent truncation or dropped cursor.
+  requireContract(value.has_more === (value.next_cursor !== null));
+  requireContract(!value.has_more || value.items.length > 0);
+  return {
+    items: value.items.map(parsePersistentSessionRecord),
+    has_more: value.has_more,
+    next_cursor: value.next_cursor as string | null,
+  };
+}
+
+export function parsePersistentSessionPage(value: unknown): PersistentSessionPageResponseV2 {
+  closed(value, ["version", "max_bytes", "active", "history"]);
+  requireContract(
+    value.version === 2 &&
+      nonNegInt(value.max_bytes) &&
+      value.max_bytes >= PERSISTENT_SESSIONS_MIN_PAGE_BYTES &&
+      value.max_bytes <= PERSISTENT_SESSIONS_MAX_PAGE_BYTES,
+  );
+  return {
+    version: 2,
+    max_bytes: value.max_bytes as number,
+    active: parsePersistentSessionSegmentV2(value.active),
+    history: parsePersistentSessionSegmentV2(value.history),
+  };
 }
 
 export function persistentSessionCreateBody(input: PersistentSessionCreateInputV1): string {

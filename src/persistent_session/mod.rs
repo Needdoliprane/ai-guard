@@ -26,11 +26,23 @@
 //!   verified container destruction (`docker rm -f` + `docker inspect`).
 
 pub mod cli;
+#[cfg(feature = "mysql-storage")]
+pub mod mysql_store;
+pub mod pagination;
 pub mod runtime;
 pub mod service;
 pub mod store;
 
 pub use cli::{PersistentSessionArgs, run_persistent_session_cli};
+#[cfg(feature = "mysql-storage")]
+pub use mysql_store::MySqlPersistentSessionStore;
+pub use pagination::{
+    HttpPersistentSessionPageResponseV2, HttpPersistentSessionSegmentV2,
+    PERSISTENT_SESSIONS_DEFAULT_PAGE_ITEMS, PERSISTENT_SESSIONS_MAX_PAGE_BYTES,
+    PERSISTENT_SESSIONS_MAX_PAGE_ITEMS, PERSISTENT_SESSIONS_MIN_PAGE_BYTES,
+    PersistentSessionPageKeyV2, PersistentSessionPageRequestV2, PersistentSessionPagesSnapshotV2,
+    PersistentSessionSegmentSliceV2, pack_persistent_session_page_v2,
+};
 pub use runtime::{
     CliContainerRuntime, ContainerEngineKind, MAX_SNAPSHOT_BYTES, PersistentContainerRuntime,
 };
@@ -1378,6 +1390,19 @@ impl PersistentSessionManager {
     ) -> Result<Vec<PersistentSessionRecordV1>, PersistentSessionError> {
         validate_identifier("tenant_id", caller_tenant_id, 128)?;
         self.store.list_sessions_for_tenant(caller_tenant_id)
+    }
+
+    /// Keyset-paginated consistent snapshot read of `active` and `history` persistent sessions
+    /// strictly scoped to `caller_tenant_id` (`FIAB-046`).
+    pub fn list_tenant_sessions_page(
+        &self,
+        caller_tenant_id: &str,
+        req: &PersistentSessionPageRequestV2,
+    ) -> Result<PersistentSessionPagesSnapshotV2, PersistentSessionError> {
+        validate_identifier("tenant_id", caller_tenant_id, 128)?;
+        req.validate()?;
+        self.store
+            .list_sessions_page_for_tenant(caller_tenant_id, req)
     }
 
     /// Gracefully stop and remove a persistent container (audit-before-effect + verified removal).

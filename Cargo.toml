@@ -77,6 +77,11 @@ name = "mysql_audit_store"
 path = "tests/mysql_audit_store.rs"
 required-features = ["mysql-storage"]
 
+[[test]]
+name = "fiab_046_mysql_pagination"
+path = "tests/fiab_046_mysql_pagination.rs"
+required-features = ["mysql-storage"]
+
 [profile.release]
 lto = "thin"
 strip = true

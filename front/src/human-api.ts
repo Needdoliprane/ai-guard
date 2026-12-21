@@ -74,6 +74,7 @@ import {
   parsePersistentSessionCheckpoint,
   parsePersistentSessionExecResult,
   parsePersistentSessionList,
+  parsePersistentSessionPage,
   parsePersistentSessionRecord,
   parsePersistentSessionRevocationOutcome,
   persistentSessionCreateBody,
@@ -82,6 +83,8 @@ import {
   type PersistentSessionCheckpointReceiptV1,
   type PersistentSessionCreateInputV1,
   type PersistentSessionExecResultV1,
+  type PersistentSessionPageQueryV2,
+  type PersistentSessionPageResponseV2,
   type PersistentSessionRecordV1,
   type PersistentSessionRevocationOutcomeV1,
 } from "./persistent-sessions-model.ts";
@@ -373,6 +376,7 @@ export class HumanApiClient {
       !(body !== undefined && /^\/api\/v1\/human\/persistent-workspaces\/[0-9a-f-]{36}\/(?:pause|kill)$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/data-workspaces\/[0-9a-f-]{36}\/kill-switch$/.test(path)) &&
       !/^\/api\/v1\/human\/persistent-sessions$/.test(path) &&
+      !(body === undefined && /^\/api\/v1\/human\/persistent-sessions\/pages(?:\?[^#]*)?$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/persistent-sessions\/[0-9a-f-]{36}$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/persistent-sessions\/[0-9a-f-]{36}\/(?:exec|checkpoint|detach|attach|stop|revoke)$/.test(path))) throw new HumanContractError();
     // The durable read budget bounds reads; a change is not a read and keeps its own refusals.
@@ -476,6 +480,7 @@ export class HumanApiClient {
         path === "/api/v1/human/egress/summary" ||
         path === "/api/v1/human/capabilities" ||
         path === "/api/v1/human/persistent-sessions" ||
+        /^\/api\/v1\/human\/persistent-sessions\/pages(?:\?|$)/.test(path) ||
         path === persistentWorkspaceUrls.list()
       );
       if (response.status === 403 && (messageReceipt || journalTrends || exportOrContent || registrySearch || ownedWorkers || ownedQuotaUsage || guardHumanReads || path === "/api/v1/human/identity" ||
@@ -944,12 +949,22 @@ export class HumanApiClient {
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
     return this.#finishRead(parsePolicyExplanationResult(body.value), snapshot, signal);
   }
-  /** List managed persistent container sessions authorized for this tenant/principal. */
+  /** List managed persistent container sessions authorized for this tenant/principal (V1 compat). */
   async persistentSessions(signal?: AbortSignal): Promise<PersistentSessionRecordV1[]> {
     const snapshot = this.#snapshot(true);
     const response = await this.#request(persistentSessionUrls.list(), snapshot, signal);
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
     return this.#finishRead(parsePersistentSessionList(body.value), snapshot, signal);
+  }
+  /** Keyset-paginated V2 read of active & history persistent sessions bounded to <= 256 KiB UTF-8 (FIAB-046). */
+  async persistentSessionPages(
+    query?: PersistentSessionPageQueryV2,
+    signal?: AbortSignal,
+  ): Promise<PersistentSessionPageResponseV2> {
+    const snapshot = this.#snapshot(true);
+    const response = await this.#request(persistentSessionUrls.pages(query), snapshot, signal);
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parsePersistentSessionPage(body.value), snapshot, signal);
   }
   /** Launch a hardened persistent container session (requires LaunchSession). */
   async createPersistentSession(
