@@ -1,11 +1,11 @@
 # Base images are pinned by multi-platform index digest, verified with
-# `docker buildx imagetools inspect` on 2026-12-10 (node 24-trixie-slim,
-# rust 1.99.1-trixie, debian trixie-slim). Update tag and digest together,
-# never the digest alone.
+# `docker buildx imagetools inspect` on 2026-12-21 (node 24.24.0-trixie-slim)
+# and 2026-12-10 (rust 1.99.1-trixie, debian trixie-slim).
+# Update tag and digest together, never the digest alone.
 # Runtime stays on Debian 13 (trixie-slim) with `apt-get upgrade` rather than
 # distroless because Kubernetes gateway initContainers (`mkprivate`,
 # `setup-prepare`) and E2E recovery harnesses require `/bin/sh` and coreutils.
-FROM docker.io/library/node:24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7 AS front-build
+FROM docker.io/library/node:24.24.0-trixie-slim@sha256:fc3d17e5f2086c620cceb5410af6a7b1e44e6e3079865fbd991101784c896fe6 AS front-build
 WORKDIR /build/front
 COPY front/package.json front/package-lock.json ./
 RUN npm ci --no-audit --no-fund
