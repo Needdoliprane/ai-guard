@@ -22,7 +22,7 @@ RELEASE_WF_PATH = REPO_ROOT / ".github" / "workflows" / "release.yaml"
 OCI_WF_PATH = REPO_ROOT / ".github" / "workflows" / "publish-oci-control.yaml"
 
 CANONICAL_SCRIPT_SHA256 = (
-    "67e044dfdb9dbcfc044fa7f2b7db946d3a0c1b21b35f69079f99f3306cd16574"
+    "96b8b5dba714dc40cfab509752543c965aa2a341d4931f2e6e61f530eef363bc"
 )
 ALLOWED_GITHUB_RUNNERS = {
     "ubuntu-24.04",
@@ -439,7 +439,7 @@ class TestOvptReleasePipeline(unittest.TestCase):
                         "--tag",
                         "v26.12.20.0",
                         "--commit-sha",
-                        "a" * 40,
+                        _run_git(REPO_ROOT, "rev-parse", "HEAD"),
                         "--repo-dir",
                         str(REPO_ROOT),
                         "--scout-summary",
@@ -524,6 +524,9 @@ class TestOvptReleasePipeline(unittest.TestCase):
             "GITHUB_STEP_SUMMARY",
             "if: needs.verify.outputs.dry_run != 'true'",
             "Zero-secret audit",
+            "COSIGN_VERSION: v3.1.7",
+            "COSIGN_SHA256: 51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe",
+            "is_valid_calver_date",
         ]:
             self.assertIn(required, wf, f"release.yaml missing required ovpt.release.v1 element: {required}")
 
@@ -1017,6 +1020,137 @@ class TestOvptReleasePipeline(unittest.TestCase):
             self.assertEqual(rc, 0, log)
             self.assertEqual(out["digest"], d1)
             self.assertEqual(out["source_commit"], c1)
+
+    def test_fiab049_calver_gregorian_validation_and_macos_monotonic_version_policy(self) -> None:
+        import textwrap
+
+        wf = RELEASE_WF_PATH.read_text(encoding="utf-8")
+        m = re.search(
+            r"- name: Validate manual release selection\n.*?run: \|\n(.*?)\n      - ",
+            wf,
+            re.S,
+        )
+        self.assertIsNotNone(m, "release.yaml selection step missing")
+        assert m is not None
+        script = textwrap.dedent(m.group(1))
+
+        for tag, expected_rc in [
+            ("v26.12.20.0", 0),
+            ("v28.02.29.2-rc.1", 0),
+            ("v26.02.29.0", 1),
+            ("v1.2.3", 1),
+            ("v26.04.31.0", 1),
+        ]:
+            with self.subTest(tag=tag), tempfile.TemporaryDirectory() as td:
+                out = Path(td) / "out.txt"
+                proc = subprocess.run(
+                    ["/bin/bash", "-c", script],
+                    env={
+                        "PATH": "/usr/bin:/bin",
+                        "LC_ALL": "C.UTF-8",
+                        "GITHUB_EVENT_NAME": "workflow_dispatch",
+                        "GITHUB_REF": "refs/heads/main",
+                        "INPUT_TAG": tag,
+                        "INPUT_VERSION": "",
+                        "INPUT_RELEASE_NAME": "",
+                        "INPUT_PRERELEASE": "auto",
+                        "INPUT_DRAFT": "true",
+                        "INPUT_DRY_RUN": "true",
+                        "INPUT_RELEASE_NOTES": "",
+                        "INPUT_PLATFORMS": "all",
+                        "TMPDIR": td,
+                        "GITHUB_OUTPUT": str(out),
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    expected_rc,
+                    f"tag={tag} expected rc={expected_rc}, got {proc.returncode}: {proc.stdout} {proc.stderr}",
+                )
+
+        # Renderer fail-closed Gregorian validation matches release.yaml
+        head_sha = _run_git(REPO_ROOT, "rev-parse", "HEAD")
+        for bad_tag in ("v26.02.29.0", "v1.2.3"):
+            with self.subTest(renderer_bad_tag=bad_tag), tempfile.TemporaryDirectory() as td:
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(RENDER_SCRIPT),
+                        "--manifest",
+                        str(MANIFEST_PATH),
+                        "--tag",
+                        bad_tag,
+                        "--commit-sha",
+                        head_sha,
+                        "--repo-dir",
+                        str(REPO_ROOT),
+                        "--out-md",
+                        str(Path(td) / "n.md"),
+                        "--out-json",
+                        str(Path(td) / "m.json"),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0, f"renderer must reject {bad_tag}")
+
+        # Locked OVPT macOS strictly monotonic mapping policy (ai-guard ships CLI tarballs only;
+        # no .app/.dmg/Info.plist; CFBundle mapping locked for strict monotonicity across
+        # transition from legacy v1.0.0, 2 days, 2 fixes, month/year boundaries, RC < stable).
+        def macos_bundle_tuple(calver_tag: str) -> tuple[int, int, int]:
+            mt = re.fullmatch(
+                r"v(\d{2})\.(\d{2})\.(\d{2})\.(\d+)(?:-rc\.(\d+))?",
+                calver_tag,
+            )
+            assert mt is not None, f"bad calver {calver_tag}"
+            yy, mm, dd, fix = int(mt.group(1)), int(mt.group(2)), int(mt.group(3)), int(mt.group(4))
+            rc = int(mt.group(5)) if mt.group(5) is not None else None
+            offset = (1 + rc) if rc is not None else 99_999
+            assert offset <= 99_999
+            return (yy, mm * 100 + dd, fix * 100_000 + offset)
+
+        ordered_tags = [
+            "v26.12.20.0-rc.0",
+            "v26.12.20.0-rc.1",
+            "v26.12.20.0",
+            "v26.12.20.1-rc.0",
+            "v26.12.20.1",
+            "v26.12.21.0",
+            "v26.12.31.0",
+            "v27.01.01.0",
+            "v28.02.29.2-rc.1",
+            "v28.02.29.2",
+        ]
+        tuples = [(1, 0, 0)] + [macos_bundle_tuple(t) for t in ordered_tags]
+        for prev, curr in zip(tuples, tuples[1:]):
+            self.assertLess(prev, curr, f"macOS monotonic version violation: {prev} >= {curr}")
+
+    def test_comp008_license_notice_deny_and_front_runtime_licenses_coherent(self) -> None:
+        self.assertTrue((REPO_ROOT / "LICENSE").is_file())
+        self.assertTrue((REPO_ROOT / "NOTICE").is_file())
+        self.assertTrue((REPO_ROOT / "deny.toml").is_file())
+        self.assertIn("Apache License", (REPO_ROOT / "LICENSE").read_text(encoding="utf-8"))
+        self.assertIn("Apache License", (REPO_ROOT / "NOTICE").read_text(encoding="utf-8"))
+        allowed = {
+            "MIT", "ISC", "BSD-2-Clause", "BSD-3-Clause", "0BSD",
+            "Apache-2.0", "CC0-1.0", "BlueOak-1.0.0", "Python-2.0",
+        }
+        lock = json.loads((REPO_ROOT / "front" / "package-lock.json").read_text(encoding="utf-8"))
+        runtime_count = 0
+        for pkg_path, meta in lock.get("packages", {}).items():
+            if not pkg_path or meta.get("dev"):
+                continue
+            runtime_count += 1
+            lic = str(meta.get("license") or "").strip()
+            tokens = [t.strip("()") for t in lic.replace(" AND ", " ").replace(" OR ", " ").split() if t]
+            self.assertTrue(tokens, f"Missing license for runtime npm package {pkg_path}")
+            for tok in tokens:
+                self.assertIn(tok, allowed, f"Incompatible runtime npm license {lic} on {pkg_path}")
+        self.assertGreater(runtime_count, 0)
 
 
 if __name__ == "__main__":
