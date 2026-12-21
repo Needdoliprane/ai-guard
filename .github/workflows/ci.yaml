@@ -213,6 +213,9 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm run build
+          # Remove unused pre-installed Microsoft apt repo on ubuntu-24.04 runners so
+          # transient packages.microsoft.com 403/InRelease errors never break Playwright deps.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources || true
           npx playwright install --with-deps chromium
       - name: Run Rust-captured frontend wire checks
         run: node front/tests/run_rust_wire.mjs all

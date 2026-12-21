@@ -27,6 +27,13 @@
 #   (identical digest + SBOM + SLSA provenance) via `buildx imagetools create`
 #   followed by a blocking post-push Docker Scout gate on the pinned `@sha256:`.
 
+# Single-writer OCI tag ownership (ovpt.release.v1):
+#   This workflow builds and publishes immutable `sha-<short12>` control images
+#   on `main` pushes (and manual `workflow_dispatch`). Release tags `v*` are
+#   exclusively promoted without rebuild by `.github/workflows/release.yaml`
+#   from the verified `sha-<short12>` digest, eliminating tag-push and
+#   `release: published` races and preserving bit-for-bit DEV == QA digest parity.
+
 name: Publish control OCI image to GHCR & Docker Hub (linux/amd64)
 
 on:
@@ -37,8 +44,6 @@ on:
         required: false
         default: sha
   push:
-    tags:
-      - "v*"
     branches:
       - main
     paths:
@@ -55,9 +60,6 @@ on:
       - LICENSE
       - NOTICE
       - .github/workflows/publish-oci-control.yaml
-  release:
-    types:
-      - published
 
 concurrency:
   group: publish-oci-control-${{ github.ref }}
