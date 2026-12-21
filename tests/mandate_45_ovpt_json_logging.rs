@@ -29,6 +29,8 @@ use std::{fs, os::unix::fs::PermissionsExt, sync::Arc};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
+static CAPTURE_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const TEST_POLICY_JSON: &str = r#"{
   "allowed_argv": [["/bin/echo"]],
   "denied_executables": ["sh","bash","curl","wget","rm","dd","mkfs","mount","umount","sudo","su","docker","podman","nsenter","unshare","reboot","shutdown"]
@@ -74,8 +76,9 @@ fn assert_canonical_ovpt_line(raw: &str) -> Value {
     obj
 }
 
-#[test]
-fn m45_ndjson_schema_validation_and_injection_defense() {
+#[tokio::test]
+async fn m45_ndjson_schema_validation_and_injection_defense() {
+    let _capture_lock = CAPTURE_SERIAL.lock().await;
     let capture = LogCaptureGuard::install();
     log_service_event(
         SERVICE_GATEWAY,
@@ -188,6 +191,7 @@ async fn m45_end_to_end_chain_ingress_dashboard_gateway_and_zero_secret() {
         let _ = axum::serve(ing_listener, ing_router).await;
     });
 
+    let _capture_lock = CAPTURE_SERIAL.lock().await;
     let capture = LogCaptureGuard::install();
     let client = reqwest::Client::new();
 
@@ -304,5 +308,70 @@ async fn m45_end_to_end_chain_ingress_dashboard_gateway_and_zero_secret() {
 
     ing_task.abort();
     dash_task.abort();
+    gw_task.abort();
+}
+
+/// Mandat 193 §1.E: whenever gateway emits `data_workspace_id` (canonical UUID),
+/// it MUST also project canonical `workspace_id` with the exact same UUID so
+/// cross-repo VictoriaLogs queries (`workspace_id="..."`) match all 5 services.
+#[tokio::test]
+async fn m193_gateway_projects_canonical_workspace_id_alongside_data_workspace_id() {
+    use agentsandbox::observability::HEADER_DATA_WORKSPACE_ID;
+
+    let tmp = TempDir::new().unwrap();
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Store::open(
+        &tmp.path().join("gw-m193.sqlite"),
+        Redactor::new(Vec::new()),
+        10_000,
+    )
+    .unwrap();
+    let policy: Policy = serde_json::from_str(TEST_POLICY_JSON).unwrap();
+    let gw_state = GatewayState::new(
+        Arc::new(store),
+        "runner-m193".into(),
+        "viewer-m193".into(),
+        policy,
+        None,
+        Redactor::new(Vec::new()),
+    );
+    let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_addr = gw_listener.local_addr().unwrap();
+    let gw_task = tokio::spawn(async move {
+        let _ = axum::serve(gw_listener, gateway_router(gw_state)).await;
+    });
+
+    let _capture_lock = CAPTURE_SERIAL.lock().await;
+    let capture = LogCaptureGuard::install();
+    let client = reqwest::Client::new();
+    let req_id = "req-m193-ws-proj-01";
+    let dws_uuid = "11111111-2222-4333-8444-555555555555";
+    let resp = client
+        .get(format!("http://{gw_addr}/api/v1/status"))
+        .header(HEADER_REQUEST_ID, req_id)
+        .header(HEADER_DATA_WORKSPACE_ID, dws_uuid)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    let gw_log = capture
+        .snapshot()
+        .into_iter()
+        .map(|l| assert_canonical_ovpt_line(&l))
+        .find(|v| {
+            v.get("request_id").and_then(Value::as_str) == Some(req_id)
+                && v["service"] == SERVICE_GATEWAY
+        })
+        .expect("gateway log line for M193 workspace_id test");
+    assert_eq!(
+        gw_log["data_workspace_id"], dws_uuid,
+        "data_workspace_id must be preserved"
+    );
+    assert_eq!(
+        gw_log["workspace_id"], dws_uuid,
+        "M193 §1.E: canonical workspace_id must be projected alongside data_workspace_id"
+    );
+
     gw_task.abort();
 }
