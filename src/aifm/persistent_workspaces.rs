@@ -474,6 +474,10 @@ pub struct PersistentWorkspaceDeleteResponseV1 {
     pub workspace_id: Uuid,
     pub state: PersistentWorkspaceStateV1,
     pub volume_removed: bool,
+    /// CLD-087: Honest volume erasure outcome (`deleted`, `retained_or_purge_pending`, or
+    /// `not_requested`). Never attests `deleted` while cluster storage retains or archives data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_erasure_status: Option<String>,
     pub ui_sessions_revoked: u64,
 }
 
@@ -1787,7 +1791,23 @@ impl PersistentWorkspaceBackend for DockerPersistentWorkspaceBackend {
 const DEFAULT_K8S_POD_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_K8S_POD_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const DEFAULT_K8S_POD_DELETE_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_K8S_VOLUME_RELEASE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_K8S_CHECKPOINT_EXEC_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// CLD-077: provisioners carving volumes out of one shared export or node disk without
+/// per-volume quota; `requests.storage` never bounds them in `capacity_enforcing_provisioners`.
+pub(crate) const UNBOUNDED_VOLUME_PROVISIONERS: [&str; 4] = [
+    "nfs.csi.k8s.io",
+    "smb.csi.k8s.io",
+    "k8s-sigs.io/nfs-subdir-external-provisioner",
+    "rancher.io/local-path",
+];
+
+/// CLD-077 V0 dedicated-dataset label applied by cluster-admin (`ovtp-ops`) exclusively to
+/// isolated workspace-only StorageClasses (e.g. `truenas-nfs-{dev,qa}-workspaces` on dedicated
+/// ZFS refquota datasets, never the shared default `/persistent` class).
+pub(crate) const WORKSPACE_PURPOSE_LABEL_KEY: &str = "ovtp.io/purpose";
+pub(crate) const WORKSPACE_PURPOSE_LABEL_VALUE: &str = "ai-guard-workspaces";
 
 /// Real Kubernetes persistent workspace backend enforcing PSS `restricted`,
 /// `ReadWriteOncePod` PVC, strict `NetworkPolicy`, and verified `gvisor`/`kata*` RuntimeClass.
@@ -1798,6 +1818,7 @@ pub struct KubernetesPersistentWorkspaceBackend {
     transport: Arc<Transport>,
     namespace: String,
     storage_class_name: String,
+    capacity_enforcing_provisioners: Vec<String>,
     service_account_name: String,
     runtime_class_name: String,
     mtls_secret_name: Option<String>,
@@ -1823,6 +1844,7 @@ impl KubernetesPersistentWorkspaceBackend {
             transport,
             namespace,
             storage_class_name,
+            capacity_enforcing_provisioners: Vec::new(),
             service_account_name,
             runtime_class_name,
             mtls_secret_name,
@@ -1863,6 +1885,14 @@ impl KubernetesPersistentWorkspaceBackend {
 
     pub fn with_ui_proxy_origin(mut self, ui_proxy_origin: Option<String>) -> Self {
         self.ui_proxy_origin = ui_proxy_origin;
+        self
+    }
+
+    /// CLD-077: CSI provisioners vouched by the operator to enforce per-volume `requests.storage`
+    /// capacity. Empty allows only cluster-admin dedicated workspace classes
+    /// (`ovtp.io/purpose=ai-guard-workspaces`, non-default, erasing on delete).
+    pub fn with_capacity_enforcing_provisioners(mut self, provisioners: Vec<String>) -> Self {
+        self.capacity_enforcing_provisioners = provisioners;
         self
     }
 
@@ -1969,7 +1999,31 @@ impl KubernetesPersistentWorkspaceBackend {
                 .get_json(&item_path, MissionRequestPurpose::Mutation)
                 .await
             {
-                Ok((200, _)) => Ok(()),
+                Ok((200, existing))
+                    if existing["spec"]["storageClassName"]
+                        == manifest["spec"]["storageClassName"]
+                        && existing["spec"]["resources"]["requests"]["storage"]
+                            == manifest["spec"]["resources"]["requests"]["storage"] =>
+                {
+                    Ok(())
+                }
+                Ok((200, existing))
+                    if existing["spec"]["storageClassName"]
+                        != manifest["spec"]["storageClassName"] =>
+                {
+                    Err(PersistentWorkspaceBackendError::new(
+                        format!(
+                            "existing pvc '{pvc_name}' is not on the configured StorageClass (fail-closed)"
+                        ),
+                        false,
+                    ))
+                }
+                Ok((200, _)) => Err(PersistentWorkspaceBackendError::new(
+                    format!(
+                        "existing pvc '{pvc_name}' storage request differs from approved workspace storage_gib (fail-closed)"
+                    ),
+                    false,
+                )),
                 Ok((status, _)) => Err(PersistentWorkspaceBackendError::new(
                     format!("k8s get existing pvc returned HTTP {status}"),
                     true,
@@ -2012,6 +2066,123 @@ impl KubernetesPersistentWorkspaceBackend {
         }
     }
 
+    /// CLD-087: deletes the claim ONLY if its StorageClass AND its PersistentVolume erase the data,
+    /// then answers `true` once the bound PersistentVolume is confirmed gone. Uses least-privilege
+    /// `GET /api/v1/persistentvolumes/{pv_name}` when `pvc.spec.volumeName` is known (matching V0
+    /// `ovtp-ops` RBAC), falling back to `LIST /api/v1/persistentvolumes` only if needed. Any
+    /// retained, archived, or unreadable class/PV keeps the PVC bound and answers `false`.
+    async fn erase_volume(
+        &self,
+        pvc_item: &str,
+        claim: &str,
+    ) -> Result<bool, PersistentWorkspaceBackendError> {
+        let (status, pvc) = self
+            .transport
+            .get_json(pvc_item, MissionRequestPurpose::Mutation)
+            .await
+            .map_err(|e| map_k8s_backend_err("get pvc", e))?;
+        let mut bound_pv_name: Option<String> = None;
+        if status == 200 {
+            let class = pvc["spec"]["storageClassName"].as_str().unwrap_or_default();
+            if class.is_empty() {
+                return Ok(false);
+            }
+            let class_item = format!("/apis/storage.k8s.io/v1/storageclasses/{class}");
+            match self
+                .transport
+                .get_json(&class_item, MissionRequestPurpose::Mutation)
+                .await
+            {
+                Ok((200, sc)) if storage_class_erases(&sc) => {}
+                _ => return Ok(false),
+            }
+            let pv_name = pvc["spec"]["volumeName"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains(".."))
+                .map(str::to_owned);
+            if let Some(ref name) = pv_name {
+                let pv_item = format!("/api/v1/persistentvolumes/{name}");
+                match self
+                    .transport
+                    .get_json(&pv_item, MissionRequestPurpose::Observation)
+                    .await
+                {
+                    Ok((200, pv)) => {
+                        let claim_ref = &pv["spec"]["claimRef"];
+                        let ref_matches = !claim_ref.is_object()
+                            || (claim_ref["namespace"] == self.namespace.as_str()
+                                && claim_ref["name"] == claim);
+                        if !ref_matches || !volume_erases(&pv) {
+                            return Ok(false);
+                        }
+                        bound_pv_name = Some(name.clone());
+                    }
+                    Ok((404, _)) => {
+                        bound_pv_name = Some(name.clone());
+                    }
+                    _ => {
+                        let volumes = self.claim_volumes(claim).await;
+                        if !volumes.is_some_and(|pvs| pvs.iter().all(volume_erases)) {
+                            return Ok(false);
+                        }
+                    }
+                }
+            } else {
+                let volumes = self.claim_volumes(claim).await;
+                if !volumes.is_some_and(|pvs| pvs.iter().all(volume_erases)) {
+                    return Ok(false);
+                }
+            }
+            self.delete_ignore_not_found(pvc_item, "pvc", None).await?;
+        }
+        let released = async {
+            if let Some(ref name) = bound_pv_name {
+                let pv_item = format!("/api/v1/persistentvolumes/{name}");
+                loop {
+                    match self
+                        .transport
+                        .get_json(&pv_item, MissionRequestPurpose::Observation)
+                        .await
+                    {
+                        Ok((404, _)) => return true,
+                        Ok((200, _)) => tokio::time::sleep(self.ready_poll_interval).await,
+                        _ => return false,
+                    }
+                }
+            }
+            while let Some(pvs) = self.claim_volumes(claim).await {
+                if pvs.is_empty() {
+                    return true;
+                }
+                tokio::time::sleep(self.ready_poll_interval).await;
+            }
+            false
+        };
+        let wait = tokio::time::timeout(DEFAULT_K8S_VOLUME_RELEASE_WAIT_TIMEOUT, released);
+        Ok(wait.await.unwrap_or(false))
+    }
+
+    /// PersistentVolumes holding `claim` in this namespace, `None` when the list cannot be read.
+    async fn claim_volumes(&self, claim: &str) -> Option<Vec<Value>> {
+        let Ok((200, pvs)) = self
+            .transport
+            .get_json(
+                "/api/v1/persistentvolumes",
+                MissionRequestPurpose::Observation,
+            )
+            .await
+        else {
+            return None;
+        };
+        let holds_claim = |pv: &&Value| {
+            let claim_ref = &pv["spec"]["claimRef"];
+            claim_ref["namespace"] == self.namespace.as_str() && claim_ref["name"] == claim
+        };
+        let items = pvs["items"].as_array()?;
+        Some(items.iter().filter(holds_claim).cloned().collect())
+    }
+
     async fn start_workspace_async(
         &self,
         record: &PersistentWorkspaceRecordV1,
@@ -2042,6 +2213,38 @@ impl KubernetesPersistentWorkspaceBackend {
                 format!(
                     "RuntimeClass '{}' handler '{handler}' is not a qualified gVisor/Kata runtime (fail-closed)",
                     self.runtime_class_name
+                ),
+                false,
+            ));
+        }
+
+        // 1b. CLD-077: Fail-closed StorageClass gate BEFORE any Secret/PVC/NetPol/Pod mutation.
+        // Refuse default cluster classes, unreadable/missing classes, and shared-export classes
+        // unless either (a) provisioner is explicitly allowlisted in capacity_enforcing_provisioners
+        // or (b) cluster-admin labelled the class `ovtp.io/purpose=ai-guard-workspaces` on a
+        // dedicated erasing dataset (e.g. `truenas-nfs-{dev,qa}-workspaces` with ZFS refquota).
+        let sc_path = format!(
+            "/apis/storage.k8s.io/v1/storageclasses/{}",
+            self.storage_class_name
+        );
+        let (sc_status, sc_doc) = self
+            .transport
+            .get_json(&sc_path, MissionRequestPurpose::Mutation)
+            .await
+            .map_err(|e| map_k8s_backend_err("get storageclass", e))?;
+        let provisioner = sc_doc["provisioner"].as_str().unwrap_or("");
+        let is_default = is_default_storage_class(&sc_doc);
+        let vouched_provisioner = !provisioner.is_empty()
+            && self
+                .capacity_enforcing_provisioners
+                .iter()
+                .any(|p| p == provisioner);
+        let dedicated_workspace_class = storage_class_dedicated_workspace(&sc_doc);
+        if sc_status != 200 || is_default || !(vouched_provisioner || dedicated_workspace_class) {
+            return Err(PersistentWorkspaceBackendError::new(
+                format!(
+                    "StorageClass '{}' (status={sc_status}, default={is_default}, provisioner='{provisioner}') is not an isolated workspace StorageClass (fail-closed)",
+                    self.storage_class_name
                 ),
                 false,
             ));
@@ -2216,6 +2419,53 @@ impl KubernetesPersistentWorkspaceBackend {
     }
 }
 
+fn is_default_storage_class(class: &Value) -> bool {
+    let ann = &class["metadata"]["annotations"];
+    [
+        "storageclass.kubernetes.io/is-default-class",
+        "storageclass.beta.kubernetes.io/is-default-class",
+    ]
+    .iter()
+    .any(|key| {
+        ann[key]
+            .as_str()
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    })
+}
+
+/// `reclaimPolicy: Delete`, and no `onDelete` (read first) or `archiveOnDelete` that keeps or
+/// archives the directory; nfs-subdir-external-provisioner archives when neither is set.
+fn storage_class_erases(class: &Value) -> bool {
+    let param = |key: &str| class["parameters"][key].as_str();
+    class["reclaimPolicy"] == "Delete"
+        && match (param("onDelete"), param("archiveOnDelete")) {
+            (Some(on_delete), _) => on_delete.eq_ignore_ascii_case("delete"),
+            (None, Some(archive)) => archive.eq_ignore_ascii_case("false"),
+            (None, None) => !class["provisioner"]
+                .as_str()
+                .is_some_and(|p| p.contains("nfs-subdir")),
+        }
+}
+
+/// CLD-077 V0 dedicated-dataset gate: non-default StorageClass carrying the cluster-admin label
+/// `ovtp.io/purpose=ai-guard-workspaces` AND erasing on delete (never shared `/persistent`).
+fn storage_class_dedicated_workspace(class: &Value) -> bool {
+    !is_default_storage_class(class)
+        && class["metadata"]["labels"][WORKSPACE_PURPOSE_LABEL_KEY].as_str()
+            == Some(WORKSPACE_PURPOSE_LABEL_VALUE)
+        && storage_class_erases(class)
+}
+
+/// The policy fixed when the volume was provisioned: `persistentVolumeReclaimPolicy: Delete`, and
+/// no `retain` or `archive` that csi-driver-nfs kept as the last `#` field of the volumeHandle.
+fn volume_erases(pv: &Value) -> bool {
+    let spec = &pv["spec"];
+    let handle = spec["csi"]["volumeHandle"].as_str().unwrap_or_default();
+    let on_delete = handle.rsplit('#').next().map(str::to_ascii_lowercase);
+    spec["persistentVolumeReclaimPolicy"] == "Delete"
+        && !matches!(on_delete.as_deref(), Some("retain" | "archive"))
+}
+
 fn map_k8s_backend_err(op: &str, err: KubernetesError) -> PersistentWorkspaceBackendError {
     let retryable = !matches!(
         err,
@@ -2323,12 +2573,10 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
             let _ = self
                 .delete_ignore_not_found(&sec_item, "secret", None)
                 .await?;
-            let mut removed = false;
-            if remove_volume {
-                let _ = self.delete_ignore_not_found(&pvc_item, "pvc", None).await?;
-                removed = true;
+            if !remove_volume {
+                return Ok(false);
             }
-            Ok(removed)
+            self.erase_volume(&pvc_item, &record.volume_name).await
         })
     }
 }

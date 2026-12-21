@@ -55,6 +55,7 @@ export interface PersistentWorkspaceDeleteResponseV1 {
   workspace_id: string;
   state: PersistentWorkspaceStateV1;
   volume_removed: boolean;
+  volume_erasure_status?: "deleted" | "retained_or_purge_pending" | "not_requested";
   ui_sessions_revoked: number;
 }
 
@@ -237,11 +238,18 @@ export function parsePersistentWorkspaceDeleteResponse(
   ) {
     throw new HumanContractError();
   }
+  const erasureStatus =
+    value.volume_erasure_status === "deleted" ||
+    value.volume_erasure_status === "retained_or_purge_pending" ||
+    value.volume_erasure_status === "not_requested"
+      ? value.volume_erasure_status
+      : undefined;
   return {
     schema_version: value.schema_version,
     workspace_id: value.workspace_id,
     state: value.state as PersistentWorkspaceStateV1,
     volume_removed: value.volume_removed,
+    volume_erasure_status: erasureStatus,
     ui_sessions_revoked: value.ui_sessions_revoked,
   };
 }

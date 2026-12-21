@@ -3104,6 +3104,22 @@ async fn start_m41_mock_k8s(
                         )
                     } else if method == "GET"
                         && target
+                            == "/apis/storage.k8s.io/v1/storageclasses/truenas-nfs-dev-workspaces"
+                    {
+                        (
+                            200,
+                            json!({
+                                "metadata": {
+                                    "name": "truenas-nfs-dev-workspaces",
+                                    "labels": { "ovtp.io/purpose": "ai-guard-workspaces" }
+                                },
+                                "provisioner": "nfs.csi.k8s.io",
+                                "reclaimPolicy": "Delete",
+                                "parameters": { "onDelete": "delete" }
+                            }),
+                        )
+                    } else if method == "GET"
+                        && target
                             == "/apis/networking.k8s.io/v1/namespaces/ai-guard/networkpolicies"
                     {
                         (200, s.policies.clone())
@@ -3174,7 +3190,7 @@ async fn start_m41_mock_k8s(
             PrivateFile::open(&tok_path, 8192).unwrap(),
         ),
         "ai-guard".into(),
-        "local-path".into(),
+        "truenas-nfs-dev-workspaces".into(),
         "ai-guard-unleash-workspace-worker".into(),
         "gvisor".into(),
         None,

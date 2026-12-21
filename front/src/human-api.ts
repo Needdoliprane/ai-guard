@@ -1075,7 +1075,16 @@ export class HumanApiClient {
     );
     const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
     const receipt = this.#finishRead(parsePersistentWorkspaceDeleteResponse(body.value), snapshot, signal);
-    if (receipt.workspace_id !== workspaceId || receipt.state !== "KILLED" || receipt.volume_removed !== removeVolume) {
+    // CLD-087: when removeVolume=true on a Retain/archive StorageClass, the gateway honestly
+    // reports volume_removed=false ONLY with volume_erasure_status="retained_or_purge_pending";
+    // any silent volume_removed mismatch or !removeVolume && volume_removed=true is a contract error.
+    const honestRetained = removeVolume && !receipt.volume_removed
+      && receipt.volume_erasure_status === "retained_or_purge_pending";
+    if (
+      receipt.workspace_id !== workspaceId
+      || receipt.state !== "KILLED"
+      || (receipt.volume_removed !== removeVolume && !honestRetained)
+    ) {
       throw new HumanContractError();
     }
     return receipt;

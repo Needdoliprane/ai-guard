@@ -588,10 +588,17 @@ export function SessionsView({
         wsKillReason || "dashboard_kill_switch",
         wsKillRemoveVolume,
       );
+      const volumeRetainedNote =
+        wsKillRemoveVolume && !resp.volume_removed
+          ? locale === "fr"
+            ? " Volume conservé par la politique de stockage (purge non attestée)."
+            : " Volume retained by storage policy (erasure not attested)."
+          : "";
       toast.success(
-        locale === "fr"
+        (locale === "fr"
           ? `Arrêt d’urgence activé sur « ${target.label} » (${resp.ui_sessions_revoked} session(s) UI révoquée(s)).`
-          : `Emergency stop activated on "${target.label}" (${resp.ui_sessions_revoked} UI session(s) revoked).`,
+          : `Emergency stop activated on "${target.label}" (${resp.ui_sessions_revoked} UI session(s) revoked).`) +
+          volumeRetainedNote,
       );
       setWsKillTarget(null);
       setWsKillReason("");

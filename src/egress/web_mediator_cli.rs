@@ -125,12 +125,21 @@ pub struct PreparedWebEgressMediator {
     >,
 }
 
+/// CLD-068 R2: Bounded gateway evaluation concurrency per mediator replica (global + per-pod)
+/// so bursty CONNECTs from one pod queue cleanly instead of tripping 429 cascade on the gateway.
+const MAX_MEDIATOR_GATEWAY_EVAL_INFLIGHT: usize = 16;
+const MAX_MEDIATOR_GATEWAY_EVAL_PER_POD: usize = 4;
+const MEDIATOR_GATEWAY_EVAL_QUEUE_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Production `Evaluator` calling `POST /api/v1/installations/{id}/egress/mediated-connect`
 /// over pinned HTTPS + mTLS with the `egress_mediator` bearer token.
 pub struct GatewayMediatedConnectEvaluator {
     client: reqwest::Client,
     endpoint: String,
     credential_file: PrivateFile,
+    global_eval_slots: Arc<tokio::sync::Semaphore>,
+    per_pod_eval_slots:
+        std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>,
 }
 
 impl GatewayMediatedConnectEvaluator {
@@ -214,7 +223,26 @@ impl GatewayMediatedConnectEvaluator {
             client,
             endpoint,
             credential_file,
+            global_eval_slots: Arc::new(tokio::sync::Semaphore::new(
+                MAX_MEDIATOR_GATEWAY_EVAL_INFLIGHT,
+            )),
+            per_pod_eval_slots: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
+    }
+
+    fn pod_eval_semaphore(&self, pod_uid: &str) -> Arc<tokio::sync::Semaphore> {
+        let mut map = self
+            .per_pod_eval_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() > 256 {
+            map.retain(|_, sem| Arc::strong_count(sem) > 1);
+        }
+        Arc::clone(map.entry(pod_uid.to_owned()).or_insert_with(|| {
+            Arc::new(tokio::sync::Semaphore::new(
+                MAX_MEDIATOR_GATEWAY_EVAL_PER_POD,
+            ))
+        }))
     }
 }
 
@@ -230,7 +258,25 @@ impl Evaluator for GatewayMediatedConnectEvaluator {
             target_url: target_url.to_string(),
             resolved_ips: resolved_ips.to_vec(),
         };
+        let pod_sem = self.pod_eval_semaphore(pod_uid);
+        let global_sem = Arc::clone(&self.global_eval_slots);
         Box::pin(async move {
+            let _pod_permit =
+                tokio::time::timeout(MEDIATOR_GATEWAY_EVAL_QUEUE_TIMEOUT, pod_sem.acquire_owned())
+                    .await
+                    .map_err(|_| {
+                        MediatorError::Evaluation("per-pod gateway eval queue saturated".into())
+                    })?
+                    .map_err(|_| {
+                        MediatorError::Evaluation("per-pod gateway eval limiter closed".into())
+                    })?;
+            let _global_permit = tokio::time::timeout(
+                MEDIATOR_GATEWAY_EVAL_QUEUE_TIMEOUT,
+                global_sem.acquire_owned(),
+            )
+            .await
+            .map_err(|_| MediatorError::Evaluation("global gateway eval queue saturated".into()))?
+            .map_err(|_| MediatorError::Evaluation("global gateway eval limiter closed".into()))?;
             self.credential_file
                 .revalidate()
                 .map_err(|_| MediatorError::Evaluation("credential revalidation failed".into()))?;
