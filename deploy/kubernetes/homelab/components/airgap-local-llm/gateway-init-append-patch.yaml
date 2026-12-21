@@ -4,7 +4,7 @@
   path: /spec/template/spec/initContainers/-
   value:
     name: interconnect-prepare
-    image: ghcr.io/needdoliprane/ai-guard-control:sha-placeholder
+    image: ghcr.io/ovpt-production/ai-guard-control:sha-placeholder
     imagePullPolicy: IfNotPresent
     command:
       - "/bin/sh"

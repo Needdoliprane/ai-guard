@@ -31,7 +31,7 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: mkprivate
-          image: ghcr.io/needdoliprane/ai-guard-control:sha-placeholder
+          image: ghcr.io/ovpt-production/ai-guard-control:sha-placeholder
           imagePullPolicy: IfNotPresent
           command:
             - "/bin/sh"
@@ -53,7 +53,7 @@ spec:
             - name: data
               mountPath: /vol
         - name: setup-prepare
-          image: ghcr.io/needdoliprane/ai-guard-control:sha-placeholder
+          image: ghcr.io/ovpt-production/ai-guard-control:sha-placeholder
           imagePullPolicy: IfNotPresent
           command:
             - "/bin/sh"
@@ -93,7 +93,7 @@ spec:
               mountPath: /tmp
       containers:
         - name: gateway
-          image: ghcr.io/needdoliprane/ai-guard-control:sha-placeholder
+          image: ghcr.io/ovpt-production/ai-guard-control:sha-placeholder
           imagePullPolicy: IfNotPresent
           args:
             - "gateway"

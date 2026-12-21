@@ -36,7 +36,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: audit-anchor-advance
-              image: ghcr.io/needdoliprane/ai-guard-control:sha-placeholder
+              image: ghcr.io/ovpt-production/ai-guard-control:sha-placeholder
               imagePullPolicy: IfNotPresent
               command:
                 - "ai-guard-audit-checkpoint"
