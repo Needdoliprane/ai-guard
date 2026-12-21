@@ -84,7 +84,7 @@ fn make_record(
         container_name: format!("aiguard-ps-fiab046-{index}-{session_id}"),
         workspace_volume: format!("aiguard-vol-fiab046-{index}-{session_id}"),
         state: if active {
-            if index % 2 == 0 {
+            if index.is_multiple_of(2) {
                 PersistentSessionStateV1::Running
             } else {
                 PersistentSessionStateV1::Detached

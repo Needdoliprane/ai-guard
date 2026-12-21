@@ -1511,20 +1511,21 @@ async fn cld_077_start_refuses_default_shared_nfs_storage_class_fail_closed() {
         StatusCode::SERVICE_UNAVAILABLE,
         "CLD-077: default shared truenas-nfs-dev must be refused fail-closed; got {body}"
     );
-    let st = mock_state.lock().unwrap();
-    assert!(
-        st.pvcs.is_empty(),
-        "CLD-077: no PVC may be created on refusal"
-    );
-    assert!(
-        st.pods.is_empty(),
-        "CLD-077: no Pod may be created on refusal"
-    );
-    assert!(
-        st.secrets.is_empty(),
-        "CLD-077: no Secret may be created on refusal"
-    );
-    drop(st);
+    {
+        let st = mock_state.lock().unwrap();
+        assert!(
+            st.pvcs.is_empty(),
+            "CLD-077: no PVC may be created on refusal"
+        );
+        assert!(
+            st.pods.is_empty(),
+            "CLD-077: no Pod may be created on refusal"
+        );
+        assert!(
+            st.secrets.is_empty(),
+            "CLD-077: no Secret may be created on refusal"
+        );
+    }
 
     // Phase 2: capacity_enforcing_provisioners MUST reject shared-export nfs.csi.k8s.io at config validate().
     let bad_cfg: PersistentWorkspaceBackendConfigV1 = serde_json::from_value(json!({
