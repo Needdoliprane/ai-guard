@@ -977,32 +977,39 @@ jobs:
             [[ "$rev" == "$expected_sha" ]]
           }
 
+          build_paths=(
+            images/control.Dockerfile .dockerignore Cargo.toml Cargo.lock rust-toolchain.toml
+            src/ crates/ schema/ front/ policies/ LICENSE NOTICE .github/workflows/publish-oci-control.yaml
+          )
+          latest_build_sha=$(git log --first-parent -n 1 --format=%H "$RELEASE_SHA" -- "${build_paths[@]}")
+          if [[ ! "$latest_build_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not determine latest build-path commit for ${RELEASE_SHA}"
+            exit 1
+          fi
+          if ! git diff --quiet "$latest_build_sha" "$RELEASE_SHA" -- "${build_paths[@]}"; then
+            echo "::error::Build-path diff detected between ${latest_build_sha} and ${RELEASE_SHA} (fail-closed)"
+            exit 1
+          fi
+
           short_sha="${RELEASE_SHA:0:12}"
           resolved_digest=""
           resolved_source_tag=""
           resolved_commit=""
 
-          # 1. Try exact commit immutable tag sha-<short12> on GHCR first.
-          if ghcr_d=$(inspect_digest "${GHCR_REPO}:sha-${short_sha}"); then
-            resolved_digest="$ghcr_d"
-            resolved_source_tag="sha-${short_sha}"
-            resolved_commit="$RELEASE_SHA"
-          else
-            rc=$?
-            if [[ "$rc" -ne 2 ]]; then
-              exit 1
-            fi
-          fi
-
-          # 2. In live mode, also accept an already-published :<RELEASE_TAG> if its attested revision equals RELEASE_SHA.
-          if [[ -z "$resolved_digest" && "$DRY_RUN" != "true" ]]; then
+          # 1. In live mode, fail closed early if :<RELEASE_TAG> already exists with a mismatched commit,
+          #    or reuse it idempotently if its attested revision matches RELEASE_SHA / latest_build_sha.
+          if [[ "$DRY_RUN" != "true" ]]; then
             if ghcr_t=$(inspect_digest "${GHCR_REPO}:${RELEASE_TAG}"); then
               if verify_revision_label "${GHCR_REPO}@${ghcr_t}" "$RELEASE_SHA"; then
                 resolved_digest="$ghcr_t"
                 resolved_source_tag="$RELEASE_TAG"
                 resolved_commit="$RELEASE_SHA"
+              elif [[ "$latest_build_sha" != "$RELEASE_SHA" ]] && verify_revision_label "${GHCR_REPO}@${ghcr_t}" "$latest_build_sha"; then
+                resolved_digest="$ghcr_t"
+                resolved_source_tag="$RELEASE_TAG"
+                resolved_commit="$latest_build_sha"
               else
-                echo "::error::Existing GHCR tag ${GHCR_REPO}:${RELEASE_TAG} (${ghcr_t}) does not match commit ${RELEASE_SHA}"
+                echo "::error::Existing GHCR tag ${GHCR_REPO}:${RELEASE_TAG} (${ghcr_t}) does not match commit ${RELEASE_SHA} (or latest build-path commit ${latest_build_sha})"
                 exit 1
               fi
             else
@@ -1013,18 +1020,65 @@ jobs:
             fi
           fi
 
-          # 3. In dry_run=true ONLY, if publish-oci-control.yaml did not rebuild for RELEASE_SHA
-          #    (e.g. only .github/**, tests/** or docs changed), resolve the latest ancestor commit
-          #    touching publish-oci-control.yaml build paths. Live tagged releases stay strict on RELEASE_SHA.
+          # 2. Try exact commit immutable tag sha-<short12> on GHCR (with SLSA revision verification).
+          if [[ -z "$resolved_digest" ]]; then
+            if ghcr_d=$(inspect_digest "${GHCR_REPO}:sha-${short_sha}"); then
+              if ! verify_revision_label "${GHCR_REPO}@${ghcr_d}" "$RELEASE_SHA"; then
+                echo "::error::GHCR tag ${GHCR_REPO}:sha-${short_sha} (${ghcr_d}) SLSA revision does not match ${RELEASE_SHA}"
+                exit 1
+              fi
+              resolved_digest="$ghcr_d"
+              resolved_source_tag="sha-${short_sha}"
+              resolved_commit="$RELEASE_SHA"
+            else
+              rc=$?
+              if [[ "$rc" -ne 2 ]]; then
+                exit 1
+              fi
+            fi
+          fi
+
+          # 3. If RELEASE_SHA did not touch any publish-oci-control.yaml build path
+          #    (proven by `git diff --quiet "$latest_build_sha" "$RELEASE_SHA" -- "${build_paths[@]}"`),
+          #    promote the exact verified sha-<latest_build_short> without rebuild (ovpt.release.v1).
+          #    If RELEASE_SHA DID touch a build path (latest_build_sha == RELEASE_SHA), live mode
+          #    never falls back to an older commit.
+          if [[ -z "$resolved_digest" && "$latest_build_sha" != "$RELEASE_SHA" ]]; then
+            latest_build_short="${latest_build_sha:0:12}"
+            if build_d=$(inspect_digest "${GHCR_REPO}:sha-${latest_build_short}"); then
+              if ! verify_revision_label "${GHCR_REPO}@${build_d}" "$latest_build_sha"; then
+                echo "::error::GHCR tag ${GHCR_REPO}:sha-${latest_build_short} (${build_d}) SLSA revision does not match ${latest_build_sha}"
+                exit 1
+              fi
+              resolved_digest="$build_d"
+              resolved_source_tag="sha-${latest_build_short}"
+              resolved_commit="$latest_build_sha"
+              echo "Zero build-path diff since ${latest_build_short}; promoting verified digest ${resolved_digest} without rebuild."
+            else
+              rc=$?
+              if [[ "$rc" -ne 2 ]]; then
+                exit 1
+              fi
+            fi
+          fi
+
+          # 4. In dry_run=true ONLY, allow resolving a recent build-path ancestor when the latest
+          #    main OCI build has not finished publishing yet. Live tagged releases stay strictly
+          #    pinned to RELEASE_SHA or its zero-diff latest_build_sha.
           if [[ -z "$resolved_digest" && "$DRY_RUN" == "true" ]]; then
-            mapfile -t candidate_commits < <(
-              git log --first-parent -n 10 --format=%H "$RELEASE_SHA" -- \
-                images/control.Dockerfile .dockerignore Cargo.toml Cargo.lock rust-toolchain.toml \
-                src/ crates/ schema/ front/ policies/ LICENSE NOTICE .github/workflows/publish-oci-control.yaml
+            candidate_commits=()
+            while IFS= read -r cand_line; do
+              [[ -n "$cand_line" ]] && candidate_commits+=("$cand_line")
+            done < <(
+              git log --first-parent -n 10 --format=%H "$RELEASE_SHA" -- "${build_paths[@]}"
             )
             for cand_sha in "${candidate_commits[@]}"; do
               cand_short="${cand_sha:0:12}"
               if cand_d=$(inspect_digest "${GHCR_REPO}:sha-${cand_short}"); then
+                if ! verify_revision_label "${GHCR_REPO}@${cand_d}" "$cand_sha"; then
+                  echo "::error::Dry-run GHCR candidate ${GHCR_REPO}:sha-${cand_short} (${cand_d}) SLSA revision does not match ${cand_sha}"
+                  exit 1
+                fi
                 resolved_digest="$cand_d"
                 resolved_source_tag="sha-${cand_short}"
                 resolved_commit="$cand_sha"
@@ -1040,7 +1094,7 @@ jobs:
           fi
 
           if [[ -z "$resolved_digest" ]]; then
-            echo "::error::No published GHCR OCI digest found for commit ${RELEASE_SHA} (run publish-oci-control.yaml first)"
+            echo "::error::No published GHCR OCI digest found for commit ${RELEASE_SHA} (latest build-path commit ${latest_build_sha}; run publish-oci-control.yaml first)"
             exit 1
           fi
 
