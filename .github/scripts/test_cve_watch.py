@@ -750,5 +750,58 @@ class TestDockerfileAndGitHelpers(unittest.TestCase):
                     self.assertIn(job.get("runs-on"), (cw.EXPECTED_RUNS_ON, "ubuntu-24.04"))
 
 
+class TestPersistentToolCache(unittest.TestCase):
+    def test_cached_tools_are_rehashed_before_use_never_trusted_by_stamp(self) -> None:
+        import hashlib
+        import io
+        import tarfile
+
+        genuine, planted = b"#!/bin/sh\necho genuine\n", b"#!/bin/sh\necho planted\n"
+
+        def tgz(content: bytes) -> bytes:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                member = tarfile.TarInfo("trivy_0.0.0/trivy")
+                member.size = len(content)
+                tf.addfile(member, io.BytesIO(content))
+            return buf.getvalue()
+
+        served = [tgz(genuine)]
+        sha = hashlib.sha256(served[0]).hexdigest()
+
+        def fake_run(cmd: list[str], *args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if cmd[0] == "curl":
+                Path(cmd[cmd.index("-o") + 1]).write_bytes(served[0])
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.dict(cw.PINNED_TOOLS, {"trivy": dict(cw.PINNED_TOOLS["trivy"], sha256=sha)}), \
+                mock.patch.object(cw, "run_cmd", side_effect=fake_run) as run:
+            tools = Path(td)
+            (tools / "bin").mkdir()
+            (tools / "bin/trivy").write_bytes(planted)
+            (tools / "bin/.trivy.sha256").write_text(sha + "\n")
+            (tools / "trivy.download").write_bytes(tgz(planted))
+            for _ in range(2):
+                self.assertEqual(cw.ensure_pinned_tool("trivy", tools).read_bytes(), genuine)
+            self.assertEqual([c.args[0][0] for c in run.call_args_list], ["curl"])
+            (tools / "bin/trivy").write_bytes(planted)
+            self.assertEqual(cw.ensure_pinned_tool("trivy", tools).read_bytes(), genuine)
+            self.assertEqual([c.args[0][0] for c in run.call_args_list], ["curl"])
+
+            (tools / "trivy.download").write_bytes(tgz(planted))
+            served[0] = tgz(planted)
+            with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+                cw.ensure_pinned_tool("trivy", tools)
+
+            venv_exe = tools / "pip-audit-venv/bin/pip-audit"
+            venv_exe.parent.mkdir(parents=True)
+            venv_exe.write_bytes(planted)
+            (tools / "pip-audit-venv/.version").write_text(cw.PIP_AUDIT_VERSION + "\n")
+            run.reset_mock()
+            self.assertNotEqual(cw.ensure_pip_audit(tools), venv_exe)
+            self.assertIn("venv", run.call_args_list[0].args[0])
+
+
 if __name__ == "__main__":
     unittest.main()

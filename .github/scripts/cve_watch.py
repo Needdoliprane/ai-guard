@@ -10,6 +10,7 @@ import base64
 import dataclasses
 import datetime as dt
 import hashlib
+import io
 import json
 import os
 import re
@@ -471,42 +472,37 @@ def http_json(
         return 0, str(exc), {}
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def ensure_pinned_tool(name: str, tools_dir: Path) -> Path:
+    """Only the pinned download is cached: it is re-hashed and the binary rewritten on every call (CLD-065)."""
     spec = PINNED_TOOLS[name]
     bin_dir = tools_dir / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     target = bin_dir / spec["member_basename"]
-    stamp = bin_dir / f".{spec['member_basename']}.sha256"
     expected = spec["sha256"]
-    if target.is_file() and stamp.is_file() and stamp.read_text().strip() == expected:
-        return target
+    cached = tools_dir / f"{name}.download"
+    data = cached.read_bytes() if cached.is_file() else b""
 
     with tempfile.TemporaryDirectory(prefix=f"cve-dl-{name}-", dir=str(tools_dir)) as td:
-        archive_path = Path(td) / "download"
-        proc = run_cmd(
-            ["curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "--retry", "3", "-o", str(archive_path), spec["url"]],
-            timeout=180,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"download failed for {name}: {proc.stderr.strip()[:300]}")
-        actual = sha256_file(archive_path)
-        if actual != expected:
-            raise RuntimeError(f"SHA-256 mismatch for {name}: expected {expected}, got {actual}")
+        if hashlib.sha256(data).hexdigest() != expected:
+            archive_path = Path(td) / "download"
+            proc = run_cmd(
+                ["curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "--retry", "3", "-o", str(archive_path), spec["url"]],
+                timeout=180,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"download failed for {name}: {proc.stderr.strip()[:300]}")
+            data = archive_path.read_bytes()
+            actual = hashlib.sha256(data).hexdigest()
+            if actual != expected:
+                raise RuntimeError(f"SHA-256 mismatch for {name}: expected {expected}, got {actual}")
+            os.replace(archive_path, cached)
 
         tmp_target = Path(td) / f"{spec['member_basename']}.tmp"
         if spec["archive"] == "raw":
-            shutil.copy2(archive_path, tmp_target)
+            tmp_target.write_bytes(data)
         elif spec["archive"] == "tar.gz":
             extracted = False
-            with tarfile.open(archive_path, "r:gz") as tf:
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
                 for member in tf.getmembers():
                     if not member.isfile():
                         continue
@@ -527,19 +523,12 @@ def ensure_pinned_tool(name: str, tools_dir: Path) -> Path:
             raise RuntimeError(f"unsupported archive type {spec['archive']}")
         tmp_target.chmod(tmp_target.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         os.replace(tmp_target, target)
-
-    stamp.write_text(expected + "\n")
     return target
 
 
-def ensure_pip_audit(tools_dir: Path) -> Path:
-    venv_dir = tools_dir / "pip-audit-venv"
-    exe = venv_dir / "bin" / "pip-audit"
-    stamp = venv_dir / ".version"
-    if exe.is_file() and stamp.is_file() and stamp.read_text().strip() == PIP_AUDIT_VERSION:
-        return exe
-    if venv_dir.exists():
-        shutil.rmtree(venv_dir)
+def ensure_pip_audit(work_dir: Path) -> Path:
+    """pip-audit is not hash-pinned, so no persistent venv can be re-verified: fresh venv per call (CLD-065)."""
+    venv_dir = Path(tempfile.mkdtemp(prefix="cve-pip-audit-", dir=str(work_dir)))
     proc = run_cmd([sys.executable, "-m", "venv", str(venv_dir)], timeout=120)
     if proc.returncode != 0:
         raise RuntimeError(f"venv creation failed: {proc.stderr.strip()[:200]}")
@@ -550,8 +539,7 @@ def ensure_pip_audit(tools_dir: Path) -> Path:
     )
     if proc.returncode != 0:
         raise RuntimeError(f"pip-audit install failed: {proc.stderr.strip()[:300]}")
-    stamp.write_text(PIP_AUDIT_VERSION + "\n")
-    return exe
+    return venv_dir / "bin" / "pip-audit"
 
 
 # ---------------------------------------------------------------------------
@@ -1683,7 +1671,7 @@ def scan_repository(
     if py_entries and (only_ecosystems is None or "python" in only_ecosystems):
         pip_audit_bin: Path | None = None
         try:
-            pip_audit_bin = ensure_pip_audit(tools_dir)
+            pip_audit_bin = ensure_pip_audit(out_dir)
             scanners_status["pip-audit"] = f"active (v{PIP_AUDIT_VERSION})"
         except Exception as exc:
             scanners_status["pip-audit"] = f"error ({exc})"
