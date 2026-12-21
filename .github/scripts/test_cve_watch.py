@@ -2,7 +2,9 @@
 """Unit tests for canonical cve_watch.py (Python 3 stdlib only, identical across all 7 repos)."""
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import io
 import json
 import subprocess
 import sys
@@ -464,6 +466,254 @@ class TestDockerfileAndGitHelpers(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue(any(m == "POST" and p == "repos/Needdoliprane/ovpt-aifm/pulls" for m, p in calls))
             self.assertTrue(any(m == "POST" and p == "graphql" for m, p in calls))
+
+    def test_enable_pr_auto_merge_graphql_merge_method_validation(self) -> None:
+        captured: list[dict] = []
+
+        def fake_rest(method: str, api_base: str, path: str, token: str, payload=None, timeout: int = 30):
+            captured.append({"method": method, "path": path, "payload": payload})
+            return 200, {"data": {"enablePullRequestAutoMerge": {"pullRequest": {"number": 1}}}}
+
+        with mock.patch.object(cw, "_gh_rest", side_effect=fake_rest):
+            self.assertTrue(cw._enable_pr_auto_merge_graphql("https://api.github.com", "tok", "PR_1", merge_method="MERGE"))
+            self.assertIn("mergeMethod: MERGE", captured[-1]["payload"]["query"])
+            self.assertNotIn("SQUASH", captured[-1]["payload"]["query"])
+            self.assertNotIn("REBASE", captured[-1]["payload"]["query"])
+
+            self.assertTrue(cw._enable_pr_auto_merge_graphql("https://api.github.com", "tok", "PR_2"))
+            self.assertIn("mergeMethod: SQUASH", captured[-1]["payload"]["query"])
+
+            with self.assertRaises(ValueError):
+                cw._enable_pr_auto_merge_graphql("https://api.github.com", "tok", "PR_3", merge_method="INVALID")
+
+    def test_sync_promote_pr_creates_pr_with_merge_and_preserves_dev(self) -> None:
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_rest(method: str, api_base: str, path: str, token: str, payload=None, timeout: int = 30):
+            calls.append((method, path, payload))
+            if method == "GET" and path == "repos/Needdoliprane/ai-guard/compare/main...dev":
+                return 200, {"status": "ahead", "ahead_by": 2, "behind_by": 0}
+            if method == "GET" and path.startswith("repos/Needdoliprane/ai-guard/pulls?"):
+                return 200, []
+            if method == "POST" and path.endswith("/labels"):
+                return 201, {}
+            if method == "POST" and path == "repos/Needdoliprane/ai-guard/pulls":
+                return 201, {"number": 101, "node_id": "PR_node_101"}
+            if method == "POST" and path == "graphql":
+                return 200, {"data": {"enablePullRequestAutoMerge": {"pullRequest": {"number": 101}}}}
+            return 200, {}
+
+        with tempfile.TemporaryDirectory() as td:
+            body_f = Path(td) / "promote.md"
+            body_f.write_text("promote body\n", encoding="utf-8")
+            with mock.patch.dict("os.environ", {"GH_TOKEN": "tok-test"}):
+                with mock.patch.object(cw, "_gh_rest", side_effect=fake_rest):
+                    rc = cw.main([
+                        "sync-promote-pr",
+                        "--api-url", "https://api.github.com",
+                        "--repo", "Needdoliprane/ai-guard",
+                        "--head", "dev",
+                        "--base", "main",
+                        "--title", "chore(security): promote dev -> main (CVE-Watch #99)",
+                        "--body-file", str(body_f),
+                        "--label", "automated-cve-promote",
+                        "--auto-merge", "true",
+                    ])
+        self.assertEqual(rc, 0)
+        create_calls = [(m, p, pl) for m, p, pl in calls if m == "POST" and p == "repos/Needdoliprane/ai-guard/pulls"]
+        self.assertEqual(len(create_calls), 1)
+        self.assertEqual(create_calls[0][2]["head"], "dev")
+        self.assertEqual(create_calls[0][2]["base"], "main")
+        label_calls = [pl for m, p, pl in calls if m == "POST" and p == "repos/Needdoliprane/ai-guard/issues/101/labels"]
+        self.assertEqual(len(label_calls), 1)
+        self.assertEqual(label_calls[0]["labels"], ["security", "automated-cve-promote"])
+        gql_calls = [pl for m, p, pl in calls if m == "POST" and p == "graphql"]
+        self.assertEqual(len(gql_calls), 1)
+        self.assertIn("mergeMethod: MERGE", gql_calls[0]["query"])
+        self.assertNotIn("SQUASH", gql_calls[0]["query"])
+        self.assertNotIn("REBASE", gql_calls[0]["query"])
+        self.assertFalse(any(m == "DELETE" for m, _, _ in calls))
+
+    def test_sync_promote_pr_updates_existing_open_pr_idempotently(self) -> None:
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_rest(method: str, api_base: str, path: str, token: str, payload=None, timeout: int = 30):
+            calls.append((method, path, payload))
+            if method == "GET" and path == "repos/Needdoliprane/ai-guard/compare/main...dev":
+                return 200, {"status": "ahead", "ahead_by": 1}
+            if method == "GET" and path.startswith("repos/Needdoliprane/ai-guard/pulls?"):
+                return 200, [{"number": 102, "node_id": "PR_node_102"}]
+            if method == "PATCH" and path == "repos/Needdoliprane/ai-guard/pulls/102":
+                return 200, {"number": 102, "node_id": "PR_node_102"}
+            if method == "POST" and path.endswith("/labels"):
+                return 200, {}
+            if method == "POST" and path == "graphql":
+                return 200, {"data": {"enablePullRequestAutoMerge": {"pullRequest": {"number": 102}}}}
+            return 200, {}
+
+        with tempfile.TemporaryDirectory() as td:
+            body_f = Path(td) / "promote.md"
+            body_f.write_text("updated body\n", encoding="utf-8")
+            with mock.patch.dict("os.environ", {"GH_TOKEN": "tok-test"}):
+                with mock.patch.object(cw, "_gh_rest", side_effect=fake_rest):
+                    rc = cw.main([
+                        "sync-promote-pr",
+                        "--repo", "Needdoliprane/ai-guard",
+                        "--title", "chore(security): promote dev -> main",
+                        "--body-file", str(body_f),
+                        "--auto-merge", "true",
+                    ])
+        self.assertEqual(rc, 0)
+        self.assertFalse(any(m == "POST" and p == "repos/Needdoliprane/ai-guard/pulls" for m, p, _ in calls))
+        self.assertTrue(any(m == "PATCH" and p == "repos/Needdoliprane/ai-guard/pulls/102" for m, p, _ in calls))
+        gql_calls = [pl for m, p, pl in calls if m == "POST" and p == "graphql"]
+        self.assertEqual(len(gql_calls), 1)
+        self.assertIn("mergeMethod: MERGE", gql_calls[0]["query"])
+        self.assertFalse(any(m == "DELETE" for m, _, _ in calls))
+
+    def test_sync_promote_pr_noop_when_dev_equals_main(self) -> None:
+        calls: list[tuple[str, str]] = []
+
+        def fake_rest(method: str, api_base: str, path: str, token: str, payload=None, timeout: int = 30):
+            calls.append((method, path))
+            if method == "GET" and path == "repos/Needdoliprane/ai-guard/compare/main...dev":
+                return 200, {"status": "identical", "ahead_by": 0, "behind_by": 0}
+            raise AssertionError(f"unexpected API call when ahead_by == 0: {method} {path}")
+
+        with mock.patch.dict("os.environ", {"GH_TOKEN": "tok-test"}):
+            with mock.patch.object(cw, "_gh_rest", side_effect=fake_rest):
+                rc = cw.main([
+                    "sync-promote-pr",
+                    "--repo", "Needdoliprane/ai-guard",
+                    "--head", "dev",
+                    "--base", "main",
+                    "--auto-merge", "true",
+                ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls, [("GET", "repos/Needdoliprane/ai-guard/compare/main...dev")])
+
+    def test_sync_promote_pr_fail_closed_head_eq_base_and_missing_token(self) -> None:
+        with mock.patch.object(cw, "_gh_rest", side_effect=AssertionError("must not call API")):
+            with mock.patch.dict("os.environ", {"GH_TOKEN": "tok-test"}):
+                rc = cw.main([
+                    "sync-promote-pr",
+                    "--repo", "Needdoliprane/ai-guard",
+                    "--head", "dev",
+                    "--base", "dev",
+                ])
+                self.assertEqual(rc, 1)
+
+            with mock.patch.dict("os.environ", {"GH_TOKEN": ""}):
+                rc = cw.main([
+                    "sync-promote-pr",
+                    "--repo", "Needdoliprane/ai-guard",
+                    "--head", "dev",
+                    "--base", "main",
+                ])
+                self.assertEqual(rc, 1)
+
+    def test_sync_promote_pr_warns_without_failing_when_graphql_unavailable(self) -> None:
+        def fake_rest(method: str, api_base: str, path: str, token: str, payload=None, timeout: int = 30):
+            if method == "GET" and path.startswith("repos/Needdoliprane/ai-guard/compare/"):
+                return 200, {"ahead_by": 1}
+            if method == "GET" and path.startswith("repos/Needdoliprane/ai-guard/pulls?"):
+                return 200, []
+            if method == "POST" and path == "repos/Needdoliprane/ai-guard/pulls":
+                return 201, {"number": 105, "node_id": "PR_node_105"}
+            if method == "POST" and path.endswith("/labels"):
+                return 201, {}
+            if method == "POST" and path == "graphql":
+                return 200, {"errors": [{"message": "auto-merge disabled"}]}
+            return 200, {}
+
+        buf = io.StringIO()
+        with mock.patch.dict("os.environ", {"GH_TOKEN": "tok-test"}):
+            with mock.patch.object(cw, "_gh_rest", side_effect=fake_rest):
+                with contextlib.redirect_stdout(buf):
+                    rc = cw.main([
+                        "sync-promote-pr",
+                        "--repo", "Needdoliprane/ai-guard",
+                        "--auto-merge", "true",
+                    ])
+        self.assertEqual(rc, 0)
+        self.assertIn("::warning::", buf.getvalue())
+
+    def test_cmd_run_defaults_target_branch_to_dev(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".github").mkdir(parents=True)
+            (root / ".github/cve-watch.json").write_text(json.dumps({
+                "images": [], "rust": [], "node": [], "python": [], "pinned_binaries": [],
+            }))
+            out_dir = root / "out"
+            tools_dir = root / "tools"
+            with mock.patch.dict("os.environ", {"CVE_TARGET_BRANCH": ""}):
+                with mock.patch.object(cw, "scan_repository", return_value=([], {}, [], [])):
+                    rc = cw.main([
+                        "run",
+                        "--config", ".github/cve-watch.json",
+                        "--repo-root", str(root),
+                        "--out-dir", str(out_dir),
+                        "--tools-dir", str(tools_dir),
+                        "--dry-run",
+                    ])
+            self.assertEqual(rc, 0)
+            report = json.loads((out_dir / "cve-report.json").read_text())
+            self.assertEqual(report["target_branch"], "dev")
+            self.assertIn("**Branche cible** : `dev`", (out_dir / "cve-summary.md").read_text())
+
+    def test_validate_accepts_dev_target_and_rejects_dev_deletion_and_gh_in_auto_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".github/workflows").mkdir(parents=True)
+            (root / "Dockerfile").write_text("FROM scratch\n")
+            (root / ".github/cve-base-refresh.txt").write_text("epoch=2026121700\n")
+            (root / ".github/cve-watch.json").write_text(json.dumps({
+                "target_branch": "dev",
+                "images": [{"name": "x", "dockerfile": "Dockerfile", "context": "."}],
+                "rust": [], "node": [], "python": [], "pinned_binaries": [],
+            }))
+            good_wf = (
+                "name: test\n"
+                "on: workflow_dispatch\n"
+                "permissions:\n"
+                "  actions: read\n"
+                "  contents: read\n"
+                "concurrency: {group: g, cancel-in-progress: false}\n"
+                "jobs:\n"
+                "  j:\n"
+                "    runs-on: ubuntu-24.04\n"
+                "    timeout-minutes: 10\n"
+                "    if: github.event.pull_request.head.repo.full_name == github.repository\n"
+                "    steps:\n"
+                "      - uses: actions/checkout@" + "a" * 40 + "\n"
+            )
+            (root / ".github/workflows/cve-watch.yml").write_text(good_wf)
+            (root / ".github/workflows/cve-auto-tag.yml").write_text(good_wf)
+            self.assertEqual(cw.validate_repo(root), [])
+
+            bad_auto_tag = (
+                good_wf
+                + "      - run: |\n"
+                + "          git push origin --delete dev\n"
+                + "          git push origin :refs/heads/main\n"
+                + "          git push origin refs/tags/v26.12.21.0\n"
+                + "          gh pr merge 1 --merge\n"
+            )
+            (root / ".github/workflows/cve-auto-tag.yml").write_text(bad_auto_tag)
+            errs = cw.validate_repo(root)
+            self.assertTrue(any("delete" in e.lower() and ("dev" in e or "main" in e) for e in errs), errs)
+            self.assertTrue(any("solitary tags" in e for e in errs), errs)
+            self.assertTrue(any("gh CLI" in e for e in errs), errs)
+
+            rest_delete_dev = (
+                good_wf
+                + "      - run: |\n"
+                + '          python3 -c \'cw._gh_rest("DELETE", api, "repos/o/r/git/refs/heads/dev", tok)\'\n'
+            )
+            (root / ".github/workflows/cve-auto-tag.yml").write_text(rest_delete_dev)
+            errs2 = cw.validate_repo(root)
+            self.assertTrue(any("delete" in e.lower() and ("dev" in e or "main" in e) for e in errs2), errs2)
 
     def test_remediate_handles_missing_binaries_without_crashing(self) -> None:
         with tempfile.TemporaryDirectory() as td:
