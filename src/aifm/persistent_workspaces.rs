@@ -1463,13 +1463,36 @@ pub fn validate_checkpoint_archive_name(
     Ok(name)
 }
 
-/// Resolve and confine a checkpoint archive file strictly inside `root`.
-/// Refuses symlinks, parent traversal, and non-matching archive filenames fail-closed.
-pub fn confine_checkpoint_path(
+/// Validate a single-segment ASCII checkpoint output filename (no separators,
+/// traversal, or leading dot) for backend-level capture writes.
+fn validate_checkpoint_output_filename(
+    name: &str,
+) -> Result<&str, PersistentWorkspaceBackendError> {
+    if name.is_empty()
+        || name.len() > 160
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(PersistentWorkspaceBackendError::new(
+            "invalid checkpoint output filename",
+            false,
+        ));
+    }
+    Ok(name)
+}
+
+/// Resolve and confine a single-segment output file strictly inside regular directory `root`.
+/// Refuses symlinks, parent traversal, and unsafe filenames fail-closed.
+fn confine_checkpoint_output_path(
     root: &Path,
-    archive: &str,
+    file_name: &str,
 ) -> Result<PathBuf, PersistentWorkspaceBackendError> {
-    let valid_name = validate_checkpoint_archive_name(archive)?;
+    let valid_name = validate_checkpoint_output_filename(file_name)?;
     if root
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -1501,6 +1524,16 @@ pub fn confine_checkpoint_path(
         ));
     }
     Ok(candidate)
+}
+
+/// Resolve and confine a checkpoint archive file strictly inside `root`.
+/// Refuses symlinks, parent traversal, and non-matching archive filenames fail-closed.
+pub fn confine_checkpoint_path(
+    root: &Path,
+    archive: &str,
+) -> Result<PathBuf, PersistentWorkspaceBackendError> {
+    let valid_name = validate_checkpoint_archive_name(archive)?;
+    confine_checkpoint_output_path(root, valid_name)
 }
 
 // Checkpoint producers pipe only archive bytes. Diagnostics must not block their exit.
@@ -1536,7 +1569,7 @@ fn finish_checkpoint(
             false,
         ));
     };
-    let confined_path = match confine_checkpoint_path(parent, file_name) {
+    let confined_path = match confine_checkpoint_output_path(parent, file_name) {
         Ok(p) => p,
         Err(err) => {
             let _ = child.kill();
@@ -3612,6 +3645,22 @@ mod proxy_key_rotation_tests {
             assert!(
                 confine_checkpoint_path(&link, &valid).is_err(),
                 "symlink checkpoint root must be refused fail-closed"
+            );
+            assert!(
+                confine_checkpoint_output_path(&link, "docker.archive").is_err(),
+                "symlink output root must be refused fail-closed"
+            );
+        }
+
+        // Backend output path confinement accepts clean single-segment filenames (e.g. astra_179_checkpoint)
+        // while still blocking traversal, hidden dotfiles, and path separators.
+        let out_ok = confine_checkpoint_output_path(&root, "docker.archive")
+            .expect("safe single-segment backend output filename confined");
+        assert!(out_ok.starts_with(std::fs::canonicalize(&root).unwrap()));
+        for bad_out in ["../escape.archive", "sub/docker.archive", ".hidden", ""] {
+            assert!(
+                confine_checkpoint_output_path(&root, bad_out).is_err(),
+                "must refuse unsafe output filename: {bad_out}"
             );
         }
     }
