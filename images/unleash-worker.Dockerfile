@@ -12,7 +12,7 @@
 #     -t agentsandbox-unleash-worker:307c3350 .
 
 FROM rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS unleash-fetch
-ARG UNLEASH_GIT_REPO="https://github.com/Needdoliprane/unleash.git"
+ARG UNLEASH_GIT_REPO="https://github.com/ovpt-production/unleash.git"
 ARG UNLEASH_GIT_REF="307c3350a534b8fe42641b2a8519748ac5aa90e2"
 ARG UNLEASH_ARCHIVE_URL=""
 ARG UNLEASH_ARCHIVE_SHA256=""
@@ -61,7 +61,7 @@ WORKDIR /src/unleash-guard-runner
 RUN cargo build --jobs "$CARGO_BUILD_JOBS" --release --locked
 
 FROM debian:12.15-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
-ARG UNLEASH_GIT_REPO="https://github.com/Needdoliprane/unleash.git"
+ARG UNLEASH_GIT_REPO="https://github.com/ovpt-production/unleash.git"
 ARG UNLEASH_GIT_REF="307c3350a534b8fe42641b2a8519748ac5aa90e2"
 
 LABEL ai-guard.image.recipe="images/unleash-worker.Dockerfile" \

@@ -1370,7 +1370,7 @@ fn publish_oci_control_meta_step_validates_tags_triggers_and_oat_credentials() {
                 ("PATH", path_env.as_str()),
                 ("LC_ALL", "C"),
                 ("GITHUB_SHA", sha),
-                ("GITHUB_REPOSITORY", "Needdoliprane/ai-guard"),
+                ("GITHUB_REPOSITORY", "ovpt-production/ai-guard"),
                 ("TAG_PREFIX", ""),
                 ("RELEASE_TAG", ""),
                 ("DOCKERHUB_NAMESPACE", ""),
@@ -1587,9 +1587,9 @@ fn cdx_guard_015_017_verify_before_tag_and_slsa_builder_repo_revision_jq_guard()
 
     let sha = "af242a821e10b0c47c80c9b16a05e857d146b961";
     let wrong_sha = "ffffffffffffffffffffffffffffffffffffffff";
-    let repo = "Needdoliprane/ai-guard";
-    let source = "https://github.com/Needdoliprane/ai-guard";
-    let builder = "https://github.com/Needdoliprane/ai-guard/actions/runs/48899230168/attempts/1";
+    let repo = "ovpt-production/ai-guard";
+    let source = "https://github.com/ovpt-production/ai-guard";
+    let builder = "https://github.com/ovpt-production/ai-guard/actions/runs/48899230168/attempts/1";
     let slsa_filter = r#"
         (if type == "object" and has("linux/amd64") then .["linux/amd64"] else . end)
         | (if type == "object" and has("SLSA") then .SLSA else . end) as $p
@@ -1756,7 +1756,7 @@ fn aud_guard_011_slsa_and_spdx_jq_filters_reject_wrong_revision_and_missing_fiel
         (
             "valid_slsa_v1_resolved_dependencies",
             format!(
-                r#"{{"SLSA":{{"buildDefinition":{{"buildType":"https://slsa.dev/provenance/v1","resolvedDependencies":[{{"uri":"git+https://github.com/Needdoliprane/ai-guard","digest":{{"gitCommit":"{sha}"}}}}]}}}}}}"#
+                r#"{{"SLSA":{{"buildDefinition":{{"buildType":"https://slsa.dev/provenance/v1","resolvedDependencies":[{{"uri":"git+https://github.com/ovpt-production/ai-guard","digest":{{"gitCommit":"{sha}"}}}}]}}}}}}"#
             ),
             true,
         ),
@@ -1839,7 +1839,7 @@ fn ovpt_release_v1_canonical_script_sha256_and_manifest_contract() {
     assert_eq!(manifest["schema"], "ovpt.release.v1");
     assert_eq!(manifest["product_name"], "OVPT AI-Guard");
     assert_eq!(manifest["slug"], "ai-guard");
-    assert_eq!(manifest["github_repository"], "Needdoliprane/ai-guard");
+    assert_eq!(manifest["github_repository"], "ovpt-production/ai-guard");
     assert_eq!(
         manifest["profiles"],
         serde_json::json!(["Local Open-Source", "OVPT Cloud", "OVPT Airgap"])
@@ -1856,8 +1856,8 @@ fn ovpt_release_v1_canonical_script_sha256_and_manifest_contract() {
     );
     assert!(
         images.iter().any(|img| img["registry"] == "ghcr"
-            && img["repository"] == "needdoliprane/ai-guard-control"),
-        "release-manifest.json must declare GHCR needdoliprane/ai-guard-control"
+            && img["repository"] == "ovpt-production/ai-guard-control"),
+        "release-manifest.json must declare GHCR ovpt-production/ai-guard-control"
     );
 
     let globs: Vec<&str> = manifest["migrations_globs"]
