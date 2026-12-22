@@ -1157,15 +1157,19 @@ fn publish_oci_control_isolates_docker_scout_cache_and_docker_config_per_run() {
         "publish-control-amd64 must clean up attempt-scoped local scan image with if: always()"
     );
 
-    // CDX-GUARD-015 requires `push-by-digest=true` (untagged candidate verified
-    // before tagging), which Buildx only implements in the `docker-container`
-    // driver (unsupported on the NAS `docker` driver). Keep `ci-gate` on
-    // `CI_RUNS_ON` NAS runners and run the main/v*-only publish job on `ubuntu-24.04`.
+    // CLD-066 / M276: privileged OCI publish must run on the isolated `CI_RELEASE_RUNS_ON`
+    // pool (anti-fork guard, fallback `ubuntu-24.04`), never on the shared `CI_RUNS_ON` pool
+    // or hardcoded `self-hosted`.
+    let expected_release_runs_on = "runs-on: ${{ vars.CI_RELEASE_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RELEASE_RUNS_ON) || 'ubuntu-24.04' }}";
     assert!(
         job_lines
             .iter()
-            .any(|line| line.trim() == "runs-on: ubuntu-24.04"),
-        "publish-control-amd64 must run on ubuntu-24.04 so docker-container supports push-by-digest=true"
+            .any(|line| line.trim() == expected_release_runs_on),
+        "publish-control-amd64 must route via isolated CI_RELEASE_RUNS_ON (anti-fork) with ubuntu-24.04 fallback"
+    );
+    assert!(
+        !job_lines.iter().any(|line| line.contains("CI_RUNS_ON")),
+        "publish-control-amd64 must never reference the shared CI_RUNS_ON pool (CLD-066)"
     );
 }
 
@@ -1878,15 +1882,17 @@ fn ovpt_release_v1_canonical_script_sha256_and_manifest_contract() {
 fn ovpt_release_v1_workflow_enforces_github_hosted_sha_pinning_scout_sbom_slsa_and_dry_run() {
     let wf = workflow("release.yaml");
 
-    // 1. Public repo invariant: 100% GitHub-hosted runners, zero self-hosted / NAS runners.
+    // 1. CLD-066 isolation: isolated CI_RELEASE_RUNS_ON pool (anti-fork) with ubuntu-24.04
+    // fallback; zero hardcoded self-hosted / NAS and zero shared CI_RUNS_ON pool.
     for forbidden in ["self-hosted", "CI_RUNS_ON", "nas-runner", "homelab-runner"] {
         assert!(
             !wf.contains(forbidden),
             "Public release.yaml must never reference {forbidden}"
         );
     }
+    let expected_release_runner = "${{ vars.CI_RELEASE_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RELEASE_RUNS_ON) || 'ubuntu-24.04' }}";
     let allowed_runners = [
-        "ubuntu-24.04",
+        expected_release_runner,
         "ubuntu-22.04",
         "ubuntu-24.04-arm",
         "macos-15",
@@ -1905,7 +1911,7 @@ fn ovpt_release_v1_workflow_enforces_github_hosted_sha_pinning_scout_sbom_slsa_a
     for runner in runs_on_lines {
         assert!(
             allowed_runners.contains(&runner),
-            "release.yaml uses non-GitHub-hosted runner: {runner}"
+            "release.yaml uses disallowed release runner: {runner}"
         );
     }
 

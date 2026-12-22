@@ -149,21 +149,23 @@ jobs:
           cargo test --locked --offline --no-fail-fast "${shard_args[@]}"
 
   dependency-audit:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install the pinned RustSec scanner
-        run: cargo install --locked --version '=0.23.0' cargo-audit
+        run: |
+          cargo install --locked --version '=0.23.0' --root "$RUNNER_TEMP/cargo-audit" cargo-audit
+          echo "$RUNNER_TEMP/cargo-audit/bin" >> "$GITHUB_PATH"
       - name: Audit the locked Rust dependencies
         run: |
           test -f .cargo/audit.toml
           cargo audit --file Cargo.lock
 
   frontend-check:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
     timeout-minutes: 15
     defaults:
       run:
@@ -188,7 +190,7 @@ jobs:
 
   frontend-wire-and-e2e:
     # AUD-GUARD-004 & AUD-GUARD-008: verify Rust<->Frontend wire parity and real Playwright Approvals E2E
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
     timeout-minutes: 45
     env:
       AI_GUARD_BUILD_REVISION: ${{ github.sha }}
@@ -213,10 +215,14 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm run build
-          # Remove unused pre-installed Microsoft apt repo on ubuntu-24.04 runners so
-          # transient packages.microsoft.com 403/InRelease errors never break Playwright deps.
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources || true
-          npx playwright install --with-deps chromium
+          if [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" ]]; then
+            # Remove unused pre-installed Microsoft apt repo on ubuntu-24.04 runners so
+            # transient packages.microsoft.com 403/InRelease errors never break Playwright deps.
+            sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources || true
+            npx playwright install --with-deps chromium
+          else
+            npx playwright install chromium
+          fi
       - name: Run Rust-captured frontend wire checks
         run: node front/tests/run_rust_wire.mjs all
       - name: Run real Playwright Approvals E2E against live loopback gateway + GuardPort v1.1

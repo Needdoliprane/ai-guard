@@ -24,8 +24,12 @@ OCI_WF_PATH = REPO_ROOT / ".github" / "workflows" / "publish-oci-control.yaml"
 CANONICAL_SCRIPT_SHA256 = (
     "96b8b5dba714dc40cfab509752543c965aa2a341d4931f2e6e61f530eef363bc"
 )
-ALLOWED_GITHUB_RUNNERS = {
-    "ubuntu-24.04",
+EXPECTED_RELEASE_LINUX_RUNNER = (
+    "${{ vars.CI_RELEASE_RUNS_ON && !github.event.pull_request.head.repo.fork "
+    "&& fromJSON(vars.CI_RELEASE_RUNS_ON) || 'ubuntu-24.04' }}"
+)
+ALLOWED_RELEASE_RUNNERS = {
+    EXPECTED_RELEASE_LINUX_RUNNER,
     "ubuntu-22.04",
     "ubuntu-24.04-arm",
     "macos-15",
@@ -467,7 +471,8 @@ class TestOvptReleasePipeline(unittest.TestCase):
 
     def test_release_workflow_github_hosted_only_sha_pinned_and_ovpt_v1(self) -> None:
         wf = RELEASE_WF_PATH.read_text(encoding="utf-8")
-        # 1. Zero self-hosted / NAS runners in public release.yaml.
+        # 1. CLD-066 isolation: isolated CI_RELEASE_RUNS_ON pool (anti-fork) with ubuntu-24.04
+        # fallback, ZERO hardcoded self-hosted / NAS and ZERO shared CI_RUNS_ON pool.
         for forbidden in ("self-hosted", "CI_RUNS_ON", "nas-runner", "homelab-runner"):
             self.assertNotIn(
                 forbidden,
@@ -483,8 +488,8 @@ class TestOvptReleasePipeline(unittest.TestCase):
         for runner in runs_on_lines:
             self.assertIn(
                 runner,
-                ALLOWED_GITHUB_RUNNERS,
-                f"Unexpected non-GitHub-hosted runs-on: {runner}",
+                ALLOWED_RELEASE_RUNNERS,
+                f"Unexpected release runs-on: {runner}",
             )
 
         # 2. Every GitHub Action must be pinned to a full 40-hex commit SHA.

@@ -183,7 +183,7 @@ jobs:
           retention-days: 14
 
   frontend:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
     timeout-minutes: 15
     defaults:
       run:
