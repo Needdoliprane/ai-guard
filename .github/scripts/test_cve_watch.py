@@ -373,6 +373,13 @@ class TestDockerfileAndGitHelpers(unittest.TestCase):
             (root / ".github/workflows/cve-auto-tag.yml").write_text(good_wf)
             self.assertEqual(cw.validate_repo(root), [])
 
+            # CLD-066: shared CI_RUNS_ON pool must never route privileged CVE jobs.
+            shared_override = "${{ vars.CI_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}"
+            (root / ".github/workflows/cve-watch.yml").write_text(
+                good_wf.replace(cw.EXPECTED_RUNS_ON, shared_override)
+            )
+            self.assertTrue(any("invalid runs-on" in e for e in cw.validate_repo(root)))
+
             bad_wf = (
                 good_wf.replace(cw.EXPECTED_RUNS_ON, "self-hosted")
                 .replace("@" + "a" * 40, "@v4")
@@ -677,7 +684,7 @@ class TestDockerfileAndGitHelpers(unittest.TestCase):
                 "concurrency: {group: g, cancel-in-progress: false}\n"
                 "jobs:\n"
                 "  j:\n"
-                "    runs-on: ubuntu-24.04\n"
+                f"    runs-on: {cw.EXPECTED_RUNS_ON}\n"
                 "    timeout-minutes: 10\n"
                 "    if: github.event.pull_request.head.repo.full_name == github.repository\n"
                 "    steps:\n"
@@ -747,7 +754,7 @@ class TestDockerfileAndGitHelpers(unittest.TestCase):
                 parsed = yaml.safe_load((repo_root / wf).read_text())
                 self.assertIsInstance(parsed, dict)
                 for job in (parsed.get("jobs") or {}).values():
-                    self.assertIn(job.get("runs-on"), (cw.EXPECTED_RUNS_ON, "ubuntu-24.04"))
+                    self.assertEqual(job.get("runs-on"), cw.EXPECTED_RUNS_ON)
 
 
 class TestPersistentToolCache(unittest.TestCase):
