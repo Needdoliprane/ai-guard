@@ -20,7 +20,7 @@ import { can } from "../access-model.ts";
 import { type HumanSummary, type SummaryWindow } from "../summary-model.ts";
 import type { JournalTrends, TrendWindow } from "../journal-trends-model.ts";
 import type { GuardTelemetry, GuardTelemetryWindow } from "../guard-telemetry-model.ts";
-import { formatCount, formatGroupedInteger, humanAttentionKind, humanTenantName } from "../human-display.ts";
+import { formatCount, formatGroupedInteger, formatPerSecond, formatGibSeconds, humanAttentionKind, humanTenantName } from "../human-display.ts";
 import { overviewVerdicts } from "../overview-verdicts.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card, CardHeader, KpiCard } from "../ui/Card.tsx";
@@ -60,7 +60,7 @@ const PERIOD_TO_GUARD: Record<OverviewPeriod, GuardTelemetryWindow> = {
   "30d": "7d",
 };
 
-function formatBucketTick(iso: string, period: OverviewPeriod, locale: "fr" | "en"): string {
+function formatBucketTick(iso: string, period: OverviewPeriod | TrendWindow, locale: "fr" | "en"): string {
   const d = new Date(iso);
   if (period === "7d" || period === "30d") {
     return new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", {
@@ -205,6 +205,13 @@ export function OverviewView({
   const verdictSource = telemetry?.window === period ? t("verdictSourceTelemetry") : t("navJournal");
 
   const activityWindow = telemetry?.buckets.length ? telemetry.window : trends?.window;
+  const activitySubtitle = !telemetry
+    ? t("activityOnlySub")
+    : telemetry.buckets.some((b) => b.p50_ms != null || b.p95_ms != null)
+      ? t("activityLatencySub")
+      : locale === "fr"
+        ? "Aucune mesure de latence sur ces tranches"
+        : "No latency measurements in these buckets";
   const windowLabel = (win: string) => locale === "fr" ? win.replace("d", "j") : win;
 
   // Build trend points for Recharts ComposedChart
@@ -215,7 +222,7 @@ export function OverviewView({
     });
     if (telemetry && telemetry.buckets.length > 0) {
       return telemetry.buckets.map((b) => ({
-        label: formatBucketTick(b.start_at, period, locale),
+        label: formatBucketTick(b.start_at, activityWindow ?? period, locale),
         rangeLabel: `${detail.format(new Date(b.start_at))} – ${detail.format(new Date(b.end_at))} UTC`,
         allow: b.allow,
         deny: b.deny,
@@ -226,7 +233,7 @@ export function OverviewView({
     }
     if (trends && trends.buckets.length > 0) {
       return trends.buckets.map((b) => ({
-        label: formatBucketTick(b.start_at, period, locale),
+        label: formatBucketTick(b.start_at, activityWindow ?? period, locale),
         rangeLabel: `${detail.format(new Date(b.start_at))} – ${detail.format(new Date(b.end_at))} UTC`,
         allow: b.counts?.allow ?? 0,
         deny: b.counts?.deny ?? 0,
@@ -236,11 +243,12 @@ export function OverviewView({
       }));
     }
     return [];
-  }, [locale, period, telemetry, trends]);
+  }, [activityWindow, locale, period, telemetry, trends]);
 
   // Authorized summary sections only — zero gray "Non accordé" overload!
   const workersSec = summary?.sections.workers.status === "ready" ? summary.sections.workers.data : null;
   const brokersSec = summary?.sections.brokers.status === "ready" ? summary.sections.brokers.data : null;
+  const usage = summary?.period.window === period ? summary.sections.usage : undefined;
   const quotaSec = summary?.sections.quota.status === "ready" ? summary.sections.quota.data : null;
   const resourcesSec = summary?.sections.resources.status === "ready" ? summary.sections.resources.data : null;
   const membershipsSec = summary?.sections.memberships.status === "ready" ? summary.sections.memberships.data : null;
@@ -554,6 +562,46 @@ export function OverviewView({
         </div>
       )}
 
+      {(usage?.status === "ready" || usage?.status === "unavailable") ? (
+        <Card>
+          <div className="space-y-2 p-5 text-sm" data-testid="overview-usage">
+            <h2 className="font-semibold">
+              {locale === "fr" ? "Usage observé" : "Observed usage"} · {windowLabel(period)}
+            </h2>
+            {usage.status === "ready" ? (
+              <>
+                <p>
+                  {formatCount(BigInt(usage.data.allocations), locale, {
+                    fr: ["allocation", "allocations"],
+                    en: ["allocation", "allocations"],
+                  })} · {locale === "fr" ? "Méthode" : "Method"} {usage.data.method_version} · {t("notBillable")}
+                </p>
+                {usage.data.allocations !== "0" ? (
+                  <p className="tabular-nums">
+                    {t("durationColumn")} {formatPerSecond(usage.data.duration_ns, locale)} s ·{" "}
+                    {formatPerSecond(usage.data.cpu_millicore_nanoseconds, locale)} mCPU·s ·{" "}
+                    {formatGibSeconds(usage.data.memory_byte_nanoseconds, locale)}
+                  </p>
+                ) : (
+                  <p>{t("noAllocationsTitle")}</p>
+                )}
+              </>
+            ) : (
+              <p>
+                {t("unavailable")} ·{" "}
+                {usage.code === "capacity_exceeded"
+                  ? locale === "fr"
+                    ? "Capacité dépassée"
+                    : "Capacity exceeded"
+                  : locale === "fr"
+                    ? "Profil indisponible"
+                    : "Profile unavailable"}
+              </p>
+            )}
+          </div>
+        </Card>
+      ) : null}
+
       {/* Charts Row: Verdict Distribution + Activity & Latency Trend */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
         <Card className="lg:col-span-5 flex flex-col">
@@ -586,7 +634,7 @@ export function OverviewView({
         <Card className="lg:col-span-7 flex flex-col">
           <CardHeader
             title={telemetry ? t("activityLatencyTitle") : t("activityOnlyTitle")}
-            subtitle={activityWindow && `${telemetry ? t("activityLatencySub") : t("activityOnlySub")} · ${windowLabel(activityWindow)}`}
+            subtitle={activityWindow && `${activitySubtitle} · ${windowLabel(activityWindow)}`}
             icon={<Activity className="h-4 w-4" />}
           />
           <div className="px-5 pb-5 flex-1">

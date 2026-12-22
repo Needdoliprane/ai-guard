@@ -98,8 +98,8 @@ function sourceModuleShallow(path, react, labels) {
     if (spec.endsWith("index.tsx")) return { useI18n: () => labels };
     if (spec.endsWith("Toast.tsx")) return { useToast: () => ({ error() {}, success() {} }) };
     if (spec.endsWith("RadixPrimitives.tsx")) return { DropdownMenu: {}, Tabs: {} };
-    if (spec.endsWith("human-api.ts")) return { HumanApiError: class extends Error {}, HumanSuperseded: class extends Error {} };
-    if (spec.endsWith("journal-store.ts")) return { JOURNAL_MAX_EVENTS: 1000 };
+    if (spec.endsWith("human-api.ts")) return require(spec);
+    if (spec.endsWith("journal-store.ts")) return require(spec);
     if (spec.endsWith(".tsx")) return {};
     return require(spec);
   });
@@ -132,9 +132,11 @@ export function textOf(node) {
     ? node.map(textOf).join("")
     : node?.props
       ? textOf(node.props.children)
-      : typeof node === "string" || typeof node === "number"
-        ? String(node)
-        : "";
+      : node && typeof node === "object" && "children" in node
+        ? textOf(node.children)
+        : typeof node === "string" || typeof node === "number"
+          ? String(node)
+          : "";
 }
 
 export function shallowView(path, name, props, locale) {

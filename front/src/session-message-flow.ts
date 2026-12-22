@@ -61,6 +61,7 @@ export class SessionMessageJourney {
   /** The last typed refusal, for its message and retry action; null after a success or a reset. */
   error: HumanApiError | null = null;
   #pending: Pending | null = null;
+  #readRevision = 0;
   #newId: () => string;
   constructor(newId: () => string = () => globalThis.crypto.randomUUID()) { this.#newId = newId; }
 
@@ -69,17 +70,22 @@ export class SessionMessageJourney {
 
   /** The identifier the next send of this exact intent carries; a new intent gets a new identifier. */
   operationIdFor(key: string): string {
-    if (!this.#pending || this.#pending.key !== key) this.#pending = { key, id: this.#newId() };
+    if (!this.#pending || this.#pending.key !== key) {
+      this.#readRevision++;
+      this.#pending = { key, id: this.#newId() };
+    }
     return this.#pending.id;
   }
   /** Reset to editing, withdrawing any held receipt. The person writes an instruction again. */
   reset() {
     if (this.sending) return;
+    this.#readRevision++;
     this.phase = "editing"; this.receipt = null; this.error = null; this.#pending = null;
   }
 
   async send(key: string, send: (operationId: string) => Promise<SessionMessageReceipt>): Promise<MessagePhase> {
     if (this.sending) return this.phase;
+    this.#readRevision++;
     const reconciling = this.phase === "unknown" && this.#pending?.key === key;
     const id = this.operationIdFor(key);
     this.phase = "sending"; this.error = null;
@@ -100,12 +106,16 @@ export class SessionMessageJourney {
    */
   async refresh(read: (operationId: string) => Promise<SessionMessageReceipt>): Promise<MessagePhase> {
     if (this.sending) return this.phase;
-    const id = this.receipt?.operation_id ?? (this.phase === "unknown" ? this.operationId : null);
+    const id = this.phase === "unknown" ? this.operationId : this.receipt?.operation_id;
     if (!id) return this.phase;
+    const revision = ++this.#readRevision;
     try {
-      this.receipt = await read(id); this.#pending = null; this.error = null; this.phase = "sent";
+      const current = await read(id);
+      if (revision !== this.#readRevision) return this.phase;
+      this.receipt = current; this.#pending = null; this.error = null; this.phase = "sent";
     } catch (error) {
       if (error instanceof HumanSuperseded) throw error;
+      if (revision !== this.#readRevision) return this.phase;
       this.error = error instanceof HumanApiError ? error : null;
     }
     return this.phase;

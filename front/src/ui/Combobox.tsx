@@ -69,10 +69,11 @@ export function Combobox({
   }, [options, query]);
 
   const trimmedQuery = query.trim();
-  const canUseCustom =
-    allowCustom &&
-    trimmedQuery.length > 0 &&
-    !options.some((opt) => opt.value.toLowerCase() === trimmedQuery.toLowerCase());
+  const canUseCustom = useMemo(() => {
+    if (!allowCustom || !trimmedQuery) return false;
+    const candidate = trimmedQuery.toLowerCase();
+    return !options.some((opt) => opt.value.toLowerCase() === candidate);
+  }, [allowCustom, options, trimmedQuery]);
 
   const totalCount = filtered.length + (canUseCustom ? 1 : 0);
   const lastIndex = Math.max(0, totalCount - 1);
@@ -163,6 +164,12 @@ export function Combobox({
         <div
           className="absolute left-0 right-0 top-full z-40 mt-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-raised)] p-1.5 shadow-[var(--shadow-md)]"
           data-testid={dataTestId ? `${dataTestId}-panel` : undefined}
+          onKeyDown={(event) => {
+            if (event.key !== "Escape" || event.nativeEvent?.isComposing) return;
+            event.preventDefault();
+            event.stopPropagation();
+            closeAndRefocus();
+          }}
         >
           <div className="relative mb-1.5">
             <Search
@@ -175,6 +182,7 @@ export function Combobox({
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => {
+                if (e.nativeEvent?.isComposing) return;
                 if (e.key === "Escape") {
                   e.preventDefault();
                   e.stopPropagation();
@@ -220,7 +228,7 @@ export function Combobox({
                   setQuery("");
                   inputRef.current?.focus();
                 }}
-                aria-label={t("close")}
+                aria-label={t("clearSearch")}
                 className="absolute right-2 top-1/2 -translate-y-1/2 flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
               >
                 <X className="h-3.5 w-3.5" aria-hidden="true" />

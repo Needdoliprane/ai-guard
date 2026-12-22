@@ -90,6 +90,8 @@ export function UsageView({
   const [quota, setQuota] = useState<HumanQuota | null>(null);
   const [last, setLast] = useState<LastUsageState | null>(null);
   const [loading, setLoading] = useState(true);
+  const [quotaArrived, setQuotaArrived] = useState(false);
+  const [pageArrived, setPageArrived] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [failedTargetNav, setFailedTargetNav] = useState<UsageNavigationState | null>(null);
 
@@ -111,14 +113,44 @@ export function UsageView({
       const targetCursor = to.cursors[to.cursors.length - 1] ?? null;
       const toKey = navPositionKey(to);
       setLoading(true);
+      setQuotaArrived(false);
+      setPageArrived(false);
 
-      const [qRes, uRes] = await Promise.allSettled([
-        api.quota(controller.signal),
-        canUsage ? api.usage(targetCursor, controller.signal, to.limit) : Promise.resolve(null),
-      ]);
+      const quotaRead = api.quota(controller.signal);
+      const pageRead = canUsage ? api.usage(targetCursor, controller.signal, to.limit) : Promise.resolve(null);
+      const current = () => !controller.signal.aborted && seq === loadSeqRef.current;
+      const snapshot = (page: UsagePage): LastUsageState => ({
+        page,
+        positionKey: toKey,
+        pageNumber: to.cursors.length,
+        limit: to.limit,
+        stale: false,
+      });
+      // An in-place refresh can publish each success independently. Navigation
+      // and the joint timeout policy still settle only after both responses.
+      if (mode === "refresh") {
+        void quotaRead.then(
+          (value) => {
+            if (!current() || !value) return;
+            setQuota(value);
+            setQuotaArrived(true);
+          },
+          () => {},
+        );
+        void pageRead.then(
+          (value) => {
+            if (!current() || !value) return;
+            setLast(snapshot(value));
+            setPageArrived(true);
+          },
+          () => {},
+        );
+      }
+
+      const [qRes, uRes] = await Promise.allSettled([quotaRead, pageRead]);
       if (controller.signal.aborted || seq !== loadSeqRef.current) return;
 
-      const describe = (e: unknown) => e instanceof Error ? e.message.trim() : "";
+      const describe = (e: unknown) => (e instanceof Error ? e.message.trim() : "");
       let firstErr: string | null = null;
 
       if (qRes.status === "fulfilled") {
@@ -143,13 +175,7 @@ export function UsageView({
           } else if (uncontrolledRef.current) {
             onNavigationChangeRef.current?.(to);
           }
-          setLast({
-            page: result,
-            positionKey: toKey,
-            pageNumber: to.cursors.length,
-            limit: to.limit,
-            stale: false,
-          });
+          setLast(snapshot(result));
         } else {
           setLast(null);
         }
@@ -168,7 +194,14 @@ export function UsageView({
         );
         setFailedTargetNav(mode === "navigate" ? to : null);
         if (!(uRes.reason instanceof HumanSuperseded)) {
-          firstErr ??= describe(uRes.reason);
+          const usageError = describe(uRes.reason);
+          if (firstErr === null) {
+            firstErr = usageError;
+          } else if (firstErr && usageError && firstErr !== usageError) {
+            firstErr = `Quota · ${firstErr} / Allocations · ${usageError}`;
+          } else if (!firstErr && usageError) {
+            firstErr = usageError;
+          }
         }
       }
 
@@ -210,15 +243,52 @@ export function UsageView({
     return () => clearInterval(timer);
   }, [api, contextKey, load]);
 
+  type SortableMeasure = "duration_ns" | "cpu_millicore_nanoseconds" | "memory_byte_nanoseconds";
+  const [sort, setSort] = useState<{ field: SortableMeasure; descending: boolean } | null>(null);
+  const measureHeader = (field: SortableMeasure, label: string) => {
+    const active = sort?.field === field;
+    return (
+      <th aria-sort={active ? (sort.descending ? "descending" : "ascending") : undefined}>
+        <button
+          type="button"
+          onClick={() =>
+            setSort({
+              field,
+              descending: active && !sort.descending,
+            })
+          }
+        >
+          {label} {active ? (sort.descending ? "↓" : "↑") : "↕"}
+        </button>
+      </th>
+    );
+  };
+
   const currentPosKey = navPositionKey(activeNav);
   const displayedUsage = last && last.positionKey === currentPosKey ? last : null;
   const allocations: Allocation[] | null = displayedUsage ? displayedUsage.page.items : null;
+  const displayRows = (allocations ?? []).map((alloc, i) => ({ alloc, i }));
+  if (sort) {
+    displayRows.sort((left, right) => {
+      const a = BigInt(left.alloc[sort.field]);
+      const b = BigInt(right.alloc[sort.field]);
+      return (a < b ? -1 : a > b ? 1 : 0) * (sort.descending ? -1 : 1);
+    });
+  }
   const nextCursor = displayedUsage ? displayedUsage.page.next_cursor ?? null : null;
   const currentPageNumber = displayedUsage ? displayedUsage.pageNumber : activeNav.cursors.length;
 
   const readAt = (at: string, id: string) => (
     <time data-testid={id} dateTime={at}>
-      {new Date(at).toLocaleString(locale === "fr" ? "fr-FR" : "en-US")}
+      {new Date(at).toLocaleString(locale === "fr" ? "fr-FR" : "en-US", {
+        year: "numeric",
+        month: "numeric",
+        day: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+        second: "2-digit",
+        timeZoneName: "shortOffset",
+      })}
     </time>
   );
 
@@ -291,7 +361,7 @@ export function UsageView({
         </div>
       ) : null}
 
-      {!loading && quota ? (
+      {(!loading || quotaArrived) && quota ? (
         <Card>
           <CardHeader
             title={t("quotasTitle")}
@@ -378,7 +448,7 @@ export function UsageView({
             </div>
           </nav>
 
-          {!loading && displayedUsage && (displayedUsage.stale || displayedUsage.page.evaluated_at) ? (
+          {(!loading || pageArrived) && displayedUsage && (displayedUsage.stale || displayedUsage.page.evaluated_at) ? (
             <p
               className="text-sm text-[var(--ink-secondary)]"
               role="status"
@@ -394,7 +464,17 @@ export function UsageView({
             </p>
           ) : null}
 
-          {!loading && allocations !== null ? (
+          {(!loading || pageArrived) && displayedUsage?.page.read_receipt ? (
+            <TechDetailsButton
+              label={locale === "fr" ? "Reçu de lecture des allocations" : "Allocation read receipt"}
+              entries={[
+                { label: "Read Receipt ID", value: displayedUsage.page.read_receipt.request_id },
+                { label: "Audit Event ID", value: displayedUsage.page.read_receipt.audit_event_id },
+              ]}
+            />
+          ) : null}
+
+          {(!loading || pageArrived) && allocations !== null ? (
             allocations.length === 0 ? (
               <EmptyState
                 icon={<Layers className="h-6 w-6" />}
@@ -409,15 +489,15 @@ export function UsageView({
                       <tr>
                         <th>Worker</th>
                         <th>Runtime</th>
-                        <th>{t("durationColumn")}</th>
-                        <th>{t("cpu")}</th>
-                        <th>{t("memory")}</th>
+                        {measureHeader("duration_ns", t("durationColumn"))}
+                        {measureHeader("cpu_millicore_nanoseconds", t("cpu"))}
+                        {measureHeader("memory_byte_nanoseconds", t("memory"))}
                         <th>{t("date")}</th>
                         <th className="text-right">{t("actions")}</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {allocations.map((alloc, i) => {
+                      {displayRows.map(({ alloc, i }) => {
                         const rowNumber =
                           ((displayedUsage?.pageNumber ?? 1) - 1) * (displayedUsage?.limit ?? activeNav.limit) + i + 1;
                         return (
@@ -444,6 +524,13 @@ export function UsageView({
                               <TechDetailsButton
                                 label={t("techDetailsShort")}
                                 entries={[
+                                  { label: locale === "fr" ? "Début" : "Started", value: alloc.started_at },
+                                  { label: locale === "fr" ? "Fin" : "Finished", value: alloc.finished_at },
+                                  { label: locale === "fr" ? "Durée (ns)" : "Duration (ns)", value: alloc.duration_ns },
+                                  { label: "CPU (mCPU·ns)", value: alloc.cpu_millicore_nanoseconds },
+                                  { label: locale === "fr" ? "Mémoire (octet·ns)" : "Memory (byte·ns)", value: alloc.memory_byte_nanoseconds },
+                                  { label: locale === "fr" ? "Méthode" : "Method", value: String(alloc.method_version) },
+                                  { label: t("provenance"), value: t("observed") },
                                   { label: "Worker ID", value: alloc.worker_id },
                                   { label: "Attempt ID", value: alloc.attempt_id },
                                   { label: "Container ID", value: alloc.source.container_id },

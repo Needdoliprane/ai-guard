@@ -1012,8 +1012,27 @@ export function humanProviderLogoutStatus(status: string, locale: Locale): strin
   return map[locale][status] ?? status.replace(/_/g, " ");
 }
 
+/** Scope expensive formatters to one rendering pass and its browser timezone. */
+export function relativeTimeFormats(locale: Locale) {
+  const language = locale === "fr" ? "fr-FR" : "en-US";
+  let exact: Intl.DateTimeFormat | undefined;
+  let day: Intl.DateTimeFormat | undefined;
+  let relative: Intl.RelativeTimeFormat | undefined;
+  return {
+    locale,
+    get exact() { return exact ??= new Intl.DateTimeFormat(language, { dateStyle: "medium", timeStyle: "long" }); },
+    get day() { return day ??= new Intl.DateTimeFormat(language, { dateStyle: "medium" }); },
+    get relative() { return relative ??= new Intl.RelativeTimeFormat(locale, { numeric: "auto", style: "short" }); },
+  };
+}
+
 /** Human-readable relative date ("il y a 3 min" / "3 min ago") + exact localized timestamp for hover tooltip. */
-export function formatRelativeTime(iso: string | null | undefined, locale: Locale, nowMs = Date.now()): { relative: string; exact: string } {
+export function formatRelativeTime(
+  iso: string | null | undefined,
+  locale: Locale,
+  nowMs = Date.now(),
+  formats?: ReturnType<typeof relativeTimeFormats>,
+): { relative: string; exact: string } {
   if (!iso) {
     return {
       relative: locale === "fr" ? "Non observé" : "Not observed",
@@ -1027,18 +1046,16 @@ export function formatRelativeTime(iso: string | null | undefined, locale: Local
       exact: iso,
     };
   }
-  const exact = new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", {
-    dateStyle: "medium",
-    timeStyle: "long",
-  }).format(new Date(ts));
+  const labels = formats?.locale === locale ? formats : relativeTimeFormats(locale);
+  const exact = labels.exact.format(new Date(ts));
 
   const diffSec = Math.round((ts - nowMs) / 1000);
   const absSec = Math.abs(diffSec);
-  const rtf = new Intl.RelativeTimeFormat(locale === "fr" ? "fr" : "en", { numeric: "auto", style: "short" });
 
   if (absSec < 10) {
     return { relative: locale === "fr" ? "à l’instant" : "just now", exact };
   }
+  const rtf = labels.relative;
   if (absSec < 60) {
     return { relative: rtf.format(diffSec, "second"), exact };
   }
@@ -1057,7 +1074,7 @@ export function formatRelativeTime(iso: string | null | undefined, locale: Local
     return { relative: rtf.format(diffDay, "day"), exact };
   }
   return {
-    relative: new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", { dateStyle: "medium" }).format(new Date(ts)),
+    relative: labels.day.format(new Date(ts)),
     exact,
   };
 }

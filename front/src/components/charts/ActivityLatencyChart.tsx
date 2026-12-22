@@ -32,6 +32,7 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
 }) {
   const { t, locale } = useI18n();
   const numTag = locale === "fr" ? "fr-FR" : "en-US";
+  const hasLatency = showLatency && points.some((p) => p.p50Ms != null || p.p95Ms != null);
   const hasIndeterminate = points.some((p) => p.indeterminate);
   const hasUnspecified = points.some((p) => (p.unspecified ?? 0) > 0);
 
@@ -39,7 +40,7 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
     <div className="space-y-3">
       <div className="h-56 w-full" role="img" aria-label={showLatency ? t("activityLatencyTitle") : t("activityOnlyTitle")}>
         <ResponsiveContainer width="100%" height="100%">
-          <ComposedChart data={points} margin={{ top: 8, right: showLatency ? 8 : 4, left: -16, bottom: 0 }}>
+          <ComposedChart data={points} margin={{ top: 8, right: hasLatency ? 8 : 4, left: -16, bottom: 0 }}>
             <CartesianGrid strokeDasharray="3 3" vertical={false} />
             <XAxis
               dataKey="label"
@@ -53,7 +54,7 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
               tickLine={false}
               axisLine={false}
             />
-            {showLatency ? (
+            {hasLatency ? (
               <YAxis
                 yAxisId="ms"
                 orientation="right"
@@ -121,7 +122,7 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
               <Bar yAxisId="count" dataKey="unspecified" stackId="v" fill="var(--ink-muted)" maxBarSize={24} isAnimationActive={false} />
             ) : null}
             <Bar yAxisId="count" dataKey="deny" stackId="v" fill="var(--rose-solid)" radius={[4, 4, 0, 0]} maxBarSize={24} isAnimationActive={false} />
-            {showLatency ? (
+            {hasLatency ? (
               <>
                 <Line
                   yAxisId="ms"
@@ -163,7 +164,7 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
           <span className="h-2.5 w-2.5 rounded-sm bg-[var(--rose-solid)]" aria-hidden="true" />
           {t("deny")}
         </span>
-        {showLatency ? (
+        {hasLatency ? (
           <>
             <span className="inline-flex items-center gap-1.5">
               <span className="h-0.5 w-3.5 bg-[var(--indigo-solid)]" aria-hidden="true" />
