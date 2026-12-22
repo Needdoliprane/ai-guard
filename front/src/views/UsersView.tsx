@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Search, Shield, UserCheck, Users } from "lucide-react";
 import type { HumanApiClient } from "../human-api.ts";
 import { HumanSuperseded } from "../human-api.ts";
-import type { HumanContext } from "../human-model.ts";
+import { type HumanContext, validRegistryQuery } from "../human-model.ts";
 import type { Membership } from "../admin-model.ts";
 import {
   capabilityChoices,
@@ -41,6 +41,8 @@ export function UsersView({
   const canManage = delegationOffers(context).memberships;
 
   const [items, setItems] = useState<Membership[]>([]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [position, setPosition] = useState({ query: "", cursors: [null] as (string | null)[] });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
@@ -56,8 +58,11 @@ export function UsersView({
     setLoading(true);
     setError(null);
     try {
-      const page = await api.memberships(null, controller.signal);
-      if (!controller.signal.aborted) setItems(page.items);
+      const page = await api.memberships(position.cursors.at(-1) ?? null, controller.signal, position.query);
+      if (!controller.signal.aborted) {
+        setItems(page.items);
+        setNextCursor(page.next_cursor);
+      }
     } catch (err) {
       if (!(err instanceof HumanSuperseded) && !controller.signal.aborted) {
         setItems([]);
@@ -67,7 +72,7 @@ export function UsersView({
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, [api, t]);
+  }, [api, position, t]);
 
   useEffect(() => {
     void load();
@@ -75,14 +80,14 @@ export function UsersView({
   }, [load, refreshSignal]);
 
   const filtered = useMemo(() => {
-    const term = search.trim().toLowerCase();
+    const term = search.trim() === position.query ? "" : search.trim().toLowerCase();
     return items.filter((m) => {
       if (statusFilter === "active" && !m.active) return false;
       if (statusFilter === "inactive" && m.active) return false;
       if (!term) return true;
       return m.display_name.toLowerCase().includes(term);
     });
-  }, [items, search, statusFilter]);
+  }, [items, search, statusFilter, position.query]);
 
   const activeCount = items.filter((m) => m.active).length;
 
@@ -169,6 +174,26 @@ export function UsersView({
         </div>
       </div>
 
+      <nav className="flex flex-wrap gap-2" aria-label={t("usersTitle")}>
+        <Button size="sm" disabled={loading || !validRegistryQuery(search.trim())}
+          onClick={() => setPosition({ query: search.trim(), cursors: [null] })}>
+          {locale === "fr" ? "Rechercher sur le contrôle" : "Search on server"}
+        </Button>
+        {position.query && <Button size="sm" disabled={loading} onClick={() => {
+          setSearch("");
+          setPosition({ query: "", cursors: [null] });
+        }}>{locale === "fr" ? "Effacer la recherche" : "Clear search"}</Button>}
+        {position.cursors.length > 1 && <Button size="sm" disabled={loading}
+          onClick={() => setPosition({ ...position, cursors: position.cursors.slice(0, -1) })}>
+          {t("usagePrevPage")}
+        </Button>}
+        <span>{t("usagePageLabel")} {position.cursors.length}</span>
+        {!error && nextCursor && <Button size="sm" disabled={loading}
+          onClick={() => setPosition({ ...position, cursors: [...position.cursors, nextCursor] })}>
+          {t("next")}
+        </Button>}
+      </nav>
+
       {loading ? (
         <TableSkeleton rows={4} />
       ) : error ? (
@@ -181,6 +206,8 @@ export function UsersView({
             {t("retry")}
           </Button>
         </div>
+      ) : filtered.length === 0 && (nextCursor || position.cursors.length > 1) ? (
+        <p>{locale === "fr" ? "Aucune correspondance sur cette page." : "No match on this page."}</p>
       ) : filtered.length === 0 ? (
         <EmptyState icon={<Users className="h-6 w-6" />} title={t("noUsersTitle")} description={t("noUsersDesc")} />
       ) : (

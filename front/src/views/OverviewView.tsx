@@ -123,8 +123,10 @@ export function OverviewView({
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
-    setError(null);
-    if (!summary) setLoading(true);
+    if (!summary) {
+      setError(null);
+      setLoading(true);
+    }
 
     // Parallel fetches — eliminates request waterfalls (react-best-practices: async-parallel)
     const [summaryRes, trendsRes, telemetryRes, approvalsRes] = await Promise.allSettled([
@@ -137,6 +139,7 @@ export function OverviewView({
     if (controller.signal.aborted) return;
 
     if (summaryRes.status === "fulfilled") {
+      setError(null);
       setSummary(summaryRes.value);
     } else if (!(summaryRes.reason instanceof HumanSuperseded)) {
       if (summaryRes.reason instanceof HumanApiError && summaryRes.reason.status === 403) {
@@ -206,10 +209,14 @@ export function OverviewView({
 
   // Build trend points for Recharts ComposedChart
   const activityPoints = useMemo<ActivityLatencyPoint[]>(() => {
+    const detail = new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", {
+      timeZone: "UTC", year: "numeric", month: "short", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", fractionalSecondDigits: 3,
+    });
     if (telemetry && telemetry.buckets.length > 0) {
       return telemetry.buckets.map((b) => ({
         label: formatBucketTick(b.start_at, period, locale),
-        rangeLabel: `${formatBucketTick(b.start_at, period, locale)} – ${formatBucketTick(b.end_at, period, locale)} UTC`,
+        rangeLabel: `${detail.format(new Date(b.start_at))} – ${detail.format(new Date(b.end_at))} UTC`,
         allow: b.allow,
         deny: b.deny,
         review: b.require_approval,
@@ -220,7 +227,7 @@ export function OverviewView({
     if (trends && trends.buckets.length > 0) {
       return trends.buckets.map((b) => ({
         label: formatBucketTick(b.start_at, period, locale),
-        rangeLabel: `${formatBucketTick(b.start_at, period, locale)} – ${formatBucketTick(b.end_at, period, locale)} UTC`,
+        rangeLabel: `${detail.format(new Date(b.start_at))} – ${detail.format(new Date(b.end_at))} UTC`,
         allow: b.counts?.allow ?? 0,
         deny: b.counts?.deny ?? 0,
         review: b.counts?.review ?? 0,
@@ -238,6 +245,10 @@ export function OverviewView({
   const resourcesSec = summary?.sections.resources.status === "ready" ? summary.sections.resources.data : null;
   const membershipsSec = summary?.sections.memberships.status === "ready" ? summary.sections.memberships.data : null;
   const attentionSec = summary?.sections.attention.status === "ready" ? summary.sections.attention.data : null;
+  // The registry limits the list to its latest items but reports counts for every kind.
+  const attentionTotal = attentionSec
+    ? Object.values(attentionSec.by_kind).reduce((sum, count) => sum + BigInt(count), 0n)
+    : 0n;
 
   const totalResources = useMemo(() => {
     if (!resourcesSec) return null;
@@ -502,12 +513,16 @@ export function OverviewView({
               );
             }
             if (cards.length < 4 && membershipsSec) {
+              // Disabled accounts are included in active memberships, not in inactive ones.
+              const disabled = BigInt(membershipsSec.inactive_accounts);
+              const activeUsers = BigInt(membershipsSec.by_state.active ?? "0") - disabled;
+              const inactiveUsers = BigInt(membershipsSec.by_state.inactive ?? "0") + disabled;
               cards.push(
                 <KpiCard
                   key="users"
                   label={t("usersActive")}
-                  value={formatGroupedInteger(membershipsSec.by_state.active ?? "0", locale)}
-                  sublabel={formatCount(BigInt(membershipsSec.by_state.inactive ?? "0"), locale, {
+                  value={formatGroupedInteger(activeUsers.toString(), locale)}
+                  sublabel={formatCount(inactiveUsers, locale, {
                     fr: ["inactif", "inactifs"],
                     en: ["inactive", "inactive"],
                   })}
@@ -582,7 +597,7 @@ export function OverviewView({
             ) : (
               <div className="flex h-56 flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border)] bg-[var(--bg-subtle)]/40 text-center px-4">
                 <Activity className="h-6 w-6 text-[var(--ink-muted)]" aria-hidden="true" />
-                <p className="mt-2 text-xs text-[var(--ink-muted)]">{t("noEventsTitle")}</p>
+                <p className="mt-2 text-xs text-[var(--ink-muted)]">{t(telemetry && totalVerdicts === 0 ? "noEventsTitle" : "unavailable")}</p>
               </div>
             )}
           </div>
@@ -632,8 +647,8 @@ export function OverviewView({
               title={t("attentionTitle")}
               icon={<AlertTriangle className="h-4 w-4" />}
               action={
-                <Badge tone={attentionSec.items.length > 0 ? "amber" : "emerald"}>
-                  {attentionSec.items.length}
+                <Badge tone={attentionTotal > 0n ? "amber" : "emerald"}>
+                  {formatGroupedInteger(attentionTotal.toString(), locale)}
                 </Badge>
               }
             />

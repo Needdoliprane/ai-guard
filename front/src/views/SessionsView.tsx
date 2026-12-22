@@ -76,6 +76,7 @@ import {
   humanPrincipalName,
   humanResourceLabel,
   humanRuntimeLabel,
+  humanAttentionKind,
   humanWorkerLabel,
   humanWorkerState,
 } from "../human-display.ts";
@@ -280,6 +281,10 @@ export function SessionsView({
     conversation && selectedSessionId === conversation.session_id
       ? `${conversation.session_id}:${conversation.input_epoch}`
       : null;
+  const visibleDraftKey = useRef(draftKey);
+  useEffect(() => {
+    visibleDraftKey.current = draftKey;
+  }, [draftKey]);
   const currentInstruction = draftKey ? instructionDrafts.get(draftKey) : undefined;
   const draft = currentInstruction?.text ?? "";
   const [sendingMsg, setSendingMsg] = useState(false);
@@ -319,6 +324,11 @@ export function SessionsView({
     () => targets.find((tg) => tg.launch_target_id === selectedTargetId) ?? null,
     [selectedTargetId, targets],
   );
+
+  useEffect(() => {
+    if (targetsLoading || targetsReadFailed || targetNext || launchBusy || prepareReceipt) return;
+    if (selectedTargetId && !selectedTarget) setSelectedTargetId("");
+  }, [launchBusy, prepareReceipt, selectedTarget, selectedTargetId, targetNext, targetsLoading, targetsReadFailed]);
 
   const targetOptions = useMemo<ComboboxOption[]>(
     () =>
@@ -909,11 +919,11 @@ export function SessionsView({
       view => { if (!signal.aborted) setConversation(view); },
       err => {
         if (!signal.aborted && !(err instanceof HumanSuperseded))
-          setConvError(err instanceof Error ? err.message : t("unavailable"));
+          setConvError((err instanceof Error && err.message.trim()) || t("unavailable"));
       },
     ).finally(() => { if (!signal.aborted) setConvLoading(false); });
     return () => controller.abort();
-  }, [api, canMessage, selectedSessionId, conversationRevision, t]);
+  }, [api, canMessage, selectedSessionId, conversationRevision, refreshSignal, t]);
 
   const refreshAfterPersistentError = async (err: unknown) => {
     if (err instanceof HumanSuperseded || abortRef.current?.signal.aborted) return;
@@ -1136,7 +1146,7 @@ export function SessionsView({
         return next;
       });
       toast.success(locale === "fr" ? "Consigne enregistrée dans l’audit." : "Instruction recorded in audit.");
-      refreshConversation(n => n + 1);
+      if (visibleDraftKey.current === sentKey) refreshConversation(n => n + 1);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("unavailable"));
     } finally {
@@ -1162,6 +1172,11 @@ export function SessionsView({
   };
 
   const activeStep = launchReceipt ? 2 : prepareReceipt ? 1 : 0;
+  const lastMessage = conversation?.messages
+    ?.filter((message) => message.input_epoch === conversation.input_epoch)
+    .at(-1);
+  const latestSteps = lastMessage?.steps ?? [];
+  const latestState = latestSteps.at(-1)?.state;
   const draftBytes = useMemo(() => new TextEncoder().encode(draft).length, [draft]);
   const selectedSessionResource = useMemo(
     () => sessions.find((s) => s.resource.resource_id === selectedSessionId) ?? null,
@@ -2267,9 +2282,7 @@ export function SessionsView({
                           ? humanConversationStatus(conversation.status, locale)
                           : convLoading
                             ? t("loading")
-                            : locale === "fr"
-                              ? "Canal prêt"
-                              : "Channel ready"}
+                            : t("unavailable")}
                       </Badge>
                       {conversation?.provider ? (
                         <span className="text-xs text-[var(--ink-secondary)]">{conversation.provider}</span>
@@ -2282,9 +2295,14 @@ export function SessionsView({
                     ) : null}
                   </div>
 
+                  {latestState ? (
+                    <p role="status" className="text-sm font-medium">
+                      {locale === "fr" ? "Dernière étape de la consigne · " : "Latest instruction state · "}
+                      {humanDeliveryStep(latestState, locale)}
+                    </p>
+                  ) : null}
                   <ol className="grid grid-cols-5 gap-1.5 pt-1">
                     {CONVERSATION_STAGES.map((stage, i) => {
-                      const latestSteps = conversation?.messages?.at(-1)?.steps ?? [];
                       const reached = latestSteps.some((st) => st.state === stage);
                       return (
                         <li
@@ -2448,6 +2466,12 @@ export function SessionsView({
                       <Badge tone={workerTone(w.state)} dot>
                         {humanWorkerState(w.state, locale)}
                       </Badge>
+                      {w.allocation_inconsistent ? (
+                        <Badge tone="amber">{humanAttentionKind("worker_allocation_inconsistent", locale)}</Badge>
+                      ) : null}
+                      {w.last_observation?.oom_killed === true ? (
+                        <Badge tone="rose">{humanAttentionKind("worker_oom_killed", locale)}</Badge>
+                      ) : null}
                     </td>
                     <td data-label="Runtime">{humanRuntimeLabel(w.runtime_kind)}</td>
                     <td data-label="CPU / RAM" className="tabular-nums text-xs text-[var(--ink-secondary)]">
@@ -2456,7 +2480,7 @@ export function SessionsView({
                     </td>
                     <td data-label={t("date")}>
                       <RelativeTime
-                        iso={w.last_observation?.observed_at ?? w.observed_started_at}
+                        iso={w.last_observation?.observed_at ?? null}
                         className="text-xs text-[var(--ink-muted)]"
                       />
                     </td>

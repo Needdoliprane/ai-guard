@@ -47,9 +47,10 @@ export function Combobox({
   const { locale, t } = useI18n();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [activeIndex, setActiveIndex] = useState(0);
+  const [requestedIndex, setActiveIndex] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const listboxId = useId();
 
   const selectedOption = useMemo(
@@ -74,6 +75,11 @@ export function Combobox({
     !options.some((opt) => opt.value.toLowerCase() === trimmedQuery.toLowerCase());
 
   const totalCount = filtered.length + (canUseCustom ? 1 : 0);
+  const lastIndex = Math.max(0, totalCount - 1);
+  const activeIndex = Math.max(0, Math.min(requestedIndex, lastIndex));
+  useEffect(() => {
+    setActiveIndex((previous) => Math.max(0, Math.min(previous, lastIndex)));
+  }, [lastIndex]);
 
   useEffect(() => {
     setActiveIndex(0);
@@ -97,16 +103,21 @@ export function Combobox({
     queueMicrotask(() => inputRef.current?.focus());
   };
 
+  const closeAndRefocus = () => {
+    setOpen(false);
+    triggerRef.current?.focus();
+  };
+
   const commitOption = (opt: ComboboxOption) => {
     onChange(opt.value, opt);
-    setOpen(false);
+    closeAndRefocus();
     setQuery("");
   };
 
   const commitCustom = () => {
     if (!trimmedQuery) return;
     onChange(trimmedQuery);
-    setOpen(false);
+    closeAndRefocus();
     setQuery("");
   };
 
@@ -114,10 +125,17 @@ export function Combobox({
     open && totalCount > 0 ? `${listboxId}-opt-${activeIndex}` : undefined;
 
   return (
-    <div ref={containerRef} className={cn("relative", className)}>
+    <div
+      ref={containerRef}
+      className={cn("relative", className)}
+      onBlur={(event) => {
+        if (open && !event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+      }}
+    >
       <button
         type="button"
         role="combobox"
+        ref={triggerRef}
         aria-expanded={open}
         aria-controls={listboxId}
         aria-haspopup="listbox"
@@ -160,7 +178,7 @@ export function Combobox({
                 if (e.key === "Escape") {
                   e.preventDefault();
                   e.stopPropagation();
-                  setOpen(false);
+                  closeAndRefocus();
                 } else if (e.key === "ArrowDown") {
                   e.preventDefault();
                   setActiveIndex((i) => (totalCount === 0 ? 0 : (i + 1) % totalCount));

@@ -18,6 +18,14 @@ export const VerdictDistributionChart = memo(function VerdictDistributionChart({
   const numTag = locale === "fr" ? "fr-FR" : "en-US";
   const total = data.allow + data.deny + data.requireApproval + (data.review ?? 0);
 
+  const share = (value: number) => {
+    const raw = total > 0 ? (value / total) * 100 : 0;
+    const fmt = (n: number) => n.toLocaleString(numTag, { maximumFractionDigits: 1 });
+    if (value > 0 && raw < 0.1) return "< " + fmt(0.1);
+    if (value < total && raw > 99.9) return "> " + fmt(99.9);
+    return fmt(raw);
+  };
+
   const slices = [
     { key: "allow", name: t("allow"), value: data.allow, color: "var(--emerald-solid)", dotClass: "bg-[var(--emerald-solid)]" },
     { key: "require_approval", name: t("requireApproval"), value: data.requireApproval, color: "var(--amber-solid)", dotClass: "bg-[var(--amber-solid)]" },
@@ -56,7 +64,7 @@ export const VerdictDistributionChart = memo(function VerdictDistributionChart({
                   const row = payload[0];
                   if (!row || row.name === "—") return null;
                   const val = Number(row.value ?? 0);
-                  const pct = total > 0 ? Math.round((val / total) * 100) : 0;
+                  const pct = share(val);
                   return (
                     <div className="rounded-xl border border-[var(--border-strong)] bg-[var(--surface-raised)] px-3 py-2 text-xs shadow-[var(--shadow-md)]">
                       <p className="font-semibold text-[var(--ink)]">{row.name}</p>
@@ -82,7 +90,7 @@ export const VerdictDistributionChart = memo(function VerdictDistributionChart({
 
       <ul className="flex-1 w-full space-y-2.5">
         {slices.map((s) => {
-          const pct = total > 0 ? Math.round((s.value / total) * 100) : 0;
+          const pct = share(s.value);
           return (
             <li key={s.key} className="flex items-center justify-between gap-3 text-sm">
               <span className="flex items-center gap-2.5 min-w-0 text-[var(--ink-secondary)]">
@@ -95,7 +103,7 @@ export const VerdictDistributionChart = memo(function VerdictDistributionChart({
               </span>
               <span className="flex items-baseline gap-2 shrink-0 tabular-nums">
                 <strong className="font-semibold text-[var(--ink)]">{s.value.toLocaleString(numTag)}</strong>
-                <span className="w-9 text-right text-xs text-[var(--ink-muted)]">{total > 0 ? `${pct}%` : "—"}</span>
+                <span className="min-w-9 text-right text-xs text-[var(--ink-muted)]">{total > 0 ? `${pct}%` : "—"}</span>
               </span>
             </li>
           );

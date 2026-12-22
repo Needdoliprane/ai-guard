@@ -32,6 +32,10 @@ test("the Journal retains requested older rows at the window limit and can reope
     control("load-older").onClick();
     await setImmediate();
     assert.ok(ids().length <= 1000);
+    // FIAB-807: verify exact contiguous descending ID order across all 11 older-page loads.
+    const last = Math.max(1, 1102 - (i + 1) * 100);
+    const expected = Array.from({ length: Math.min(1102 - last, 1000) }, (_, j) => last + j).reverse();
+    assert.deepEqual(ids(), expected, "R3-04 (FIAB-807): no missing or reordered event at each page boundary");
   }
   assert.equal(ids().at(-1), 1, "the oldest row was consumed without being displayed");
   assert.equal(control("load-older"), undefined);

@@ -98,13 +98,13 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
                             {row.p50Ms != null ? (
                               <div className="flex justify-between gap-4">
                                 <span className="text-[var(--indigo-ink)]">p50</span>
-                                <strong>{row.p50Ms.toFixed(1)} ms</strong>
+                                <strong>{row.p50Ms.toLocaleString(numTag, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} ms</strong>
                               </div>
                             ) : null}
                             {row.p95Ms != null ? (
                               <div className="flex justify-between gap-4">
                                 <span className="text-[var(--ink)]">p95</span>
-                                <strong>{row.p95Ms.toFixed(1)} ms</strong>
+                                <strong>{row.p95Ms.toLocaleString(numTag, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} ms</strong>
                               </div>
                             ) : null}
                           </div>
@@ -185,6 +185,43 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
           <span className="text-[var(--amber-ink)]">· {t("partialBucketsNote")}</span>
         ) : null}
       </div>
+
+      {!showLatency && (
+        <details className="text-sm">
+          <summary>{locale === "fr" ? "Consulter les tranches" : "Show time buckets"}</summary>
+          <div className="ag-table-wrap">
+            <table className="ag-table">
+              <caption>{t("activityOnlyTitle")}</caption>
+              <thead>
+                <tr>
+                  <th scope="col">UTC</th>
+                  <th scope="col">{t("allow")}</th>
+                  <th scope="col">{t("review")}</th>
+                  <th scope="col">{t("deny")}</th>
+                  <th scope="col">{t("unspecified")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {points.map((point, index) => (
+                  <tr key={index}>
+                    <th scope="row">{point.rangeLabel}</th>
+                    {point.indeterminate ? (
+                      <td colSpan={4}>{t("indeterminateCoverage")}</td>
+                    ) : (
+                      <>
+                        <td>{point.allow.toLocaleString(numTag)}</td>
+                        <td>{point.review.toLocaleString(numTag)}</td>
+                        <td>{point.deny.toLocaleString(numTag)}</td>
+                        <td>{(point.unspecified ?? 0).toLocaleString(numTag)}</td>
+                      </>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      )}
     </div>
   );
 });

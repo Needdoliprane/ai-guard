@@ -1029,7 +1029,7 @@ export function formatRelativeTime(iso: string | null | undefined, locale: Local
   }
   const exact = new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", {
     dateStyle: "medium",
-    timeStyle: "medium",
+    timeStyle: "long",
   }).format(new Date(ts));
 
   const diffSec = Math.round((ts - nowMs) / 1000);

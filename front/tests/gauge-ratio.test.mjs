@@ -15,3 +15,15 @@ test("gauges agree with their labels at zero, near zero and just below the maxim
     assert.ok(props.some(p => p.children === expected));
   }
 });
+
+test("FIAB-171: memory reservations a MiB apart retain their exact byte counts beside the gauge", () => {
+  const quota = {
+    held_workers: "1", max_active_workers: "10", held_cpu_millis: "1000",
+    max_cpu_millis: "6000", held_memory_bytes: "1073741824", max_memory_bytes: "1074790400",
+  };
+  const props = view("components/charts/QuotaGaugeChart", "QuotaGaugeChart", { quota })();
+  const memory = props.find(p => p.role === "img" && p["aria-label"].startsWith("memory:"));
+  assert.match(memory["aria-label"], /1,073,741,824 B \/ 1,074,790,400 B/);
+  assert.ok(props.some(p => p.children === "1,073,741,824 B / 1,074,790,400 B"));
+  assert.match(memory["aria-label"], /99\.9%\)$/);
+});

@@ -1,5 +1,6 @@
 // Pure, zero-secret, formula-injection-safe CSV and Markdown exporters for Audit Journal events.
 // Pure: no DOM, no network, no clock.
+import { formatDataWorkspaceLabel } from "./data-workspace-display.ts";
 import type { HumanEvent } from "./human-model.ts";
 import {
   humanEventKind,
@@ -54,11 +55,23 @@ function provenanceLabel(provenance: HumanEvent["metadata"]["provenance"], local
   return locale === "fr" ? "Inféré" : "Inferred";
 }
 
-export function formatAuditEventsCsv(events: readonly HumanEvent[], locale: Locale): string {
+export function journalResourceIndex(events: readonly HumanEvent[]) {
+  const ordinals = new Map<string, number>();
+  const key = ({ metadata: { resource } }: HumanEvent) => resource.kind + ":" + resource.resource_id;
+  for (const event of events) {
+    const id = key(event);
+    if (!ordinals.has(id)) ordinals.set(id, ordinals.size);
+  }
+  return (event: HumanEvent, fallback: number) => ordinals.get(key(event)) ?? fallback;
+}
+
+export function formatAuditEventsCsv(
+  events: readonly HumanEvent[], locale: Locale, resourceIndex = journalResourceIndex(events),
+): string {
   const headers =
     locale === "fr"
-      ? ["Date (UTC)", "Événement", "Acteur", "Ressource", "Provenance", "Décision", "Source"]
-      : ["Timestamp (UTC)", "Event", "Actor", "Resource", "Provenance", "Decision", "Source"];
+      ? ["Date (UTC)", "Événement", "Acteur", "Ressource", "Provenance", "Décision", "Source", "Espace métier"]
+      : ["Timestamp (UTC)", "Event", "Actor", "Resource", "Provenance", "Decision", "Source", "Data workspace"];
 
   const rows = [headers.map(sanitizeCsvCell).join(",")];
   for (let idx = 0; idx < events.length; idx++) {
@@ -66,11 +79,11 @@ export function formatAuditEventsCsv(events: readonly HumanEvent[], locale: Loca
     const actor = ev.metadata.actor_display_name
       ? humanGuardScopeLabel(ev.metadata.actor_display_name, locale)
       : locale === "fr"
-        ? "Système"
-        : "System";
+        ? "Acteur non renseigné"
+        : "Actor not supplied";
     const resource = humanResourceLabel(
       { resource: ev.metadata.resource, display_name: ev.metadata.resource_display_name },
-      idx,
+      resourceIndex(ev, idx),
       locale,
     );
     rows.push(
@@ -82,6 +95,7 @@ export function formatAuditEventsCsv(events: readonly HumanEvent[], locale: Loca
         provenanceLabel(ev.metadata.provenance, locale),
         decisionLabel(ev.metadata.decision, locale),
         humanEventSource(ev.metadata.source, locale),
+        formatDataWorkspaceLabel(ev.metadata.data_workspace_slug, ev.metadata.data_workspace_id, locale) ?? "",
       ]
         .map(sanitizeCsvCell)
         .join(","),
@@ -92,9 +106,9 @@ export function formatAuditEventsCsv(events: readonly HumanEvent[], locale: Loca
 
 export function formatAuditEventsMarkdown(
   events: readonly HumanEvent[],
-  options: { locale: Locale; workspaceName: string; exportedAtIso: string; filterSummary?: string },
+  options: { locale: Locale; workspaceName: string; exportedAtIso: string; filterSummary?: string; resourceIndex?: ReturnType<typeof journalResourceIndex> },
 ): string {
-  const { locale, workspaceName, exportedAtIso, filterSummary } = options;
+  const { locale, workspaceName, exportedAtIso, filterSummary, resourceIndex = journalResourceIndex(events) } = options;
   const title = locale === "fr" ? "# Journal d’activité — ai-guard" : "# Activity Log — ai-guard";
   const lines = [
     title,
@@ -110,8 +124,8 @@ export function formatAuditEventsMarkdown(
 
   const headers =
     locale === "fr"
-      ? ["Date (UTC)", "Événement", "Acteur", "Ressource", "Provenance", "Décision", "Source"]
-      : ["Timestamp (UTC)", "Event", "Actor", "Resource", "Provenance", "Decision", "Source"];
+      ? ["Date (UTC)", "Événement", "Acteur", "Ressource", "Provenance", "Décision", "Source", "Espace métier"]
+      : ["Timestamp (UTC)", "Event", "Actor", "Resource", "Provenance", "Decision", "Source", "Data workspace"];
 
   lines.push(`| ${headers.join(" | ")} |`);
   lines.push(`| ${headers.map(() => "---").join(" | ")} |`);
@@ -121,11 +135,11 @@ export function formatAuditEventsMarkdown(
     const actor = ev.metadata.actor_display_name
       ? humanGuardScopeLabel(ev.metadata.actor_display_name, locale)
       : locale === "fr"
-        ? "Système"
-        : "System";
+        ? "Acteur non renseigné"
+        : "Actor not supplied";
     const resource = humanResourceLabel(
       { resource: ev.metadata.resource, display_name: ev.metadata.resource_display_name },
-      idx,
+      resourceIndex(ev, idx),
       locale,
     );
     const cols = [
@@ -136,6 +150,7 @@ export function formatAuditEventsMarkdown(
       provenanceLabel(ev.metadata.provenance, locale),
       decisionLabel(ev.metadata.decision, locale),
       humanEventSource(ev.metadata.source, locale),
+      formatDataWorkspaceLabel(ev.metadata.data_workspace_slug, ev.metadata.data_workspace_id, locale) ?? "",
     ].map(sanitizeMarkdownCell);
     lines.push(`| ${cols.join(" | ")} |`);
   }

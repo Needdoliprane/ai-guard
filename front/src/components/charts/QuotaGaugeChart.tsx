@@ -56,6 +56,10 @@ export const QuotaGaugeChart = memo(function QuotaGaugeChart({ quota }: { quota:
                 ? "var(--border-strong)"
                 : "var(--emerald-solid)";
         const barData = [{ name: m.label, value: pct, fill }];
+        const bytes = locale === "fr" ? "o" : "B";
+        const exact = m.key === "memory"
+          ? `${formatGroupedInteger(quota.held_memory_bytes, locale)} ${bytes} / ${formatGroupedInteger(quota.max_memory_bytes, locale)} ${bytes}`
+          : null;
         const percent = m.max === 0n
           ? "—"
           : pct === 0 && m.held > 0n
@@ -67,7 +71,7 @@ export const QuotaGaugeChart = memo(function QuotaGaugeChart({ quota }: { quota:
             key={m.key}
             className="flex flex-col items-center rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/50 p-3.5 text-center"
           >
-            <div className="relative h-28 w-28" role="img" aria-label={`${m.label}: ${m.heldText} / ${m.maxText} (${percent})`}>
+            <div className="relative h-28 w-28" role="img" aria-label={`${m.label}: ${m.heldText} / ${m.maxText}${exact ? ` · ${exact}` : ""} (${percent})`}>
               <ResponsiveContainer width="100%" height="100%">
                 <RadialBarChart
                   cx="50%"
@@ -107,6 +111,7 @@ export const QuotaGaugeChart = memo(function QuotaGaugeChart({ quota }: { quota:
             <p className="mt-0.5 text-[11px] text-[var(--ink-muted)] tabular-nums">
               {m.heldText} / {m.maxText}
             </p>
+            {exact && <p className="mt-1 break-words text-[11px] tabular-nums text-[var(--ink-secondary)]">{exact}</p>}
           </div>
         );
       })}

@@ -531,19 +531,49 @@ impl Store {
         egress_visible: Option<DataWorkspaceScopePredicate<'_>>,
         redactor: &Redactor,
     ) -> anyhow::Result<GuardTelemetryResponseV1> {
+        self.modern_guard_telemetry_at(
+            access,
+            scope,
+            window,
+            live_kill_switches,
+            ks_visible,
+            egress_visible,
+            redactor,
+            Utc::now(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn modern_guard_telemetry_at(
+        &self,
+        access: &HumanSourceAccess<'_>,
+        scope: &AuthorizedScopeV1,
+        window: TrendWindow,
+        live_kill_switches: &[KillSwitchRecord],
+        ks_visible: Option<&dyn Fn(&GuardKillSwitchItemV1) -> bool>,
+        egress_visible: Option<DataWorkspaceScopePredicate<'_>>,
+        redactor: &Redactor,
+        evaluated_at: DateTime<Utc>,
+    ) -> anyhow::Result<GuardTelemetryResponseV1> {
         self.with_modern_read(access, |tx| {
             identity::require_human_read(tx)?;
             let current = identity::revalidate_scope_checked(tx, scope, &self.tenant_id)?;
             require_metadata(&current)?;
 
-            let evaluated_at = Utc::now();
             let is_admin = current.mode() == ContextModeV1::Administration;
             let admin_org_view = is_admin
                 && (current.has_capability(HumanCapabilityV1::ReadTenantMetadata)
                     || current.has_capability(HumanCapabilityV1::ApproveEgress));
             let (bucket_count, bucket_width) = window_layout(window);
             let window_start = evaluated_at - bucket_width * bucket_count;
-            let window_start_ms = window_start.timestamp_millis();
+            // Stored observations have millisecond precision. Use the same half-open
+            // interval as the histogram and filter before imposing the sample cap.
+            let ceil_ms = |t: DateTime<Utc>| {
+                t.timestamp_millis()
+                    + i64::from(!t.timestamp_subsec_nanos().is_multiple_of(1_000_000))
+            };
+            let window_start_ms = ceil_ms(window_start);
+            let window_end_ms = ceil_ms(evaluated_at);
             let window_start_rfc = window_start.to_rfc3339();
 
             struct BucketAcc {
@@ -582,12 +612,13 @@ impl Store {
                     "SELECT g.decision, g.observed_at_ms, json_extract(e.payload,'$.data.duration_us')
                        FROM guard_v1_evaluations g
                        LEFT JOIN events e ON e.seq = g.audit_seq
-                      WHERE g.observed_at_ms >= ?1
+                      WHERE g.observed_at_ms >= ?1 AND g.observed_at_ms < ?2
                       ORDER BY g.observed_at_ms DESC, g.audit_seq DESC
-                      LIMIT ?2",
+                      LIMIT ?3",
                 )?;
                 let mut rows = stmt.query(params![
                     window_start_ms,
+                    window_end_ms,
                     i64::try_from(MAX_TELEMETRY_EVALUATIONS)?
                 ])?;
                 while let Some(row) = rows.next()? {
@@ -2632,3 +2663,7 @@ fn split_authority_host_port(authority: &str) -> (String, Option<u16>) {
     }
     (authority.to_owned(), None)
 }
+
+#[cfg(test)]
+#[path = "guard_telemetry_window_tests.rs"]
+mod window_tests;

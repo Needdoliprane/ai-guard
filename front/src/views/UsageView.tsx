@@ -118,7 +118,7 @@ export function UsageView({
       ]);
       if (controller.signal.aborted || seq !== loadSeqRef.current) return;
 
-      const describe = (e: unknown) => (e instanceof Error && e.message.trim()) || t("unavailable");
+      const describe = (e: unknown) => e instanceof Error ? e.message.trim() : "";
       let firstErr: string | null = null;
 
       if (qRes.status === "fulfilled") {
@@ -174,13 +174,13 @@ export function UsageView({
 
       abortRef.current = null;
       const retry = retryRef.current;
-      if (!firstErr && retry && retry.ownerDocument?.activeElement === retry) {
+      if (firstErr === null && retry && retry.ownerDocument?.activeElement === retry) {
         pagesRef.current?.focus();
       }
       setError(firstErr);
       setLoading(false);
     },
-    [api, canUsage, t],
+    [api, canUsage],
   );
 
   // Immediately wipe retained data on context / authorization change, then load both sources.
@@ -199,6 +199,16 @@ export function UsageView({
       abortRef.current = null;
     };
   }, [contextKey, load, refreshSignal]);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible" && !api.readBudgetStopped) {
+        void load(navRef.current, "refresh");
+      }
+    }, 30_000);
+    return () => clearInterval(timer);
+  }, [api, contextKey, load]);
 
   const currentPosKey = navPositionKey(activeNav);
   const displayedUsage = last && last.positionKey === currentPosKey ? last : null;
@@ -254,14 +264,14 @@ export function UsageView({
 
       {loading ? <TableSkeleton rows={3} /> : null}
 
-      {error ? (
+      {error !== null ? (
         <div
           role={loading ? "status" : "alert"}
           data-testid="usage-error-banner"
           className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--rose-border)] bg-[var(--rose-bg)] px-5 py-4 text-sm text-[var(--rose-ink)]"
         >
           <div className="space-y-0.5">
-            <span>{loading ? t("loading") : error}</span>
+            <span>{loading ? t("loading") : error || t("unavailable")}</span>
             {!loading && failedTargetNav ? (
               <p className="text-xs opacity-90">
                 {t("usageNavFailedNotice")} ({t("usagePageLabel")} {failedTargetNav.cursors.length})

@@ -9,6 +9,7 @@ import { JOURNAL_MAX_EVENTS } from "../journal-store.ts";
 import {
   humanEventKind,
   humanEventSource,
+  isOpaqueMachineId,
   humanGuardScopeLabel,
   humanResourceLabel,
   humanTenantName,
@@ -17,7 +18,7 @@ import {
   collectDataWorkspaceOptions,
   formatDataWorkspaceLabel,
 } from "../data-workspace-display.ts";
-import { formatAuditEventsCsv, formatAuditEventsMarkdown } from "../export-format.ts";
+import { formatAuditEventsCsv, formatAuditEventsMarkdown, journalResourceIndex } from "../export-format.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card, CardHeader } from "../ui/Card.tsx";
 import { Badge, type BadgeTone } from "../ui/Badge.tsx";
@@ -76,7 +77,8 @@ export function JournalView({
   const [loadingOlder, setLoadingOlder] = useState(false);
   const olderButton = useRef<HTMLButtonElement>(null);
   const shownCount = useRef<HTMLSpanElement>(null);
-  const [liveStatus, setLiveStatus] = useState<"connecting" | "live" | "retrying" | "off">("off");
+  const [liveStatus, setLiveStatus] = useState<"connecting" | "live" | "retrying" | "suspended" | "off">("off");
+  const suspendedByTab = useRef(false);
   const [search, setSearch] = useState("");
   const [decisionFilter, setDecisionFilter] = useState<"all" | "allow" | "deny" | "review" | "none">("all");
   const [workspaceFilter, setWorkspaceFilter] = useState<string>("all");
@@ -123,6 +125,7 @@ export function JournalView({
   );
 
   const openJournal = useCallback(async () => {
+    suspendedByTab.current = false;
     abortRef.current?.abort();
     streamAbortRef.current?.abort();
     setLiveStatus("off");
@@ -144,6 +147,11 @@ export function JournalView({
       setLoading(false);
 
       if (canStream && page.live_cursor && !api.readBudgetStopped) {
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+          suspendedByTab.current = true;
+          setLiveStatus("suspended");
+          return;
+        }
         const streamCtrl = new AbortController();
         streamAbortRef.current = streamCtrl;
         void api
@@ -201,7 +209,28 @@ export function JournalView({
   }, [context.id, refreshSignal]);
 
   useEffect(() => {
+    if (!canStream || history || typeof document === "undefined" ||
+        typeof document.addEventListener !== "function") return;
+    const visibilityChanged = () => {
+      if (document.visibilityState === "hidden") {
+        const stream = streamAbortRef.current;
+        if (!stream || stream.signal.aborted) return;
+        stream.abort();
+        suspendedByTab.current = true;
+        setLiveStatus("suspended");
+      } else if (document.visibilityState === "visible" && suspendedByTab.current) {
+        suspendedByTab.current = false;
+        if (api.readBudgetStopped) setLiveStatus("off");
+        else if (!readingList.current) void openJournal();
+      }
+    };
+    document.addEventListener("visibilitychange", visibilityChanged);
+    return () => document.removeEventListener("visibilitychange", visibilityChanged);
+  }, [api, canStream, history, openJournal]);
+
+  useEffect(() => {
     if (!history) return;
+    suspendedByTab.current = false;
     streamAbortRef.current?.abort();
     setLiveStatus("off");
   }, [history]);
@@ -247,6 +276,7 @@ export function JournalView({
   const missingWorkspace = !loading && !error && workspaceFilter !== "all" &&
     !workspaceOptions.some((option) => option.id === workspaceFilter);
 
+  const resourceIndex = useMemo(() => journalResourceIndex(events), [events]);
   const filtered = useMemo(() => {
     const term = search.trim().toLowerCase();
     return events.filter((ev) => {
@@ -258,9 +288,13 @@ export function JournalView({
       if (decisionFilter !== "all" && decisionFilter !== "none" && d !== decisionFilter) return false;
       if (!term) return true;
       const kindLabel = humanEventKind(ev.metadata.kind, locale);
+      const resource = ev.metadata.resource;
+      const readableResource = isOpaqueMachineId(resource.resource_id)
+        ? ""
+        : humanResourceLabel({ resource, display_name: ev.metadata.resource_display_name }, 0, locale);
       const wsLabel =
         formatDataWorkspaceLabel(ev.metadata.data_workspace_slug, ev.metadata.data_workspace_id, locale) ?? "";
-      const hay = `${kindLabel} ${ev.metadata.kind} ${ev.metadata.source} ${ev.metadata.actor_display_name ?? ""} ${ev.metadata.resource_display_name ?? ""} ${wsLabel}`.toLowerCase();
+      const hay = `${kindLabel} ${ev.metadata.kind} ${ev.metadata.source} ${ev.metadata.actor_display_name ?? ""} ${ev.metadata.resource_display_name ?? ""} ${readableResource} ${wsLabel}`.toLowerCase();
       return hay.includes(term);
     });
   }, [decisionFilter, events, locale, search, workspaceFilter]);
@@ -269,6 +303,10 @@ export function JournalView({
 
   const trendPoints = useMemo<ActivityLatencyPoint[]>(() => {
     if (!trends) return [];
+    const detail = new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", {
+      timeZone: "UTC", year: "numeric", month: "short", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", fractionalSecondDigits: 3,
+    });
     const fmt =
       trendWindow === "7d"
         ? new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", {
@@ -283,7 +321,7 @@ export function JournalView({
           });
     return trends.buckets.map((b) => ({
       label: fmt.format(new Date(b.start_at)),
-      rangeLabel: `${fmt.format(new Date(b.start_at))} – ${fmt.format(new Date(b.end_at))} UTC`,
+      rangeLabel: `${detail.format(new Date(b.start_at))} – ${detail.format(new Date(b.end_at))} UTC`,
       allow: b.counts?.allow ?? 0,
       deny: b.counts?.deny ?? 0,
       review: b.counts?.review ?? 0,
@@ -294,7 +332,7 @@ export function JournalView({
 
   const handleExportCsv = () => {
     const dateStamp = new Date().toISOString().slice(0, 10);
-    const csv = formatAuditEventsCsv(filtered, locale);
+    const csv = formatAuditEventsCsv(filtered, locale, resourceIndex);
     triggerFileDownload(csv, `ai-guard-journal-${dateStamp}.csv`, "text/csv;charset=utf-8");
     toast.success(locale === "fr" ? "Export CSV propre téléchargé." : "Clean CSV export downloaded.");
   };
@@ -315,6 +353,7 @@ export function JournalView({
       locale,
       workspaceName: humanTenantName(context, locale),
       exportedAtIso: new Date().toISOString(),
+      resourceIndex,
       filterSummary: filterParts.join(" · "),
     });
     triggerFileDownload(md, `ai-guard-journal-${dateStamp}.md`, "text/markdown;charset=utf-8");
@@ -353,7 +392,9 @@ export function JournalView({
                     ? t("liveConnecting")
                     : liveStatus === "retrying"
                       ? t("liveRetrying")
-                      : t("liveOff")}
+                      : liveStatus === "suspended"
+                        ? t("liveSuspended")
+                        : t("liveOff")}
               </span>
             </Badge>
           </div>
@@ -619,7 +660,7 @@ export function JournalView({
                 {filtered.map((ev, idx) => {
                   const resLabel = humanResourceLabel(
                     { resource: ev.metadata.resource, display_name: ev.metadata.resource_display_name },
-                    idx,
+                    resourceIndex(ev, idx),
                     locale,
                   );
                   const wsLabel = formatDataWorkspaceLabel(
@@ -723,7 +764,7 @@ export function JournalView({
                     resource: selectedEvent.event.metadata.resource,
                     display_name: selectedEvent.event.metadata.resource_display_name,
                   },
-                  selectedEvent.index,
+                  resourceIndex(selectedEvent.event, selectedEvent.index),
                   locale,
                 ),
                 decisionLabel: decisionText(selectedEvent.event.metadata.decision),

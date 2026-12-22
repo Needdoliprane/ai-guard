@@ -13,11 +13,12 @@ import {
   humanResourceKind,
   humanResourceLabel,
   humanRuntimeLabel,
+  humanAttentionKind,
   humanWorkerLabel,
   humanWorkerNetwork,
   humanWorkerState,
 } from "../human-display.ts";
-import { principalKey } from "../supervision-model.ts";
+import { heartbeatOfPreviousIncarnation, principalKey, searchTerms } from "../supervision-model.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card } from "../ui/Card.tsx";
 import { Badge, type BadgeTone } from "../ui/Badge.tsx";
@@ -85,6 +86,9 @@ export function SupervisionView({
   const canBrokers = can(context, "brokers_read");
   const canResources = can(context, "resources_read");
 
+  const previousHeartbeat = locale === "fr"
+    ? "Heartbeat d’une ancienne incarnation"
+    : "Heartbeat from a previous incarnation";
   const defaultTab = canWorkers ? "workers" : canBrokers ? "brokers" : "resources";
   const [tab, setTab] = useState<string>(defaultTab);
   const [search, setSearch] = useState("");
@@ -215,6 +219,11 @@ export function SupervisionView({
   }
 
   const term = search.trim().toLowerCase();
+  const terms = useMemo(() => searchTerms(term), [term]);
+  const matches = useCallback((fields: string) => {
+    const haystack = fields.toLowerCase();
+    return terms.every((part) => haystack.includes(part));
+  }, [terms]);
 
   const filteredWorkers = useMemo(
     () =>
@@ -227,9 +236,9 @@ export function SupervisionView({
         }))
         .filter(
           ({ item, label, stateLabel }) =>
-            !term || `${label} ${item.state} ${stateLabel} ${item.runtime_kind}`.toLowerCase().includes(term),
+            matches(`${label} ${item.state} ${stateLabel} ${item.runtime_kind}`),
         ),
-    [locale, term, workers],
+    [locale, matches, workers],
   );
 
   const filteredBrokers = useMemo(
@@ -243,9 +252,9 @@ export function SupervisionView({
         }))
         .filter(
           ({ item, label, stateLabel }) =>
-            !term || `${label} ${item.state} ${stateLabel}`.toLowerCase().includes(term),
+            matches(`${label} ${item.state} ${stateLabel} ${item.authorities.map((a) => a.runtime_kind).join(" ")}`),
         ),
-    [brokers, locale, term],
+    [brokers, locale, matches],
   );
 
   const filteredResources = useMemo(
@@ -264,10 +273,19 @@ export function SupervisionView({
         }))
         .filter(
           ({ item, label, kindLabel, ownerName }) =>
-            !term || `${label} ${item.resource.kind} ${kindLabel} ${ownerName}`.toLowerCase().includes(term),
+            matches(`${label} ${item.resource.kind} ${kindLabel} ${ownerName}`),
         ),
-    [locale, principal, resources, term],
+    [locale, principal, resources, matches],
   );
+
+  const count = (shown: number, loaded: number | undefined) => {
+    if (loaded === undefined) return "—";
+    if (!term) return loaded;
+    return locale === "fr" ? `${shown} sur ${loaded} chargés` : `${shown} of ${loaded} loaded`;
+  };
+  const noMatch = locale === "fr"
+    ? "Aucune correspondance parmi les lignes chargées."
+    : "No match among the loaded rows.";
 
   return (
     <div className="space-y-6" data-testid="supervision-view">
@@ -319,7 +337,7 @@ export function SupervisionView({
             >
               <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
               <span>{t("workers")}</span>
-              <span className="opacity-70 tabular-nums">{workers?.length ?? "—"}</span>
+              <span className="opacity-70 tabular-nums">{count(filteredWorkers.length, workers?.length)}</span>
             </Tabs.Trigger>
           ) : null}
           {canBrokers ? (
@@ -330,7 +348,7 @@ export function SupervisionView({
             >
               <Server className="h-3.5 w-3.5" aria-hidden="true" />
               <span>{t("brokers")}</span>
-              <span className="opacity-70 tabular-nums">{brokers?.length ?? "—"}</span>
+              <span className="opacity-70 tabular-nums">{count(filteredBrokers.length, brokers?.length)}</span>
             </Tabs.Trigger>
           ) : null}
           {canResources ? (
@@ -341,7 +359,7 @@ export function SupervisionView({
             >
               <Layers className="h-3.5 w-3.5" aria-hidden="true" />
               <span>{t("resources")}</span>
-              <span className="opacity-70 tabular-nums">{resources?.length ?? "—"}</span>
+              <span className="opacity-70 tabular-nums">{count(filteredResources.length, resources?.length)}</span>
             </Tabs.Trigger>
           ) : null}
         </Tabs.List>
@@ -353,6 +371,8 @@ export function SupervisionView({
           <Tabs.Content value="workers">
             {workers === null ? (
               <p>{t("unavailable")}</p>
+            ) : term && filteredWorkers.length === 0 ? (
+              <p>{noMatch}</p>
             ) : filteredWorkers.length === 0 && pages.workers?.next_cursor ? null : filteredWorkers.length === 0 ? (
               <div className="space-y-4">
                 <EmptyState
@@ -433,13 +453,19 @@ export function SupervisionView({
                             <Badge tone={workerTone(item.state)} dot>
                               {stateLabel}
                             </Badge>
+                            {item.allocation_inconsistent && (
+                              <Badge tone="amber">{humanAttentionKind("worker_allocation_inconsistent", locale)}</Badge>
+                            )}
+                            {item.last_observation?.oom_killed === true && (
+                              <Badge tone="rose">{humanAttentionKind("worker_oom_killed", locale)}</Badge>
+                            )}
                           </td>
                           <td data-label="Runtime">{humanRuntimeLabel(item.runtime_kind)}</td>
                           <td data-label="CPU / RAM" className="tabular-nums text-xs text-[var(--ink-secondary)]">
                             {item.cpu_millis.toLocaleString(locale === "fr" ? "fr-FR" : "en-US")} mCPU · {formatGibibytes(item.memory_bytes, locale)}
                           </td>
                           <td data-label={t("date")}>
-                            <RelativeTime iso={item.last_observation?.observed_at ?? item.observed_started_at} className="text-xs text-[var(--ink-muted)]" />
+                            <RelativeTime iso={item.last_observation?.observed_at ?? null} className="text-xs text-[var(--ink-muted)]" />
                           </td>
                           <td data-label={t("actions")} className="text-right">
                             <Button variant="ghost" size="sm" onClick={() => setDetail({ kind: "worker", item, index })}>
@@ -462,6 +488,8 @@ export function SupervisionView({
           <Tabs.Content value="brokers">
             {brokers === null ? (
               <p>{t("unavailable")}</p>
+            ) : term && filteredBrokers.length === 0 ? (
+              <p>{noMatch}</p>
             ) : filteredBrokers.length === 0 ? (
               <EmptyState
                 icon={<Server className="h-6 w-6" />}
@@ -511,6 +539,7 @@ export function SupervisionView({
                             </div>
                           </td>
                           <td data-label="Heartbeat">
+                            {heartbeatOfPreviousIncarnation(item) ? <span>{previousHeartbeat} · </span> : null}
                             <RelativeTime iso={item.last_heartbeat?.received_at} className="text-xs text-[var(--ink-muted)]" />
                           </td>
                           <td data-label={t("expiresAt")}>
@@ -536,6 +565,8 @@ export function SupervisionView({
           <Tabs.Content value="resources">
             {resources === null ? (
               <p>{t("unavailable")}</p>
+            ) : term && filteredResources.length === 0 ? (
+              <p>{noMatch}</p>
             ) : filteredResources.length === 0 && pages.resources?.next_cursor ? null : filteredResources.length === 0 ? (
               <EmptyState icon={<Box className="h-6 w-6" />} title={t("noResourcesTitle")} description={t("noResourcesDesc")} />
             ) : (
@@ -607,7 +638,7 @@ export function SupervisionView({
                 decisionLabel: humanWorkerState(detail.item.state, locale),
                 decisionTone: workerTone(detail.item.state),
                 reason: `${t("networkLabel")}: ${humanWorkerNetwork(detail.item.network, locale)}`,
-                timestampIso: detail.item.last_observation?.observed_at ?? detail.item.observed_started_at,
+                timestampIso: detail.item.last_observation?.observed_at ?? null,
                 primaryRefId: detail.item.worker_id,
               }
             : detail?.kind === "broker"
@@ -616,8 +647,11 @@ export function SupervisionView({
                   what: detail.item.authorities.map((a) => humanRuntimeLabel(a.runtime_kind)).join(", ") || "Broker",
                   decisionLabel: humanBrokerState(detail.item.state, locale),
                   decisionTone: brokerTone(detail.item.state),
-                  reason: `${t("expiresAt")}: ${detail.item.not_after}`,
-                  timestampIso: detail.item.last_heartbeat?.received_at ?? detail.item.not_after,
+                  reason: [
+                    heartbeatOfPreviousIncarnation(detail.item) ? previousHeartbeat : null,
+                    `${t("expiresAt")}: ${detail.item.not_after}`,
+                  ].filter(Boolean).join(" · "),
+                  timestampIso: detail.item.last_heartbeat?.received_at ?? null,
                   primaryRefId: detail.item.broker_id,
                 }
               : detail?.kind === "resource"
