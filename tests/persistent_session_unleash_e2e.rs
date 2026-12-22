@@ -2072,3 +2072,76 @@ async fn e2e_real_docker_persistent_session_lifecycle_isolation_and_kill_switch(
     assert!(mgr.store().verify_audit_chain().unwrap() >= 8);
     watcher.abort();
 }
+
+#[test]
+fn late_expiry_preserves_the_committed_stop_and_counts_each_transition_once() {
+    for concurrent_stop in [true, false] {
+        let dir = private_tempdir("ps-expiry-race-");
+        let runtime = Arc::new(RecordingFakeRuntime::default());
+        let open = || {
+            PersistentSessionManager::open(dir.path(), runtime.clone(), Default::default()).unwrap()
+        };
+        let (a, b) = (open(), open());
+        let now = 1_700_000_000_000;
+        let request = serde_json::from_value(json!({
+            "tenant_id": "tenant-a", "owner_principal_id": "alice",
+            "image_ref": "agentsandbox-worker:local", "idle_timeout_secs": 30
+        }))
+        .unwrap();
+        let id = a.create_session(request, now).unwrap().session_id;
+        assert!(
+            a.reap_expired(now + 29_999, false)
+                .unwrap()
+                .expired_sessions
+                .is_empty()
+        );
+        // Hold the final presence probe after the first reaper took its snapshot.
+        let (started, ready) = std::sync::mpsc::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let limit = Duration::from_secs(5);
+        *runtime.pause_next_probe.lock().unwrap() = Some(Box::new(move || {
+            started.send(()).unwrap();
+            paused.recv_timeout(limit).unwrap();
+            false
+        }));
+        let won_at = now + 30_001;
+        let late = std::thread::scope(|scope| {
+            let pending = scope.spawn(|| a.reap_expired(now + 30_000, false));
+            ready.recv_timeout(limit).unwrap();
+            if concurrent_stop {
+                b.stop_session(id, "tenant-a", "alice", false, won_at)
+                    .unwrap();
+            } else {
+                assert_eq!(
+                    b.reap_expired(won_at, false).unwrap().expired_sessions,
+                    [id]
+                );
+            }
+            resume.send(()).unwrap();
+            pending.join().unwrap().unwrap()
+        });
+        drop((a, b));
+        let reopened = open();
+        let row = reopened
+            .get_session_status(id, "tenant-a", "alice", won_at + 1)
+            .unwrap();
+        let expected = if concurrent_stop {
+            (PersistentSessionStateV1::Stopped, "operator_stopped")
+        } else {
+            (PersistentSessionStateV1::Expired, "idle_timeout_expired")
+        };
+        assert_eq!(
+            (row.state, row.termination_reason.as_deref().unwrap()),
+            expected
+        );
+        assert_eq!(row.terminated_at_ms, Some(won_at));
+        assert!(late.expired_sessions.is_empty());
+        assert!(
+            reopened
+                .reap_expired(won_at + 1, false)
+                .unwrap()
+                .expired_sessions
+                .is_empty()
+        );
+    }
+}

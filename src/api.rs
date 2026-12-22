@@ -2876,6 +2876,7 @@ fn dashboard_router_with_bounds(
                     HUMAN_PERSISTENT_SESSIONS_PATH,
                     get(dashboard_proxy).post(dashboard_proxy),
                 )
+                .route(HUMAN_PERSISTENT_SESSIONS_PAGES_PATH, get(dashboard_proxy))
                 .route(HUMAN_PERSISTENT_SESSION_ITEM_ROUTE, get(dashboard_proxy))
                 .route(HUMAN_PERSISTENT_SESSION_EXEC_ROUTE, post(dashboard_proxy))
                 .route(
@@ -3286,6 +3287,7 @@ const EGRESS_POLICY_INSPECT_PATH: &str = "/api/v1/egress/policies/inspect";
 const EGRESS_POLICY_REPLACE_PATH: &str = "/api/v1/egress/policies/replace";
 const EGRESS_POLICY_REVOKE_PATH: &str = "/api/v1/egress/policies/revoke";
 const HUMAN_PERSISTENT_SESSIONS_PATH: &str = "/api/v1/human/persistent-sessions";
+const HUMAN_PERSISTENT_SESSIONS_PAGES_PATH: &str = "/api/v1/human/persistent-sessions/pages";
 const HUMAN_PERSISTENT_SESSION_ITEM_ROUTE: &str = "/api/v1/human/persistent-sessions/{session_id}";
 const HUMAN_PERSISTENT_SESSION_EXEC_ROUTE: &str =
     "/api/v1/human/persistent-sessions/{session_id}/exec";
@@ -3534,6 +3536,7 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
             "/api/v1/human/admin/quota",
             "/api/v1/human/admin/usage",
             HUMAN_PERSISTENT_SESSIONS_PATH,
+            HUMAN_PERSISTENT_SESSIONS_PAGES_PATH,
             HUMAN_EPHEMERAL_SANDBOXES_PATH,
             HUMAN_PERSISTENT_WORKSPACES_PATH,
         ]
@@ -4065,6 +4068,7 @@ fn human_dashboard_path(path: &str) -> bool {
         "/api/human/egress/coverage",
         "/api/human/egress/summary",
         "/api/human/persistent-sessions",
+        "/api/human/persistent-sessions/pages",
         "/api/human/ephemeral-sandboxes",
         "/api/human/persistent-workspaces",
         "/api/human/export",

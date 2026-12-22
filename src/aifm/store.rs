@@ -5677,6 +5677,31 @@ impl AifmStore {
     // Mode 2 Persistent Unleash Workspaces (Mandat 41 — aifm.persistent-workspace.v1)
     // -------------------------------------------------------------------------
 
+    /// CLD-077: default aggregate `storage_gib` budget across non-killed persistent workspaces
+    /// per installation when `max_total_workspace_storage_gib` is not explicitly configured.
+    pub const DEFAULT_MAX_TOTAL_WORKSPACE_STORAGE_GIB: u32 = 100;
+
+    fn allocated_workspace_storage_gib_tx(
+        tx: &rusqlite::Transaction<'_>,
+        installation_id: Uuid,
+        exclude_workspace_id: Option<&str>,
+    ) -> Result<u64, AifmStoreError> {
+        let total: i64 = tx
+            .query_row(
+                "SELECT COALESCE(SUM(COALESCE(CAST(json_extract(resources_json, '$.storage_gib') AS INTEGER), 10)), 0)
+                 FROM persistent_workspaces
+                 WHERE installation_id = ?1
+                   AND state != 'KILLED'
+                   AND (?2 IS NULL OR workspace_id != ?2)",
+                params![installation_id.to_string(), exclude_workspace_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| {
+                AifmStoreError::Unavailable("query aggregate workspace storage_gib failed".into())
+            })?;
+        Ok(u64::try_from(total).unwrap_or(0))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn create_persistent_workspace(
         &self,
@@ -5684,6 +5709,26 @@ impl AifmStore {
         proxy_hmac_key: &[u8],
         actor_id: &str,
         max_for_data_workspace: Option<u32>,
+        now_unix: i64,
+    ) -> Result<PersistentWorkspaceRecordV1, AifmStoreError> {
+        self.create_persistent_workspace_with_storage_budget(
+            record,
+            proxy_hmac_key,
+            actor_id,
+            max_for_data_workspace,
+            Self::DEFAULT_MAX_TOTAL_WORKSPACE_STORAGE_GIB,
+            now_unix,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_persistent_workspace_with_storage_budget(
+        &self,
+        record: &PersistentWorkspaceRecordV1,
+        proxy_hmac_key: &[u8],
+        actor_id: &str,
+        max_for_data_workspace: Option<u32>,
+        max_total_storage_gib: u32,
         now_unix: i64,
     ) -> Result<PersistentWorkspaceRecordV1, AifmStoreError> {
         let mut conn = self
@@ -5782,6 +5827,35 @@ impl AifmStore {
                     return Err(AifmStoreError::QuotaExceeded);
                 }
             }
+        }
+        let allocated_gib =
+            Self::allocated_workspace_storage_gib_tx(&tx, record.installation_id, None)?;
+        let requested_gib = u64::from(record.resources.storage_gib);
+        if allocated_gib.saturating_add(requested_gib) > u64::from(max_total_storage_gib) {
+            let seq = append_audit_event_tx(
+                &tx,
+                &self.redactor,
+                record.installation_id,
+                record.tenant_id,
+                actor_id,
+                "persistent_workspace.refused.storage_budget_exceeded",
+                &json!({
+                    "workspace_id": record.workspace_id,
+                    "data_workspace_id": record.data_workspace_id,
+                    "allocated_storage_gib": allocated_gib,
+                    "requested_storage_gib": requested_gib,
+                    "max_total_workspace_storage_gib": max_total_storage_gib,
+                }),
+                now_unix,
+            )
+            .map_err(|_| {
+                AifmStoreError::Unavailable("append storage budget refusal audit failed".into())
+            })?;
+            tx.commit().map_err(|_| {
+                AifmStoreError::Unavailable("commit storage budget refusal failed".into())
+            })?;
+            self.last_audit_seq.store(seq, Ordering::Release);
+            return Err(AifmStoreError::QuotaExceeded);
         }
         let resources_json = serde_json::to_string(&record.resources).map_err(|_| {
             AifmStoreError::Unavailable("serialize workspace resources failed".into())
@@ -5914,15 +5988,14 @@ impl AifmStore {
             .lock()
             .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
         let dws_str = data_workspace_filter.map(|id| id.to_string());
-        let mut ids: Vec<Uuid> = Vec::new();
         let mut stmt = conn
-            .prepare(
-                "SELECT workspace_id FROM persistent_workspaces
+            .prepare(&format!(
+                "{WORKSPACE_SELECT}
                  WHERE installation_id = ?1 AND tenant_id = ?2
                    AND (?3 IS NULL OR owner_principal_id = ?3)
                    AND (?4 IS NULL OR data_workspace_id = ?4)
-                 ORDER BY created_at DESC",
-            )
+                 ORDER BY created_at DESC"
+            ))
             .map_err(|_| AifmStoreError::Unavailable("prepare list workspaces failed".into()))?;
         let rows = stmt
             .query_map(
@@ -5932,25 +6005,10 @@ impl AifmStore {
                     owner_filter,
                     dws_str.as_deref(),
                 ],
-                |row| row.get::<_, String>(0),
+                |row| Ok(read_workspace_row(row).map(|(record, _)| record)),
             )
             .map_err(|_| AifmStoreError::Unavailable("query list workspaces failed".into()))?;
-        for row in rows {
-            let raw = row
-                .map_err(|_| AifmStoreError::Unavailable("read workspace id row failed".into()))?;
-            let id = Uuid::parse_str(&raw)
-                .map_err(|_| AifmStoreError::Unavailable("corrupt workspace_id in store".into()))?;
-            ids.push(id);
-        }
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some((record, _)) =
-                load_persistent_workspace_conn(&conn, installation_id, tenant_id, id)?
-            {
-                out.push(record);
-            }
-        }
-        Ok(out)
+        rows.map(|row| row.map_err(workspace_read_error)?).collect()
     }
 
     pub fn mark_persistent_workspace_running(
@@ -6838,6 +6896,28 @@ impl AifmStore {
         actor_id: &str,
         now_unix: i64,
     ) -> Result<PersistentWorkspaceRecordV1, AifmStoreError> {
+        self.record_persistent_workspace_start_intent_with_storage_budget(
+            installation_id,
+            tenant_id,
+            workspace_id,
+            actor_id,
+            Self::DEFAULT_MAX_TOTAL_WORKSPACE_STORAGE_GIB,
+            now_unix,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// CLD-077 + CDX-GUARD-003: Re-checks aggregate `storage_gib` budget inside `BEGIN IMMEDIATE`
+    /// before committing `persistent_workspace.start_requested`.
+    pub fn record_persistent_workspace_start_intent_with_storage_budget(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        workspace_id: Uuid,
+        actor_id: &str,
+        max_total_storage_gib: u32,
+        now_unix: i64,
+    ) -> Result<PersistentWorkspaceRecordV1, AifmStoreError> {
         let mut conn = self
             .db
             .lock()
@@ -6857,6 +6937,38 @@ impl AifmStore {
                 "persistent workspace cannot be started from its current state or is expired"
                     .into(),
             ));
+        }
+        let ws_id_str = workspace_id.to_string();
+        let other_allocated_gib =
+            Self::allocated_workspace_storage_gib_tx(&tx, installation_id, Some(&ws_id_str))?;
+        let requested_gib = u64::from(record.resources.storage_gib);
+        if other_allocated_gib.saturating_add(requested_gib) > u64::from(max_total_storage_gib) {
+            let seq = append_audit_event_tx(
+                &tx,
+                &self.redactor,
+                installation_id,
+                tenant_id,
+                actor_id,
+                "persistent_workspace.refused.storage_budget_exceeded",
+                &json!({
+                    "workspace_id": workspace_id,
+                    "data_workspace_id": record.data_workspace_id,
+                    "allocated_storage_gib": other_allocated_gib,
+                    "requested_storage_gib": requested_gib,
+                    "max_total_workspace_storage_gib": max_total_storage_gib,
+                }),
+                now_unix,
+            )
+            .map_err(|_| {
+                AifmStoreError::Unavailable(
+                    "append start storage budget refusal audit failed".into(),
+                )
+            })?;
+            tx.commit().map_err(|_| {
+                AifmStoreError::Unavailable("commit start storage budget refusal failed".into())
+            })?;
+            self.last_audit_seq.store(seq, Ordering::Release);
+            return Err(AifmStoreError::QuotaExceeded);
         }
         let seq = append_audit_event_tx(
             &tx,
@@ -6979,6 +7091,30 @@ impl AifmStore {
         remove_volume: bool,
         now_unix: i64,
     ) -> Result<(PersistentWorkspaceRecordV1, u64), AifmStoreError> {
+        self.kill_persistent_workspace_with_receipt(
+            installation_id,
+            tenant_id,
+            workspace_id,
+            actor_id,
+            reason,
+            remove_volume,
+            remove_volume,
+            now_unix,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn kill_persistent_workspace_with_receipt(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        workspace_id: Uuid,
+        actor_id: &str,
+        reason: &str,
+        remove_volume_requested: bool,
+        volume_removed: bool,
+        now_unix: i64,
+    ) -> Result<(PersistentWorkspaceRecordV1, u64), AifmStoreError> {
         let mut conn = self
             .db
             .lock()
@@ -7049,7 +7185,8 @@ impl AifmStore {
                 "data_workspace_id": record.data_workspace_id,
                 "generation": record.generation,
                 "reason": reason,
-                "remove_volume": remove_volume,
+                "remove_volume": remove_volume_requested,
+                "volume_removed": volume_removed,
                 "checkpoints_purged": checkpoints_purged,
                 "ui_sessions_revoked": revoked_sessions,
             }),
@@ -7129,6 +7266,20 @@ impl AifmStore {
     }
 }
 
+const WORKSPACE_SELECT: &str =
+    "SELECT workspace_id, installation_id, tenant_id, owner_principal_id, owner_display_name,
+       label, state, generation, runtime_kind, image_digest, image_ref,
+       volume_name, workload_name, internal_ui_endpoint, ui_base_path,
+       resources_json, idle_sleep_secs, ttl_secs, c14_relay_config_json,
+       proxy_hmac_key_hex, latest_checkpoint_sha256, latest_checkpoint_bytes,
+       storage_bytes_used, created_at, updated_at, last_active_at, expires_at,
+       killed_at, kill_reason, data_workspace_id, data_workspace_slug
+FROM persistent_workspaces";
+
+fn workspace_read_error(_: rusqlite::Error) -> AifmStoreError {
+    AifmStoreError::Unavailable("read persistent_workspaces failed".into())
+}
+
 fn load_persistent_workspace_conn(
     conn: &Connection,
     installation_id: Uuid,
@@ -7137,67 +7288,64 @@ fn load_persistent_workspace_conn(
 ) -> Result<Option<(PersistentWorkspaceRecordV1, Vec<u8>)>, AifmStoreError> {
     let raw = conn
         .query_row(
-            "SELECT workspace_id, installation_id, tenant_id, owner_principal_id, owner_display_name,
-                    label, state, generation, runtime_kind, image_digest, image_ref,
-                    volume_name, workload_name, internal_ui_endpoint, ui_base_path,
-                    resources_json, idle_sleep_secs, ttl_secs, c14_relay_config_json,
-                    proxy_hmac_key_hex, latest_checkpoint_sha256, latest_checkpoint_bytes,
-                    storage_bytes_used, created_at, updated_at, last_active_at, expires_at,
-                    killed_at, kill_reason, data_workspace_id, data_workspace_slug
-             FROM persistent_workspaces
-             WHERE workspace_id = ?1 AND installation_id = ?2 AND tenant_id = ?3",
+            &format!("{WORKSPACE_SELECT} WHERE workspace_id = ?1 AND installation_id = ?2 AND tenant_id = ?3"),
             params![
                 workspace_id.to_string(),
                 installation_id.to_string(),
                 tenant_id.to_string(),
             ],
-            |row| {
-                Ok((
-                    (
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, i64>(7)?,
-                        row.get::<_, String>(8)?,
-                        row.get::<_, String>(9)?,
-                    ),
-                    (
-                        row.get::<_, String>(10)?,
-                        row.get::<_, String>(11)?,
-                        row.get::<_, String>(12)?,
-                        row.get::<_, Option<String>>(13)?,
-                        row.get::<_, String>(14)?,
-                        row.get::<_, String>(15)?,
-                        row.get::<_, i64>(16)?,
-                        row.get::<_, i64>(17)?,
-                        row.get::<_, String>(18)?,
-                        row.get::<_, String>(19)?,
-                    ),
-                    (
-                        row.get::<_, Option<String>>(20)?,
-                        row.get::<_, Option<i64>>(21)?,
-                        row.get::<_, i64>(22)?,
-                        row.get::<_, i64>(23)?,
-                        row.get::<_, i64>(24)?,
-                        row.get::<_, i64>(25)?,
-                        row.get::<_, i64>(26)?,
-                        row.get::<_, Option<i64>>(27)?,
-                        row.get::<_, Option<String>>(28)?,
-                        row.get::<_, Option<String>>(29)?,
-                        row.get::<_, Option<String>>(30)?,
-                    ),
-                ))
-            },
+            |row| Ok(read_workspace_row(row)),
         )
         .optional()
-        .map_err(|_| AifmStoreError::Unavailable("read persistent_workspaces failed".into()))?;
-    let Some((a, b, c)) = raw else {
-        return Ok(None);
+        .map_err(workspace_read_error)?;
+    raw.transpose()
+}
+
+fn read_workspace_row(
+    row: &rusqlite::Row<'_>,
+) -> Result<(PersistentWorkspaceRecordV1, Vec<u8>), AifmStoreError> {
+    let read = || -> rusqlite::Result<_> {
+        Ok((
+            (
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+            ),
+            (
+                row.get::<_, String>(10)?,
+                row.get::<_, String>(11)?,
+                row.get::<_, String>(12)?,
+                row.get::<_, Option<String>>(13)?,
+                row.get::<_, String>(14)?,
+                row.get::<_, String>(15)?,
+                row.get::<_, i64>(16)?,
+                row.get::<_, i64>(17)?,
+                row.get::<_, String>(18)?,
+                row.get::<_, String>(19)?,
+            ),
+            (
+                row.get::<_, Option<String>>(20)?,
+                row.get::<_, Option<i64>>(21)?,
+                row.get::<_, i64>(22)?,
+                row.get::<_, i64>(23)?,
+                row.get::<_, i64>(24)?,
+                row.get::<_, i64>(25)?,
+                row.get::<_, i64>(26)?,
+                row.get::<_, Option<i64>>(27)?,
+                row.get::<_, Option<String>>(28)?,
+                row.get::<_, Option<String>>(29)?,
+                row.get::<_, Option<String>>(30)?,
+            ),
+        ))
     };
+    let (a, b, c) = read().map_err(workspace_read_error)?;
     let ws_id = Uuid::parse_str(&a.0)
         .map_err(|_| AifmStoreError::Unavailable("corrupt workspace_id in store".into()))?;
     let inst_id = Uuid::parse_str(&a.1)
@@ -7220,7 +7368,7 @@ fn load_persistent_workspace_conn(
         .map(Uuid::parse_str)
         .transpose()
         .map_err(|_| AifmStoreError::Unavailable("corrupt data_workspace_id in store".into()))?;
-    Ok(Some((
+    Ok((
         PersistentWorkspaceRecordV1 {
             schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
             workspace_id: ws_id,
@@ -7255,7 +7403,7 @@ fn load_persistent_workspace_conn(
             data_workspace_slug: c.10,
         },
         proxy_hmac_key,
-    )))
+    ))
 }
 
 #[cfg(unix)]

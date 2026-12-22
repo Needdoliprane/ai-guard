@@ -60,6 +60,7 @@ walkdir = "2"
 zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+rusqlite = { version = "0.41.1", features = ["trace"] }
 tower = { version = "0.5", features = ["util"] }
 
 [[example]]
@@ -74,6 +75,11 @@ required-features = ["mysql-storage"]
 [[test]]
 name = "mysql_audit_store"
 path = "tests/mysql_audit_store.rs"
+required-features = ["mysql-storage"]
+
+[[test]]
+name = "fiab_046_mysql_pagination"
+path = "tests/fiab_046_mysql_pagination.rs"
 required-features = ["mysql-storage"]
 
 [profile.release]

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, Box, Cpu, Layers, Search, Server, ShieldCheck } from "lucide-react";
 import type { HumanApiClient } from "../human-api.ts";
+import { MAX_RESOURCE_PAGES, MAX_WORKER_PAGES, SUPERVISION_PAGE } from "../supervision-store.ts";
 import { HumanSuperseded } from "../human-api.ts";
 import type { HumanBroker, HumanContext, HumanResource, HumanWorker, Principal } from "../human-model.ts";
 import { can } from "../access-model.ts";
@@ -42,6 +43,25 @@ function brokerTone(state: HumanBroker["state"]): BadgeTone {
   return "neutral";
 }
 
+type Page<T> = { items: T[]; next_cursor: string | null };
+type RegistryWindow<T> = Page<T> & { pages: number };
+
+async function readWindow<T>(
+  read: (cursor: string | null) => Promise<Page<T>>,
+  key: (row: T) => string, pages: number, previous?: RegistryWindow<T> | null,
+): Promise<RegistryWindow<T>> {
+  const rows = new Map((previous?.items ?? []).map(row => [key(row), row]));
+  let cursor = previous?.next_cursor ?? null;
+  let loaded = previous?.pages ?? 0;
+  do {
+    const page = await read(cursor);
+    for (const row of page.items) rows.set(key(row), row);
+    loaded++;
+    cursor = page.next_cursor;
+  } while (cursor && loaded < pages);
+  return { items: [...rows.values()], next_cursor: cursor, pages: loaded };
+}
+
 type DetailItem =
   | { kind: "worker"; item: HumanWorker; index: number }
   | { kind: "broker"; item: HumanBroker; index: number }
@@ -68,13 +88,27 @@ export function SupervisionView({
   const defaultTab = canWorkers ? "workers" : canBrokers ? "brokers" : "resources";
   const [tab, setTab] = useState<string>(defaultTab);
   const [search, setSearch] = useState("");
-  const [workers, setWorkers] = useState<HumanWorker[]>([]);
-  const [brokers, setBrokers] = useState<HumanBroker[]>([]);
-  const [resources, setResources] = useState<HumanResource[]>([]);
+  const [pages, setPages] = useState<{
+    workers: RegistryWindow<HumanWorker> | null; resources: RegistryWindow<HumanResource> | null;
+  }>({ workers: null, resources: null });
+  const [brokers, setBrokers] = useState<HumanBroker[] | null>(null);
+  const workers = pages.workers?.items ?? null;
+  const resources = pages.resources?.items ?? null;
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [detail, setDetail] = useState<DetailItem | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const windowRef = useRef(pages);
+  const pending = useRef(false);
+  const [moreStatus, setMoreStatus] = useState<string | true | null>(null);
+  const readWorkers = useCallback((signal: AbortSignal, append = false) => readWindow(
+    cursor => api.workers(cursor, signal, SUPERVISION_PAGE), row => row.worker_id,
+    windowRef.current.workers?.pages ?? 1, append ? windowRef.current.workers : null,
+  ), [api]);
+  const readResources = useCallback((signal: AbortSignal, append = false) => readWindow(
+    cursor => api.resources(cursor, signal, SUPERVISION_PAGE), row => JSON.stringify([row.resource.kind, row.resource.resource_id]),
+    windowRef.current.resources?.pages ?? 1, append ? windowRef.current.resources : null,
+  ), [api]);
 
   useEffect(() => {
     setTab(defaultTab);
@@ -86,45 +120,105 @@ export function SupervisionView({
     abortRef.current = controller;
     setLoading(true);
     setError(null);
+    pending.current = false;
+    setMoreStatus(null);
     const [wRes, bRes, rRes] = await Promise.allSettled([
-      canWorkers ? api.workers(null, controller.signal, 100) : Promise.resolve(null),
+      canWorkers ? readWorkers(controller.signal) : Promise.resolve(null),
       canBrokers ? api.brokers(null, controller.signal, 100) : Promise.resolve(null),
-      canResources ? api.resources(null, controller.signal, 100) : Promise.resolve(null),
+      canResources ? readResources(controller.signal) : Promise.resolve(null),
     ]);
     if (controller.signal.aborted) return;
     let firstErr: string | null = null;
-    if (wRes.status === "fulfilled" && wRes.value) setWorkers(wRes.value.items);
-    else if (wRes.status === "rejected" && !(wRes.reason instanceof HumanSuperseded)) {
-      setWorkers([]);
+    windowRef.current = { workers: wRes.status === "fulfilled" ? wRes.value : null,
+      resources: rRes.status === "fulfilled" ? rRes.value : null };
+    setPages(windowRef.current);
+    if (wRes.status === "rejected" && !(wRes.reason instanceof HumanSuperseded)) {
       setDetail(null);
-      firstErr ??= wRes.reason instanceof Error ? wRes.reason.message : t("unavailable");
+      firstErr ??= (wRes.reason instanceof Error && wRes.reason.message.trim()) || t("unavailable");
     }
     if (bRes.status === "fulfilled" && bRes.value) setBrokers(bRes.value.items);
     else if (bRes.status === "rejected" && !(bRes.reason instanceof HumanSuperseded)) {
-      setBrokers([]);
+      setBrokers(null);
       setDetail(null);
-      firstErr ??= bRes.reason instanceof Error ? bRes.reason.message : t("unavailable");
+      firstErr ??= (bRes.reason instanceof Error && bRes.reason.message.trim()) || t("unavailable");
     }
-    if (rRes.status === "fulfilled" && rRes.value) setResources(rRes.value.items);
-    else if (rRes.status === "rejected" && !(rRes.reason instanceof HumanSuperseded)) {
-      setResources([]);
+    if (rRes.status === "rejected" && !(rRes.reason instanceof HumanSuperseded)) {
       setDetail(null);
-      firstErr ??= rRes.reason instanceof Error ? rRes.reason.message : t("unavailable");
+      firstErr ??= (rRes.reason instanceof Error && rRes.reason.message.trim()) || t("unavailable");
     }
+    // The drawer describes one row of the latest page, even if a refresh moved it.
+    setDetail((current): DetailItem | null => {
+      if (!current) return null;
+      if (current.kind === "worker" && wRes.status === "fulfilled" && wRes.value) {
+        const rows = wRes.value.items;
+        const index = rows.findIndex((item) => item.worker_id === current.item.worker_id);
+        return index < 0 ? null : { kind: "worker", item: rows[index]!, index };
+      }
+      if (current.kind === "broker" && bRes.status === "fulfilled" && bRes.value) {
+        const rows = bRes.value.items;
+        const index = rows.findIndex((item) => item.broker_id === current.item.broker_id);
+        return index < 0 ? null : { kind: "broker", item: rows[index]!, index };
+      }
+      if (current.kind === "resource" && rRes.status === "fulfilled" && rRes.value) {
+        const rows = rRes.value.items;
+        const { kind, resource_id } = current.item.resource;
+        const index = rows.findIndex((item) =>
+          item.resource.kind === kind && item.resource.resource_id === resource_id,
+        );
+        return index < 0 ? null : { kind: "resource", item: rows[index]!, index };
+      }
+      return null;
+    });
     setError(firstErr);
     setLoading(false);
-  }, [api, canBrokers, canResources, canWorkers, t]);
+  }, [api, canBrokers, canResources, canWorkers, readWorkers, readResources, t]);
 
   useEffect(() => {
     void load();
     return () => abortRef.current?.abort();
   }, [load, refreshSignal]);
 
+  function continuation(source: "workers" | "resources", cap: number) {
+    const window = pages[source];
+    if (!window?.next_cursor) return null;
+    if (window.pages >= cap) return <p>{locale === "fr" ? "Limite d’affichage atteinte." : "Display limit reached."}</p>;
+    const more = async () => {
+      const signal = abortRef.current?.signal;
+      if (!signal || signal.aborted || pending.current || window !== windowRef.current[source]) return;
+      pending.current = true;
+      setMoreStatus(true);
+      try {
+        const next = source === "workers"
+          ? { workers: await readWorkers(signal, true) }
+          : { resources: await readResources(signal, true) };
+        if (signal.aborted) return;
+        windowRef.current = { ...windowRef.current, ...next };
+        setPages(windowRef.current);
+        // The merge keeps existing positions, but replaces repeated rows with their latest values.
+        setDetail(current => {
+          if (current?.kind === "worker" && next.workers)
+            return { ...current, item: next.workers.items[current.index]! };
+          if (current?.kind === "resource" && next.resources)
+            return { ...current, item: next.resources.items[current.index]! };
+          return current;
+        });
+        setMoreStatus(null);
+      } catch (reason) {
+        if (!signal.aborted) setMoreStatus(reason instanceof HumanSuperseded ? null :
+          (reason instanceof Error && reason.message.trim()) || t("unavailable"));
+      } finally {
+        if (!signal.aborted) pending.current = false;
+      }
+    };
+    const label = locale === "fr" ? "Charger plus" : "Load more";
+    return <Button data-testid={`supervision-more-${source}`} aria-disabled={moreStatus === true} onClick={more}>{label}</Button>;
+  }
+
   const term = search.trim().toLowerCase();
 
   const filteredWorkers = useMemo(
     () =>
-      workers
+      (workers ?? [])
         .map((item, index) => ({
           item,
           index,
@@ -140,7 +234,7 @@ export function SupervisionView({
 
   const filteredBrokers = useMemo(
     () =>
-      brokers
+      (brokers ?? [])
         .map((item, index) => ({
           item,
           index,
@@ -156,7 +250,7 @@ export function SupervisionView({
 
   const filteredResources = useMemo(
     () =>
-      resources
+      (resources ?? [])
         .map((item, index) => ({
           item,
           index,
@@ -214,6 +308,7 @@ export function SupervisionView({
         </div>
       ) : null}
 
+      {typeof moreStatus === "string" && <p role="alert">{moreStatus}</p>}
       <Tabs.Root value={tab} onValueChange={setTab} className="space-y-4">
         <Tabs.List className="inline-flex flex-wrap gap-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-xs)]">
           {canWorkers ? (
@@ -224,7 +319,7 @@ export function SupervisionView({
             >
               <Cpu className="h-3.5 w-3.5" aria-hidden="true" />
               <span>{t("workers")}</span>
-              <span className="opacity-70 tabular-nums">{workers.length}</span>
+              <span className="opacity-70 tabular-nums">{workers?.length ?? "—"}</span>
             </Tabs.Trigger>
           ) : null}
           {canBrokers ? (
@@ -235,7 +330,7 @@ export function SupervisionView({
             >
               <Server className="h-3.5 w-3.5" aria-hidden="true" />
               <span>{t("brokers")}</span>
-              <span className="opacity-70 tabular-nums">{brokers.length}</span>
+              <span className="opacity-70 tabular-nums">{brokers?.length ?? "—"}</span>
             </Tabs.Trigger>
           ) : null}
           {canResources ? (
@@ -246,7 +341,7 @@ export function SupervisionView({
             >
               <Layers className="h-3.5 w-3.5" aria-hidden="true" />
               <span>{t("resources")}</span>
-              <span className="opacity-70 tabular-nums">{resources.length}</span>
+              <span className="opacity-70 tabular-nums">{resources?.length ?? "—"}</span>
             </Tabs.Trigger>
           ) : null}
         </Tabs.List>
@@ -256,7 +351,9 @@ export function SupervisionView({
         {/* Workers Tab */}
         {!loading && canWorkers ? (
           <Tabs.Content value="workers">
-            {filteredWorkers.length === 0 ? (
+            {workers === null ? (
+              <p>{t("unavailable")}</p>
+            ) : filteredWorkers.length === 0 && pages.workers?.next_cursor ? null : filteredWorkers.length === 0 ? (
               <div className="space-y-4">
                 <EmptyState
                   icon={<Cpu className="h-6 w-6" />}
@@ -356,13 +453,16 @@ export function SupervisionView({
                 </div>
               </Card>
             )}
+            {continuation("workers", MAX_WORKER_PAGES)}
           </Tabs.Content>
         ) : null}
 
         {/* Brokers Tab */}
         {!loading && canBrokers ? (
           <Tabs.Content value="brokers">
-            {filteredBrokers.length === 0 ? (
+            {brokers === null ? (
+              <p>{t("unavailable")}</p>
+            ) : filteredBrokers.length === 0 ? (
               <EmptyState
                 icon={<Server className="h-6 w-6" />}
                 title={t("noBrokersTitle")}
@@ -434,7 +534,9 @@ export function SupervisionView({
         {/* Resources Tab */}
         {!loading && canResources ? (
           <Tabs.Content value="resources">
-            {filteredResources.length === 0 ? (
+            {resources === null ? (
+              <p>{t("unavailable")}</p>
+            ) : filteredResources.length === 0 && pages.resources?.next_cursor ? null : filteredResources.length === 0 ? (
               <EmptyState icon={<Box className="h-6 w-6" />} title={t("noResourcesTitle")} description={t("noResourcesDesc")} />
             ) : (
               <Card className="overflow-hidden">
@@ -478,6 +580,7 @@ export function SupervisionView({
                 </div>
               </Card>
             )}
+            {continuation("resources", MAX_RESOURCE_PAGES)}
           </Tabs.Content>
         ) : null}
       </Tabs.Root>

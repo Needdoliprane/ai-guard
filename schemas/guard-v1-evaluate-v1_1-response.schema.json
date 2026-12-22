@@ -26,7 +26,7 @@
     "decision": { "enum": ["allow", "deny", "require_approval"] },
     "evaluation_id": { "type": "string", "minLength": 1, "maxLength": 512 },
     "policy_version": { "type": "string", "pattern": "^[0-9]+$", "minLength": 1, "maxLength": 512 },
-    "policy_revision": { "type": "integer", "minimum": 1 },
+    "policy_revision": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
     "reason_code": { "type": "string", "maxLength": 512 },
     "reason_message": { "type": "string", "maxLength": 512 },
     "reasons": {

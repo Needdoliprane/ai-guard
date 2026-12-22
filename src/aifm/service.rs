@@ -23,14 +23,14 @@ use crate::{
         persistent_workspaces::{
             CreatePersistentWorkspaceRequestV1, DEFAULT_UI_SESSION_TTL_SECS,
             DEFAULT_UI_TICKET_TTL_SECS, IssueUiTicketRequestV1, KillPersistentWorkspaceRequestV1,
-            MAX_UI_TICKET_TTL_SECS, MIN_UI_TICKET_TTL_SECS, PERSISTENT_WORKSPACE_SCHEMA_V1,
-            PersistentWorkspaceActionRequestV1, PersistentWorkspaceBackend,
-            PersistentWorkspaceCheckpointResponseV1, PersistentWorkspaceDeleteResponseV1,
-            PersistentWorkspaceListResponseV1, PersistentWorkspaceRecordV1,
-            PersistentWorkspaceStateV1, UI_PROXY_PATH_PREFIX, UiProxyAccessError,
-            UiTicketResponseV1, VerifiedUiProxySessionV1, generate_proxy_hmac_key,
-            validate_principal_id, workspace_checkpoint_target, workspace_volume_name,
-            workspace_workload_name,
+            MAX_UI_TICKET_TTL_SECS, MAX_WORKSPACE_SNAPSHOT_BYTES, MIN_UI_TICKET_TTL_SECS,
+            PERSISTENT_WORKSPACE_SCHEMA_V1, PersistentWorkspaceActionRequestV1,
+            PersistentWorkspaceBackend, PersistentWorkspaceCheckpointResponseV1,
+            PersistentWorkspaceDeleteResponseV1, PersistentWorkspaceListResponseV1,
+            PersistentWorkspaceRecordV1, PersistentWorkspaceStateV1, UI_PROXY_PATH_PREFIX,
+            UiProxyAccessError, UiTicketResponseV1, VerifiedUiProxySessionV1,
+            generate_proxy_hmac_key, validate_principal_id, workspace_checkpoint_target,
+            workspace_volume_name, workspace_workload_name,
         },
         store::{
             ActivatePolicyOutcome, AifmStore, AifmStoreError, BeginJobCreateOutcome,
@@ -88,6 +88,11 @@ const K8S_READ_CACHE_TTL_SECONDS: i64 = 2;
 const K8S_READ_CACHE_MAX_ENTRIES: usize = 1024;
 const AUTH_AUDIT_MAX_PER_MINUTE: u32 = 60;
 const MAX_INFLIGHT_PER_CREDENTIAL: usize = 16;
+/// CLD-068 R2: shared `egress_mediator` credential serves multiple QA replicas and tenants;
+/// per-pod and per-tenant fair sub-caps below prevent one noisy Pod from starving sibling pods.
+const MAX_INFLIGHT_EGRESS_MEDIATOR: usize = 64;
+const MAX_INFLIGHT_MEDIATED_CONNECT_PER_POD: usize = 4;
+const MAX_INFLIGHT_MEDIATED_CONNECT_PER_TENANT: usize = 16;
 
 pub trait AifmClock: Send + Sync {
     fn now_unix(&self) -> i64;
@@ -316,6 +321,11 @@ pub enum PersistentWorkspaceBackendConfigV1 {
     Kubernetes {
         namespace: String,
         storage_class_name: String,
+        /// CLD-077: CSI provisioners the operator vouches enforce per-volume capacity.
+        /// Shared-export drivers (`nfs.csi.k8s.io`, etc.) are rejected here; dedicated workspace
+        /// classes instead rely on cluster-admin label `ovtp.io/purpose=ai-guard-workspaces`.
+        #[serde(default)]
+        capacity_enforcing_provisioners: Vec<String>,
         service_account_name: String,
         runtime_class_name: String,
         #[serde(default)]
@@ -356,12 +366,20 @@ impl PersistentWorkspaceBackendConfigV1 {
             Self::Kubernetes {
                 namespace,
                 storage_class_name,
+                capacity_enforcing_provisioners,
                 service_account_name,
                 runtime_class_name,
                 workspace_run_as_user,
                 workspace_run_as_group,
                 ..
             } => {
+                let unbounded = crate::aifm::persistent_workspaces::UNBOUNDED_VOLUME_PROVISIONERS;
+                ensure!(
+                    capacity_enforcing_provisioners
+                        .iter()
+                        .all(|p| !p.trim().is_empty() && !unbounded.contains(&p.as_str())),
+                    "persistent_workspaces kubernetes capacity_enforcing_provisioners must not list shared-export provisioners such as nfs.csi.k8s.io"
+                );
                 ensure!(
                     valid_dns_subdomain(namespace)
                         && !storage_class_name.trim().is_empty()
@@ -394,6 +412,10 @@ pub struct AifmConfigV1 {
     pub allowed_tenant_ids: Vec<Uuid>,
     pub installation_id: Uuid,
     pub state_dir: PathBuf,
+    /// CLD-094: bytes of checkpoint archives `state_dir` may hold, captures in flight included
+    /// (default 256 MiB, at least 64 MiB). Keep it below the size of the state volume.
+    #[serde(default)]
+    pub checkpoint_budget_bytes: Option<u64>,
     pub max_active_missions: u32,
     #[serde(default = "default_freshness_window")]
     pub policy_freshness_window_seconds: u64,
@@ -424,6 +446,10 @@ pub struct AifmConfigV1 {
     /// Optional default non-killed persistent workspace cap per `(tenant_id, data_workspace_id)`.
     #[serde(default)]
     pub max_persistent_workspaces_per_data_workspace: Option<u32>,
+    /// CLD-077: Optional aggregate `storage_gib` cap across non-killed persistent workspaces
+    /// in this installation (default `100` GiB, range `1..=10000`).
+    #[serde(default)]
+    pub max_total_workspace_storage_gib: Option<u32>,
     /// Optional per-`data_workspace_id` quota overrides (each bounded by global tenant caps).
     #[serde(default)]
     pub data_workspace_quotas: std::collections::BTreeMap<Uuid, DataWorkspaceQuotaV1>,
@@ -466,6 +492,12 @@ impl AifmConfigV1 {
             ensure!(
                 (1..=1000).contains(&limit),
                 "max_persistent_workspaces_per_data_workspace must be between 1 and 1000"
+            );
+        }
+        if let Some(limit) = self.max_total_workspace_storage_gib {
+            ensure!(
+                (1..=10_000).contains(&limit),
+                "max_total_workspace_storage_gib must be between 1 and 10000"
             );
         }
         ensure!(
@@ -843,12 +875,17 @@ pub struct AifmService {
     activation_lock: Mutex<()>,
     auth_audit_rate: Mutex<(i64, u32)>,
     credential_inflight: HashMap<String, Arc<Semaphore>>,
+    mediated_connect_pod_inflight: Mutex<HashMap<String, usize>>,
+    mediated_connect_tenant_inflight: Mutex<HashMap<Uuid, usize>>,
     k8s_read_cache: Mutex<HashMap<String, CachedK8sObservation>>,
     warm_pool: std::sync::OnceLock<Arc<WarmPoolManager>>,
     egress_policy: std::sync::OnceLock<AifmServerEgressPolicyV1>,
     ui_proxy_origin: std::sync::OnceLock<String>,
     data_workspace_policy: std::sync::OnceLock<DataWorkspacePolicyConfigV1>,
     state_dir: PathBuf,
+    checkpoint_budget: std::sync::OnceLock<u64>,
+    checkpoint_reserved: Mutex<u64>,
+    max_total_workspace_storage_gib: std::sync::OnceLock<u32>,
     persistent_workspace_backend: std::sync::OnceLock<Arc<dyn PersistentWorkspaceBackend>>,
     workspace_transitions: Mutex<HashMap<Uuid, bool>>,
     workspace_ui_revocations: tokio::sync::broadcast::Sender<(Uuid, u64)>,
@@ -985,6 +1022,9 @@ impl AifmService {
                 .max_persistent_workspaces_per_data_workspace,
             data_workspace_quotas: config.data_workspace_quotas.clone(),
         })?;
+        if let Some(bytes) = config.checkpoint_budget_bytes {
+            service.attach_checkpoint_budget(bytes)?;
+        }
         if let Some(wp_cfg) = config.warm_pool {
             let wp_db = config.state_dir.join("aifm_warm_pool.sqlite");
             let mgr = WarmPoolManager::open_durable(&wp_db, wp_cfg)
@@ -1032,6 +1072,7 @@ impl AifmService {
                 PersistentWorkspaceBackendConfigV1::Kubernetes {
                     namespace,
                     storage_class_name,
+                    capacity_enforcing_provisioners,
                     service_account_name,
                     runtime_class_name,
                     mtls_secret_name,
@@ -1047,6 +1088,7 @@ impl AifmService {
                         mtls_secret_name,
                     )
                     .with_ui_proxy_origin(config.ui_proxy_origin.clone())
+                    .with_capacity_enforcing_provisioners(capacity_enforcing_provisioners)
                     .with_peer_namespaces(peer_gateway_namespace, peer_aifm_namespace)
                     .with_workspace_uid_gid(workspace_run_as_user, workspace_run_as_group),
                 ),
@@ -1055,6 +1097,9 @@ impl AifmService {
         }
         if let Some(origin) = config.ui_proxy_origin {
             service.attach_ui_proxy_origin(origin)?;
+        }
+        if let Some(max_gib) = config.max_total_workspace_storage_gib {
+            service.attach_max_total_workspace_storage_gib(max_gib)?;
         }
         Ok((service, policy_handle, redactor))
     }
@@ -1138,12 +1183,14 @@ impl AifmService {
         )?;
         let redactor = authenticator.extend_redactor(base_redactor);
         let credential_inflight = authenticator
-            .credential_ids()
-            .map(|id| {
-                (
-                    id.to_owned(),
-                    Arc::new(Semaphore::new(MAX_INFLIGHT_PER_CREDENTIAL)),
-                )
+            .credential_roles()
+            .map(|(id, role)| {
+                let limit = if role == AifmMachineRole::EgressMediator {
+                    MAX_INFLIGHT_EGRESS_MEDIATOR
+                } else {
+                    MAX_INFLIGHT_PER_CREDENTIAL
+                };
+                (id.to_owned(), Arc::new(Semaphore::new(limit)))
             })
             .collect();
 
@@ -1283,12 +1330,17 @@ impl AifmService {
             activation_lock: Mutex::new(()),
             auth_audit_rate: Mutex::new((now.saturating_sub(60), 0)),
             credential_inflight,
+            mediated_connect_pod_inflight: Mutex::new(HashMap::new()),
+            mediated_connect_tenant_inflight: Mutex::new(HashMap::new()),
             k8s_read_cache: Mutex::new(HashMap::new()),
             warm_pool: std::sync::OnceLock::new(),
             egress_policy: std::sync::OnceLock::new(),
             ui_proxy_origin: std::sync::OnceLock::new(),
             data_workspace_policy: std::sync::OnceLock::new(),
             state_dir: state_dir.to_path_buf(),
+            checkpoint_budget: std::sync::OnceLock::new(),
+            checkpoint_reserved: Mutex::new(0),
+            max_total_workspace_storage_gib: std::sync::OnceLock::new(),
             persistent_workspace_backend: std::sync::OnceLock::new(),
             workspace_transitions: Mutex::new(HashMap::new()),
             workspace_ui_revocations: tokio::sync::broadcast::channel(256).0,
@@ -1374,6 +1426,24 @@ impl AifmService {
             .is_some_and(|p| p.require_data_workspace)
     }
 
+    /// CLD-077: Attach aggregate persistent-workspace `storage_gib` budget (`1..=10000`).
+    pub fn attach_max_total_workspace_storage_gib(&self, max_gib: u32) -> Result<()> {
+        ensure!(
+            (1..=10_000).contains(&max_gib),
+            "max_total_workspace_storage_gib must be between 1 and 10000"
+        );
+        self.max_total_workspace_storage_gib
+            .set(max_gib)
+            .map_err(|_| anyhow::anyhow!("AIFM max_total_workspace_storage_gib already attached"))
+    }
+
+    pub fn max_total_workspace_storage_gib(&self) -> u32 {
+        self.max_total_workspace_storage_gib
+            .get()
+            .copied()
+            .unwrap_or(AifmStore::DEFAULT_MAX_TOTAL_WORKSPACE_STORAGE_GIB)
+    }
+
     fn verify_data_workspace_scope(
         &self,
         resource_ws: Option<Uuid>,
@@ -1452,6 +1522,17 @@ impl AifmService {
         self.persistent_workspace_backend
             .set(backend)
             .map_err(|_| anyhow::anyhow!("persistent workspace backend is already attached"))
+    }
+
+    /// CLD-094: Cap the checkpoint archives kept in `state_dir`, captures in flight included.
+    pub fn attach_checkpoint_budget(&self, bytes: u64) -> Result<()> {
+        ensure!(
+            bytes >= MAX_WORKSPACE_SNAPSHOT_BYTES,
+            "checkpoint_budget_bytes must hold at least one 64 MiB checkpoint"
+        );
+        self.checkpoint_budget
+            .set(bytes)
+            .map_err(|_| anyhow::anyhow!("AIFM checkpoint budget already attached"))
     }
 
     /// Subscribe to immediate UI proxy session invalidation broadcasts `(workspace_id, generation)`.
@@ -1571,11 +1652,12 @@ impl AifmService {
             data_workspace_slug: req.data_workspace_slug,
         };
         self.store
-            .create_persistent_workspace(
+            .create_persistent_workspace_with_storage_budget(
                 &record,
                 &proxy_hmac_key,
                 &identity.credential_id,
                 dws_quota,
+                self.max_total_workspace_storage_gib(),
                 now,
             )
             .map_err(AifmServiceError::from)
@@ -1715,14 +1797,18 @@ impl AifmService {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
         let backend = self.require_persistent_workspace_backend()?;
-        // CDX-GUARD-003: Durable audit-before-effect intent recorded BEFORE starting runtime.
-        let _ = self.store.record_persistent_workspace_start_intent(
-            self.installation_id,
-            effective_tenant,
-            workspace_id,
-            &identity.credential_id,
-            now,
-        )?;
+        // CDX-GUARD-003 + CLD-077: Durable audit-before-effect intent + aggregate storage_gib
+        // budget check recorded BEFORE starting runtime.
+        let _ = self
+            .store
+            .record_persistent_workspace_start_intent_with_storage_budget(
+                self.installation_id,
+                effective_tenant,
+                workspace_id,
+                &identity.credential_id,
+                self.max_total_workspace_storage_gib(),
+                now,
+            )?;
         // Never leave a launched workload unregistered. A kill that ran meanwhile may have
         // removed the volume this start recreated.
         let destroy_launched = || {
@@ -1875,6 +1961,7 @@ impl AifmService {
         // for a 64 MiB archive plus a 64 MiB SQLite WAL reserve.
         ensure_checkpoint_disk_headroom(&ckpt_dir, MIN_CHECKPOINT_DISK_FREE_BYTES)
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        let _reservation = self.reserve_checkpoint_bytes(&ckpt_dir)?;
         let now = self.clock.now_unix();
         let (checkpoint_id, archive) = workspace_checkpoint_target(workspace_id, now);
         let out_path = ckpt_dir.join(archive);
@@ -1906,6 +1993,28 @@ impl AifmService {
             let _ = std::fs::remove_file(ckpt_dir.join(archive));
         }
         Ok(receipt)
+    }
+
+    /// CLD-094: statvfs reads the node disk under an `emptyDir`, so the archives already in
+    /// `ckpt_dir` plus every capture in flight, counted at its 64 MiB maximum, must fit the budget.
+    fn reserve_checkpoint_bytes(
+        &self,
+        ckpt_dir: &Path,
+    ) -> std::result::Result<CheckpointReservation<'_>, AifmServiceError> {
+        let unavailable = || AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable);
+        let mut reserved = self.checkpoint_reserved.lock().map_err(|_| unavailable())?;
+        let mut used = *reserved;
+        for entry in std::fs::read_dir(ckpt_dir).map_err(|_| unavailable())? {
+            used = used.saturating_add(entry.and_then(|e| e.metadata()).map_or(0, |m| m.len()));
+        }
+        let budget = self.checkpoint_budget.get().copied();
+        if used.saturating_add(MAX_WORKSPACE_SNAPSHOT_BYTES)
+            > budget.unwrap_or(DEFAULT_CHECKPOINT_BUDGET)
+        {
+            return Err(unavailable());
+        }
+        *reserved += MAX_WORKSPACE_SNAPSHOT_BYTES;
+        Ok(CheckpointReservation(&self.checkpoint_reserved))
     }
 
     pub fn issue_persistent_workspace_ui_ticket(
@@ -2192,13 +2301,14 @@ impl AifmService {
                 .map(|backend| backend.kill_workspace(&record, remove_volume)),
         )?;
         // 4. Only AFTER backend confirms workload destruction, persist durable `Killed` state.
-        let (updated, revoked_post) = self.store.kill_persistent_workspace(
+        let (updated, revoked_post) = self.store.kill_persistent_workspace_with_receipt(
             self.installation_id,
             tenant_id,
             workspace_id,
             actor_id,
             reason,
             remove_volume,
+            volume_removed,
             now,
         )?;
         let prefix = format!("ws-{workspace_id}-");
@@ -2210,11 +2320,22 @@ impl AifmService {
         }
         let ui_sessions_revoked = revoked_pre.saturating_add(revoked_post);
         let _ = self.store.sweep_expired_ui_access(now);
+        let volume_erasure_status = Some(
+            if !remove_volume {
+                "not_requested"
+            } else if volume_removed {
+                "deleted"
+            } else {
+                "retained_or_purge_pending"
+            }
+            .to_owned(),
+        );
         Ok(PersistentWorkspaceDeleteResponseV1 {
             schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
             workspace_id,
             state: updated.state,
             volume_removed,
+            volume_erasure_status,
             ui_sessions_revoked,
         })
     }
@@ -5873,6 +5994,13 @@ impl AifmService {
         if pod_uid.is_empty() || pod_uid.len() > 128 || pod_uid.chars().any(char::is_control) {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
         }
+        // CLD-068 R2: Fair per-pod in-flight sub-cap so one noisy Pod cannot exhaust the shared
+        // `egress_mediator` credential pool and starve sibling pods/tenants.
+        let _pod_inflight = MediatedConnectInflightGuard::acquire(
+            &self.mediated_connect_pod_inflight,
+            pod_uid.to_owned(),
+            MAX_INFLIGHT_MEDIATED_CONNECT_PER_POD,
+        )?;
         let policy = self
             .egress_policy
             .get()
@@ -5907,6 +6035,11 @@ impl AifmService {
             }
             found.ok_or_else(|| AifmServiceError::new(AifmErrorCodeV1::Forbidden))?
         };
+        let _tenant_inflight = MediatedConnectInflightGuard::acquire(
+            &self.mediated_connect_tenant_inflight,
+            effective_tenant,
+            MAX_INFLIGHT_MEDIATED_CONNECT_PER_TENANT,
+        )?;
         let tenant_str = effective_tenant.to_string();
         let op_str = binding.operation_id.to_string();
         let attempt_str = binding.attempt_id.to_string();
@@ -6806,6 +6939,62 @@ fn workspace_ui_revoked(ks: &KillSwitchCoordinator, tenant: &str, owner: &str, w
 /// checkpoint capture (64 MiB max archive + 64 MiB safety margin for SQLite WAL).
 const MIN_CHECKPOINT_DISK_FREE_BYTES: u64 = 128 * 1024 * 1024;
 
+/// CLD-094: Default checkpoint budget, half of the 512Mi `emptyDir` that DEV/QA mount on `/data`.
+const DEFAULT_CHECKPOINT_BUDGET: u64 = 256 * 1024 * 1024;
+
+/// CLD-094: Gives back the 64 MiB of a capture once it is recorded, refused or unwound.
+struct CheckpointReservation<'a>(&'a Mutex<u64>);
+
+impl Drop for CheckpointReservation<'_> {
+    fn drop(&mut self) {
+        let mut reserved = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *reserved = reserved.saturating_sub(MAX_WORKSPACE_SNAPSHOT_BYTES);
+    }
+}
+
+/// CLD-068 R2: RAII per-key in-flight counter enforcing fair sub-budgets inside the shared
+/// `egress_mediator` credential pool with automatic removal of idle entries on Drop.
+struct MediatedConnectInflightGuard<'a, K: Eq + std::hash::Hash> {
+    map: &'a Mutex<HashMap<K, usize>>,
+    key: Option<K>,
+}
+
+impl<'a, K: Eq + std::hash::Hash + Clone> MediatedConnectInflightGuard<'a, K> {
+    fn acquire(
+        map: &'a Mutex<HashMap<K, usize>>,
+        key: K,
+        limit: usize,
+    ) -> std::result::Result<Self, AifmServiceError> {
+        let mut guard = map
+            .lock()
+            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        let count = guard.get(&key).copied().unwrap_or(0);
+        if count >= limit {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::TooManyRequests));
+        }
+        guard.insert(key.clone(), count + 1);
+        Ok(Self {
+            map,
+            key: Some(key),
+        })
+    }
+}
+
+impl<K: Eq + std::hash::Hash> Drop for MediatedConnectInflightGuard<'_, K> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = guard.get_mut(&key) {
+                if *count <= 1 {
+                    guard.remove(&key);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 fn available_disk_bytes(path: &Path) -> std::io::Result<u64> {
     use std::ffi::CString;
@@ -6859,6 +7048,155 @@ mod warm_pool_error_mapping_tests {
         assert!(
             ensure_checkpoint_disk_headroom(dir.path(), u64::MAX).is_err(),
             "OPUS-036: checkpoint preflight must fail closed when disk headroom is insufficient"
+        );
+    }
+
+    #[test]
+    fn cld_068_r2_egress_mediator_pool_exceeds_single_pod_burst_limit() {
+        use crate::runtime::kubernetes::MissionResourceProfileV1;
+        use crate::runtime::kubernetes::job::{
+            BackendFuture, DeleteJobOutcome, JobLaunchSpec, KubernetesJobError,
+            MissionRuntimeBackend, ObservedJob, ObservedJobPod,
+        };
+        use crate::runtime::kubernetes::runtime_class::RuntimeClassObservation;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct NoopMissionBackend;
+        impl MissionRuntimeBackend for NoopMissionBackend {
+            fn cluster_id(&self) -> &str {
+                "cld068-r2"
+            }
+            fn namespace(&self) -> &str {
+                "ai-guard"
+            }
+            fn check_sandbox_qualified<'a>(
+                &'a self,
+                _: MissionResourceProfileV1,
+                _: Option<&'a str>,
+                _: Option<&'a str>,
+            ) -> BackendFuture<'a, Option<RuntimeClassObservation>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn create_job<'a>(&'a self, _: &'a JobLaunchSpec) -> BackendFuture<'a, ObservedJob> {
+                Box::pin(async { Err(KubernetesJobError::AlreadyExists) })
+            }
+            fn get_job<'a>(&'a self, _: &'a str) -> BackendFuture<'a, Option<ObservedJob>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn observe_job_pods<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+            ) -> BackendFuture<'a, Vec<ObservedJobPod>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn delete_job_with_uid<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+            ) -> BackendFuture<'a, DeleteJobOutcome> {
+                Box::pin(async { Ok(DeleteJobOutcome::AlreadyAbsent) })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let tok_path = root.join("mediator.tok");
+        std::fs::write(&tok_path, "cld068-r2-mediator-token-0000000000000001").unwrap();
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let inst_id = Uuid::new_v4();
+        let tenant_id = Uuid::new_v4();
+        let policy_bytes = br#"{"allowed_argv":[["/usr/local/bin/unleash-worker"]],"denied_executables":["sh","bash","curl","wget","rm","dd","mkfs","mount","umount","sudo","su","docker","podman","nsenter","unshare","reboot","shutdown"]}"#;
+        let policy: Policy = serde_json::from_slice(policy_bytes).unwrap();
+        let opts = AifmServiceRuntimeOptions {
+            tenant_id,
+            installation_id: inst_id,
+            max_active_missions: 10,
+            policy_freshness_window_seconds: 30,
+            watched_policy_file: None,
+            worker_service_account: "unleash-worker".into(),
+            workload_issuer: "https://kubernetes.default.svc".into(),
+            projected_token_audience: "ai-guard".into(),
+            projected_token_expiration_seconds: 600,
+            gvisor_runtime_class_name: Some("gvisor".into()),
+            gvisor_runtime_class_handler: Some("runsc".into()),
+            worker_mtls_secret_name: None,
+            allowed_images: vec![AifmAllowedImageV1 {
+                image_digest: "sha256:0000000000000000000000000000000000000000000000000000000000000001".into(),
+                image_ref: "registry.k8s.home.arpa/dev/unleash:sha-r2@sha256:0000000000000000000000000000000000000000000000000000000000000001".into(),
+            }],
+        };
+        let cred = AifmMachineCredentialConfig {
+            credential_id: "web-egress-mediator".into(),
+            principal_id: Uuid::new_v4(),
+            tenant_id,
+            installation_id: inst_id,
+            role: AifmMachineRole::EgressMediator,
+            token_file: tok_path,
+            mtls_allowed_identities: vec![],
+        };
+        let (svc, _, _) = AifmService::new_with_allowed_tenants(
+            &state_dir,
+            opts,
+            &[],
+            &[cred],
+            policy,
+            policy_bytes,
+            Arc::new(NoopMissionBackend),
+            Arc::new(SystemClock),
+            &Redactor::new(vec![]),
+        )
+        .unwrap();
+        let mut permits = Vec::new();
+        for i in 0..32 {
+            let permit = svc.try_acquire_credential_slot("web-egress-mediator");
+            assert!(
+                permit.is_some(),
+                "CLD-068 R2: shared EgressMediator credential must allow >16 concurrent slots across 2 QA replicas (starved at slot {i})"
+            );
+            permits.push(permit.unwrap());
+        }
+        // Fair per-pod sub-budget: 1 noisy pod saturates at MAX_INFLIGHT_MEDIATED_CONNECT_PER_POD
+        // (4) with 429, while a victim pod acquires slots cleanly and Drop releases zeroed entries.
+        let mut noisy_guards = Vec::new();
+        for _ in 0..MAX_INFLIGHT_MEDIATED_CONNECT_PER_POD {
+            noisy_guards.push(
+                MediatedConnectInflightGuard::acquire(
+                    &svc.mediated_connect_pod_inflight,
+                    "pod-noisy".to_owned(),
+                    MAX_INFLIGHT_MEDIATED_CONNECT_PER_POD,
+                )
+                .unwrap(),
+            );
+        }
+        let noisy_overflow = MediatedConnectInflightGuard::acquire(
+            &svc.mediated_connect_pod_inflight,
+            "pod-noisy".to_owned(),
+            MAX_INFLIGHT_MEDIATED_CONNECT_PER_POD,
+        );
+        assert_eq!(
+            noisy_overflow.err().map(|e| e.code),
+            Some(AifmErrorCodeV1::TooManyRequests),
+            "CLD-068 R2: 5th concurrent eval from noisy pod must fail with 429"
+        );
+        let victim = MediatedConnectInflightGuard::acquire(
+            &svc.mediated_connect_pod_inflight,
+            "pod-victim".to_owned(),
+            MAX_INFLIGHT_MEDIATED_CONNECT_PER_POD,
+        );
+        assert!(
+            victim.is_ok(),
+            "CLD-068 R2: victim pod must NOT be starved by noisy pod burst"
+        );
+        drop(noisy_guards);
+        drop(victim);
+        assert!(
+            svc.mediated_connect_pod_inflight.lock().unwrap().is_empty(),
+            "CLD-068 R2: released per-pod map entries must be evicted cleanly"
         );
     }
 }

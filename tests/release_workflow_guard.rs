@@ -893,7 +893,7 @@ fn manual_release_notes_limit_counts_utf8_bytes() {
                 ("PATH", "/usr/bin:/bin"),
                 ("LC_ALL", "C.UTF-8"),
                 ("GITHUB_REF", "refs/heads/main"),
-                ("INPUT_VERSION", "0.0.1"),
+                ("INPUT_VERSION", "26.12.20.0"),
                 ("INPUT_TAG", ""),
                 ("INPUT_RELEASE_NAME", ""),
                 ("INPUT_PRERELEASE", "auto"),
@@ -916,7 +916,7 @@ fn manual_release_notes_limit_counts_utf8_bytes() {
                 fs::read_to_string(receipt)
                     .unwrap()
                     .lines()
-                    .any(|line| line == "tag=v0.0.1")
+                    .any(|line| line == "tag=v26.12.20.0")
             );
         } else {
             assert!(String::from_utf8_lossy(&result.stdout).contains("exceeds 8192 bytes"));
@@ -1817,7 +1817,7 @@ fn aud_guard_011_slsa_and_spdx_jq_filters_reject_wrong_revision_and_missing_fiel
 }
 
 const CANONICAL_RENDER_SCRIPT_SHA256: &str =
-    "67e044dfdb9dbcfc044fa7f2b7db946d3a0c1b21b35f69079f99f3306cd16574";
+    "96b8b5dba714dc40cfab509752543c965aa2a341d4931f2e6e61f530eef363bc";
 
 #[test]
 fn ovpt_release_v1_canonical_script_sha256_and_manifest_contract() {
@@ -1945,7 +1945,10 @@ fn ovpt_release_v1_workflow_enforces_github_hosted_sha_pinning_scout_sbom_slsa_a
     for required in [
         "push:\n    tags:\n      - 'v[0-9]+.[0-9]+.[0-9]+*'",
         "dry_run:",
-        "RENDER_SCRIPT_SHA256: 67e044dfdb9dbcfc044fa7f2b7db946d3a0c1b21b35f69079f99f3306cd16574",
+        "RENDER_SCRIPT_SHA256: 96b8b5dba714dc40cfab509752543c965aa2a341d4931f2e6e61f530eef363bc",
+        "COSIGN_VERSION: v3.1.7",
+        "COSIGN_SHA256: 51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe",
+        "is_valid_calver_date",
         "python3 .github/scripts/render_release_notes.py",
         "--manifest .github/release-manifest.json",
         "--fail-on-gate",
@@ -2025,7 +2028,7 @@ fn ovpt_release_v1_workflow_enforces_github_hosted_sha_pinning_scout_sbom_slsa_a
         .expect("verify selection script");
     let scratch = tempfile::tempdir().unwrap();
 
-    // Case A: workflow_dispatch on main with dry_run=true and tag=v1.0.1-rc.0
+    // Case A (FIAB-049): workflow_dispatch on main with dry_run=true and leap-year CalVer RC tag
     let out_dry = scratch.path().join("out-dry.txt");
     let res_dry = Command::new("/bin/bash")
         .arg("-c")
@@ -2036,7 +2039,7 @@ fn ovpt_release_v1_workflow_enforces_github_hosted_sha_pinning_scout_sbom_slsa_a
             ("LC_ALL", "C.UTF-8"),
             ("GITHUB_EVENT_NAME", "workflow_dispatch"),
             ("GITHUB_REF", "refs/heads/main"),
-            ("INPUT_TAG", "v1.0.1-rc.0"),
+            ("INPUT_TAG", "v28.02.29.2-rc.1"),
             ("INPUT_VERSION", ""),
             ("INPUT_RELEASE_NAME", ""),
             ("INPUT_PRERELEASE", "auto"),
@@ -2052,12 +2055,12 @@ fn ovpt_release_v1_workflow_enforces_github_hosted_sha_pinning_scout_sbom_slsa_a
     assert_eq!(
         res_dry.status.code(),
         Some(0),
-        "dry_run selection failed: {}",
+        "leap-year CalVer dry_run selection failed: {}",
         String::from_utf8_lossy(&res_dry.stderr)
     );
     let dry_text = fs::read_to_string(&out_dry).unwrap();
     for expected in [
-        "tag=v1.0.1-rc.0",
+        "tag=v28.02.29.2-rc.1",
         "tag_mode=dry_run",
         "dry_run=true",
         "prerelease=true",
@@ -2068,7 +2071,7 @@ fn ovpt_release_v1_workflow_enforces_github_hosted_sha_pinning_scout_sbom_slsa_a
         );
     }
 
-    // Case B: push on refs/tags/v1.0.1 forces live non-draft non-prerelease release
+    // Case B (FIAB-049): push on refs/tags/v26.12.20.0 forces live non-draft non-prerelease release
     let out_push = scratch.path().join("out-push.txt");
     let res_push = Command::new("/bin/bash")
         .arg("-c")
@@ -2078,7 +2081,7 @@ fn ovpt_release_v1_workflow_enforces_github_hosted_sha_pinning_scout_sbom_slsa_a
             ("PATH", "/usr/bin:/bin"),
             ("LC_ALL", "C.UTF-8"),
             ("GITHUB_EVENT_NAME", "push"),
-            ("GITHUB_REF", "refs/tags/v1.0.1"),
+            ("GITHUB_REF", "refs/tags/v26.12.20.0"),
             ("INPUT_TAG", ""),
             ("INPUT_VERSION", ""),
             ("INPUT_RELEASE_NAME", ""),
@@ -2100,7 +2103,7 @@ fn ovpt_release_v1_workflow_enforces_github_hosted_sha_pinning_scout_sbom_slsa_a
     );
     let push_text = fs::read_to_string(&out_push).unwrap();
     for expected in [
-        "tag=v1.0.1",
+        "tag=v26.12.20.0",
         "tag_mode=existing",
         "dry_run=false",
         "keep_draft=false",
@@ -2198,8 +2201,16 @@ fn ovpt_release_v1_workflow_enforces_github_hosted_sha_pinning_scout_sbom_slsa_a
         );
     }
 
-    // Case D: Reject invalid CalVer tags (4-digit year, invalid month, missing v prefix)
-    for bad_tag in ["v2026.12.20.0", "v26.13.01.0", "26.12.20.0", "v26.12.32.0"] {
+    // Case D (FIAB-049): Reject invalid Gregorian dates, legacy SemVer, and malformed CalVer tags
+    for bad_tag in [
+        "v26.02.29.0",
+        "v1.2.3",
+        "v26.04.31.0",
+        "v2026.12.20.0",
+        "v26.13.01.0",
+        "26.12.20.0",
+        "v26.12.32.0",
+    ] {
         let out_bad = scratch.path().join(format!("out-bad-{bad_tag}.txt"));
         let res_bad = Command::new("/bin/bash")
             .arg("-c")

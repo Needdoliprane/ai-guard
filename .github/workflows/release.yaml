@@ -101,15 +101,30 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          calver_tag_re='^v[0-9]{2}\.(0[1-9]|1[0-2])\.(0[1-9]|[12][0-9]|3[01])\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$'
-          semver_tag_re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$'
-          calver_ver_re='^[0-9]{2}\.(0[1-9]|1[0-2])\.(0[1-9]|[12][0-9]|3[01])\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$'
-          semver_ver_re='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$'
+          # FIAB-049: Strict Gregorian CalVer vYY.MM.DD.FIX[-prerelease] (no legacy semver).
+          calver_tag_re='^v([0-9]{2})\.(0[1-9]|1[0-2])\.(0[1-9]|[12][0-9]|3[01])\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$'
+          calver_ver_re='^([0-9]{2})\.(0[1-9]|1[0-2])\.(0[1-9]|[12][0-9]|3[01])\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$'
+          is_valid_calver_date() {
+            local yy=$((10#$1)) mm=$((10#$2)) dd=$((10#$3))
+            local year=$((2000 + yy))
+            local max_day=31
+            case "$mm" in
+              4|6|9|11) max_day=30 ;;
+              2)
+                if (( (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0) )); then
+                  max_day=29
+                else
+                  max_day=28
+                fi
+                ;;
+            esac
+            (( dd >= 1 && dd <= max_day ))
+          }
           is_valid_tag() {
-            [[ ${#1} -le 64 && ( "$1" =~ $calver_tag_re || "$1" =~ $semver_tag_re ) ]]
+            [[ ${#1} -le 64 && "$1" =~ $calver_tag_re ]] && is_valid_calver_date "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
           }
           is_valid_ver() {
-            [[ ${#1} -le 63 && ( "$1" =~ $calver_ver_re || "$1" =~ $semver_ver_re ) ]]
+            [[ ${#1} -le 63 && "$1" =~ $calver_ver_re ]] && is_valid_calver_date "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
           }
 
           event_name="${GITHUB_EVENT_NAME:-workflow_dispatch}"
@@ -749,7 +764,7 @@ jobs:
       VERIFIED_ASSETS_SHA256: ${{ needs.archive_checks.outputs.assets_sha256 }}
       LICENSE_SHA256: ${{ needs.verify.outputs.license_sha256 }}
       NOTICE_SHA256: ${{ needs.verify.outputs.notice_sha256 }}
-      RENDER_SCRIPT_SHA256: 67e044dfdb9dbcfc044fa7f2b7db946d3a0c1b21b35f69079f99f3306cd16574
+      RENDER_SCRIPT_SHA256: 96b8b5dba714dc40cfab509752543c965aa2a341d4931f2e6e61f530eef363bc
     steps:
       - name: Check out repository with full Git history for ovpt.release.v1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1448,11 +1463,36 @@ jobs:
           elif npm_high_total > 0:
               npm_high_fix = npm_high_total
 
+          # COMP-008: Fail-closed verification that every bundled frontend runtime npm package
+          # carries an Apache-2.0 compatible permissive license (zero GPL/AGPL/LGPL/BSL/UNKNOWN).
+          allowed_npm_tokens = {
+              "MIT", "ISC", "BSD-2-Clause", "BSD-3-Clause", "0BSD",
+              "Apache-2.0", "CC0-1.0", "BlueOak-1.0.0", "Python-2.0",
+          }
+          lock_path = Path("front/package-lock.json")
+          npm_license_violations = []
+          if lock_path.is_file():
+              lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
+              for pkg_path, pkg_meta in sorted(lock_data.get("packages", {}).items()):
+                  if not pkg_path or pkg_meta.get("dev"):
+                      continue
+                  lic = str(pkg_meta.get("license") or "").strip()
+                  tokens = [t.strip("()") for t in lic.replace(" AND ", " ").replace(" OR ", " ").split() if t]
+                  if not tokens or any(tok not in allowed_npm_tokens for tok in tokens):
+                      npm_license_violations.append(f"{pkg_path}:{lic or 'UNKNOWN'}")
+
           critical = cd_adv_err + npm_crit
           high_fixable = npm_high_fix
           high_unfixed = npm_high_unfix
           medium = npm_med
-          gate_ok = cd_rc == 0 and cd_total_err == 0 and critical == 0 and high_fixable == 0 and npm_rc == 0
+          gate_ok = (
+              cd_rc == 0
+              and cd_total_err == 0
+              and critical == 0
+              and high_fixable == 0
+              and npm_rc == 0
+              and len(npm_license_violations) == 0
+          )
 
           report = {
               "critical": critical,
@@ -1473,6 +1513,7 @@ jobs:
                   "high_fixable": npm_high_fix,
                   "high_unfixed": npm_high_unfix,
                   "moderate": npm_med,
+                  "license_violations": npm_license_violations,
               },
           }
           Path(out_path).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -1556,6 +1597,45 @@ jobs:
               xargs -r shasum -a 256 > SHA256SUMS.txt
             shasum -a 256 -c SHA256SUMS.txt
           )
+
+      - name: Install pinned Cosign and verify signing pipeline (COMP-041, offline self-test in dry_run)
+        shell: bash
+        env:
+          COSIGN_VERSION: v3.1.7
+          COSIGN_SHA256: 51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe
+          GHCR_REPO: ${{ steps.oci_meta.outputs.ghcr_repo }}
+          OCI_DIGEST: ${{ steps.oci_resolve.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign_bin="$RUNNER_TEMP/tools/cosign"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 \
+            "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64" \
+            -o "$cosign_bin"
+          printf '%s  %s\n' "$COSIGN_SHA256" "$cosign_bin" | sha256sum -c -
+          chmod 0755 "$cosign_bin"
+          "$cosign_bin" version
+          "$cosign_bin" triangulate "${GHCR_REPO}@${OCI_DIGEST}"
+
+          # Offline ephemeral sign-blob + verify-blob self-test against SHA256SUMS.txt (zero push, zero secret).
+          selftest_dir=$(mktemp -d "$RUNNER_TEMP/cosign-selftest.XXXXXX")
+          chmod 0700 "$selftest_dir"
+          trap 'rm -rf "$selftest_dir"' EXIT
+          printf '{"mediaType":"application/vnd.dev.sigstore.signingconfig.v0.2+json"}\n' > "$selftest_dir/signing-config.json"
+          (
+            cd "$selftest_dir"
+            COSIGN_PASSWORD="" "$cosign_bin" generate-key-pair
+          )
+          COSIGN_PASSWORD="" "$cosign_bin" sign-blob --yes \
+            --key "$selftest_dir/cosign.key" \
+            --signing-config "$selftest_dir/signing-config.json" \
+            --bundle "$selftest_dir/SHA256SUMS.txt.bundle" \
+            "$RUNNER_TEMP/ovpt-assets/SHA256SUMS.txt"
+          "$cosign_bin" verify-blob \
+            --key "$selftest_dir/cosign.pub" \
+            --bundle "$selftest_dir/SHA256SUMS.txt.bundle" \
+            --insecure-ignore-tlog \
+            "$RUNNER_TEMP/ovpt-assets/SHA256SUMS.txt"
+          echo "COMP-041 Cosign ${COSIGN_VERSION} offline sign-blob/verify-blob self-test PASS."
 
       - name: Zero-secret audit across all release outputs, SBOMs, and security reports
         shell: bash
@@ -1719,6 +1799,55 @@ jobs:
               echo "::error::Docker Hub credentials unavailable and ${DOCKERHUB_REPO}:${RELEASE_TAG} (${existing_dh_tag:-missing}) does not match ${RESOLVED_DIGEST}"
               exit 1
             fi
+          fi
+
+      - name: Sign and verify promoted OCI digests via pinned Cosign (COMP-041, live release only)
+        if: needs.verify.outputs.dry_run != 'true'
+        shell: bash
+        env:
+          GHCR_REPO: ${{ steps.oci_meta.outputs.ghcr_repo }}
+          DOCKERHUB_REPO: ${{ steps.oci_meta.outputs.dockerhub_repo }}
+          DOCKERHUB_ENABLED: ${{ steps.oci_meta.outputs.dockerhub_enabled }}
+          RESOLVED_DIGEST: ${{ steps.oci_resolve.outputs.digest }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          cosign_bin="$RUNNER_TEMP/tools/cosign"
+          test -x "$cosign_bin"
+          if [[ ! "$RESOLVED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid OCI digest for Cosign signing: $RESOLVED_DIGEST"
+            exit 1
+          fi
+          refs=("${GHCR_REPO}@${RESOLVED_DIGEST}")
+          if [[ "$DOCKERHUB_ENABLED" == "true" ]]; then
+            refs+=("${DOCKERHUB_REPO}@${RESOLVED_DIGEST}")
+          fi
+          key_dir=$(mktemp -d "$RUNNER_TEMP/cosign-live.XXXXXX")
+          chmod 0700 "$key_dir"
+          trap 'rm -rf "$key_dir"' EXIT
+          if [[ -n "${COSIGN_PRIVATE_KEY:-}" ]]; then
+            umask 077
+            printf '%s\n' "$COSIGN_PRIVATE_KEY" > "$key_dir/cosign.key"
+            unset COSIGN_PRIVATE_KEY
+            printf '{"mediaType":"application/vnd.dev.sigstore.signingconfig.v0.2+json"}\n' > "$key_dir/signing-config.json"
+            "$cosign_bin" public-key --key "$key_dir/cosign.key" > "$key_dir/cosign.pub"
+            for ref in "${refs[@]}"; do
+              "$cosign_bin" sign --yes --key "$key_dir/cosign.key" --signing-config "$key_dir/signing-config.json" \
+                -a "release_tag=${RELEASE_TAG}" "$ref"
+              "$cosign_bin" verify --key "$key_dir/cosign.pub" --insecure-ignore-tlog "$ref"
+              echo "COSIGN_SIGNED_VERIFIED mode=sovereign-key ref=${ref}"
+            done
+          else
+            unset COSIGN_PRIVATE_KEY COSIGN_PASSWORD
+            for ref in "${refs[@]}"; do
+              "$cosign_bin" sign --yes -a "release_tag=${RELEASE_TAG}" "$ref"
+              "$cosign_bin" verify \
+                --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+                --certificate-identity-regexp "^https://github\.com/${GITHUB_REPOSITORY}/\.github/workflows/release\.yaml@" \
+                "$ref"
+              echo "COSIGN_SIGNED_VERIFIED mode=keyless-oidc ref=${ref}"
+            done
           fi
 
       - name: Attest SLSA v1 Build Provenance (live release only)

@@ -42,7 +42,7 @@ export function view(path, name, props, toast = {}) {
     if (spec === "react") return hooks;
     if (spec.endsWith("index.tsx")) return { useI18n: () => labels };
     if (spec.endsWith("Toast.tsx")) return { useToast: () => toast };
-    if (spec.endsWith("RadixPrimitives.tsx")) return { DropdownMenu: {} };
+    if (spec.endsWith("RadixPrimitives.tsx")) return { DropdownMenu: {}, Tabs: {} };
     if (spec.endsWith(".tsx")) return {};
     return require(spec);
   });

@@ -88,6 +88,59 @@ struct MockK8sState {
     exec_stdout: Vec<u8>,
     exec_stderr: Vec<u8>,
     exec_success: bool,
+    storage_classes: HashMap<String, Value>,
+    persistent_volumes: Option<Vec<Value>>,
+    forbid_pv_list: bool,
+    pv_lists_before_reclaim: Option<usize>,
+}
+
+fn homelab_storage_classes() -> HashMap<String, Value> {
+    HashMap::from([
+        (
+            "truenas-nfs-dev".to_owned(),
+            json!({
+                "metadata": {
+                    "name": "truenas-nfs-dev",
+                    "annotations": { "storageclass.kubernetes.io/is-default-class": "true" }
+                },
+                "provisioner": "nfs.csi.k8s.io",
+                "reclaimPolicy": "Delete",
+                "parameters": {
+                    "share": "/mnt/Vault-SDD/k8s/dev/persistent",
+                    "onDelete": "archive",
+                    "subDir": "${pvc.metadata.namespace}-${pvc.metadata.name}-${pv.metadata.name}"
+                }
+            }),
+        ),
+        (
+            "truenas-nfs-dev-workspaces".to_owned(),
+            json!({
+                "metadata": {
+                    "name": "truenas-nfs-dev-workspaces",
+                    "labels": {
+                        "homelab.k8s/env": "dev",
+                        "ovtp.io/purpose": "ai-guard-workspaces",
+                        "ovtp.io/security-control": "cld-077-cld-087"
+                    }
+                },
+                "provisioner": "nfs.csi.k8s.io",
+                "reclaimPolicy": "Delete",
+                "parameters": {
+                    "share": "/mnt/Vault-SDD/k8s/dev/workspaces",
+                    "onDelete": "delete",
+                    "subDir": "${pvc.metadata.namespace}-${pvc.metadata.name}-${pv.metadata.name}"
+                }
+            }),
+        ),
+        (
+            "ai-guard-workspaces-zfs".to_owned(),
+            json!({
+                "metadata": { "name": "ai-guard-workspaces-zfs" },
+                "provisioner": "zfs.csi.openebs.io",
+                "reclaimPolicy": "Delete"
+            }),
+        ),
+    ])
 }
 
 struct MockK8sServer {
@@ -363,7 +416,82 @@ fn dispatch_k8s_rest(
         };
     }
 
+    // StorageClass GET (CLD-077 / CLD-087: null -> 403 RBAC, absent -> 404)
+    if let Some(sc_name) = path.strip_prefix("/apis/storage.k8s.io/v1/storageclasses/")
+        && method == "GET"
+    {
+        return match st.storage_classes.get(sc_name) {
+            Some(Value::Null) => (403, json!({"status":"Failure","code":403})),
+            Some(class) => (200, class.clone()),
+            None => (404, json!({"status":"Failure","code":404})),
+        };
+    }
+
     let ns = st.namespace.as_deref().unwrap_or(K8S_NAMESPACE).to_owned();
+
+    // PersistentVolume GET by exact name (least-privilege V0 RBAC) & LIST (fallback)
+    if let Some(pv_name) = path.strip_prefix("/api/v1/persistentvolumes/")
+        && method == "GET"
+    {
+        let MockK8sState {
+            pvcs,
+            persistent_volumes,
+            pv_lists_before_reclaim,
+            ..
+        } = &mut *st;
+        let Some(volumes) = persistent_volumes else {
+            return (403, json!({"status":"Failure","code":403}));
+        };
+        let released = |pv: &Value| {
+            let claim = &pv["spec"]["claimRef"];
+            claim["namespace"] == ns.as_str()
+                && !claim["name"].as_str().is_some_and(|c| pvcs.contains_key(c))
+        };
+        if volumes
+            .iter()
+            .any(|pv| pv["metadata"]["name"] == pv_name && released(pv))
+        {
+            match pv_lists_before_reclaim {
+                Some(0) => volumes.retain(|pv| pv["metadata"]["name"] != pv_name),
+                Some(left) => *left -= 1,
+                None => {}
+            }
+        }
+        return match volumes.iter().find(|pv| pv["metadata"]["name"] == pv_name) {
+            Some(pv) => (200, pv.clone()),
+            None => (404, json!({"status":"Failure","code":404})),
+        };
+    }
+    if path == "/api/v1/persistentvolumes" && method == "GET" {
+        if st.forbid_pv_list {
+            return (403, json!({"status":"Failure","code":403}));
+        }
+        let MockK8sState {
+            pvcs,
+            persistent_volumes,
+            pv_lists_before_reclaim,
+            ..
+        } = &mut *st;
+        let Some(volumes) = persistent_volumes else {
+            return (403, json!({"status":"Failure","code":403}));
+        };
+        let released = |pv: &Value| {
+            let claim = &pv["spec"]["claimRef"];
+            claim["namespace"] == ns.as_str()
+                && !claim["name"].as_str().is_some_and(|c| pvcs.contains_key(c))
+        };
+        if volumes.iter().any(released) {
+            match pv_lists_before_reclaim {
+                Some(0) => volumes.retain(|pv| !released(pv)),
+                Some(left) => *left -= 1,
+                None => {}
+            }
+        }
+        return (
+            200,
+            json!({"kind":"PersistentVolumeList","items":volumes.clone()}),
+        );
+    }
 
     // NetworkPolicies collection / item
     let np_base = format!("/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies");
@@ -438,8 +566,29 @@ fn dispatch_k8s_rest(
         if st.pvcs.contains_key(&name) {
             return (409, json!({"status":"Failure","code":409}));
         }
-        st.pvcs.insert(name, body.clone());
-        return (201, body);
+        let mut stored = body.clone();
+        let pv_name = format!("pv-{name}");
+        if stored["spec"]["volumeName"].is_null() {
+            stored["spec"]["volumeName"] = json!(pv_name);
+        }
+        if let Some(volumes) = st.persistent_volumes.as_mut() {
+            let pv_n = stored["spec"]["volumeName"].as_str().unwrap_or(&pv_name);
+            if !volumes.iter().any(|v| v["metadata"]["name"] == pv_n) {
+                volumes.push(json!({
+                    "metadata": { "name": pv_n },
+                    "spec": {
+                        "claimRef": { "namespace": ns, "name": name },
+                        "persistentVolumeReclaimPolicy": "Delete",
+                        "csi": {
+                            "driver": "nfs.csi.k8s.io",
+                            "volumeHandle": format!("10.61.0.1#mnt/Vault-SDD/k8s/dev/workspaces#{ns}-{name}-{pv_n}#{pv_n}#delete")
+                        }
+                    }
+                }));
+            }
+        }
+        st.pvcs.insert(name, stored.clone());
+        return (201, stored);
     }
     if let Some(name) = path.strip_prefix(&format!("{pvc_base}/")) {
         if method == "GET" {
@@ -711,6 +860,10 @@ async fn post_persistent_workspaces_returns_503_only_when_unconfigured_and_provi
 
     let mock_state = Arc::new(Mutex::new(MockK8sState {
         runtime_class_handler: Some("runsc".into()),
+        storage_classes: homelab_storage_classes(),
+        persistent_volumes: Some(Vec::new()),
+        forbid_pv_list: true,
+        pv_lists_before_reclaim: Some(0),
         network_policies: vec![json!({
             "metadata": { "name": "ovtp-app-baseline", "namespace": K8S_NAMESPACE },
             "spec": {
@@ -800,7 +953,7 @@ async fn post_persistent_workspaces_returns_503_only_when_unconfigured_and_provi
         Some(json!({
             "kind": "kubernetes",
             "namespace": K8S_NAMESPACE,
-            "storage_class_name": "truenas-nfs-dev",
+            "storage_class_name": "truenas-nfs-dev-workspaces",
             "service_account_name": "ai-guard-unleash-workspace-worker",
             "runtime_class_name": "gvisor",
             "mtls_secret_name": "unleash-worker-mtls"
@@ -932,6 +1085,11 @@ async fn post_persistent_workspaces_returns_503_only_when_unconfigured_and_provi
     .await;
     assert_eq!(st_kill, StatusCode::OK, "killed={killed}");
     assert_eq!(killed["state"], "KILLED");
+    assert_eq!(killed["volume_removed"], true, "killed={killed}");
+    assert_eq!(
+        killed["volume_erasure_status"], "deleted",
+        "killed={killed}"
+    );
     {
         let st = mock_state.lock().unwrap();
         assert!(!st.pods.contains_key(&workload_name));
@@ -1088,6 +1246,7 @@ async fn cld_011_airgap_k8s_start_applies_netpol_without_l4_dns_port_53_or_wildc
     let mock_state = Arc::new(Mutex::new(MockK8sState {
         namespace: Some(AIRGAP_NS.into()),
         runtime_class_handler: Some("runsc".into()),
+        storage_classes: homelab_storage_classes(),
         network_policies: vec![json!({
             "metadata": { "name": "ovtp-airgap-baseline", "namespace": AIRGAP_NS },
             "spec": {
@@ -1127,7 +1286,7 @@ async fn cld_011_airgap_k8s_start_applies_netpol_without_l4_dns_port_53_or_wildc
         Some(json!({
             "kind": "kubernetes",
             "namespace": AIRGAP_NS,
-            "storage_class_name": "truenas-nfs-dev",
+            "storage_class_name": "truenas-nfs-dev-workspaces",
             "service_account_name": "ai-guard-unleash-workspace-worker",
             "runtime_class_name": "gvisor",
             "mtls_secret_name": "unleash-worker-mtls"
@@ -1270,4 +1429,485 @@ async fn cld_011_airgap_k8s_start_applies_netpol_without_l4_dns_port_53_or_wildc
             "CLD-011 wire: applied Airgap NetworkPolicy must not contain `{forbidden}`"
         );
     }
+}
+
+/// CLD-077 RED/GREEN probe: default shared `truenas-nfs-dev` (`is-default-class: true`,
+/// `nfs.csi.k8s.io` subDir on shared `/persistent`) MUST be refused fail-closed (503)
+/// BEFORE any Secret/PVC/NetPol/Pod mutation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cld_077_start_refuses_default_shared_nfs_storage_class_fail_closed() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let mock_state = Arc::new(Mutex::new(MockK8sState {
+        runtime_class_handler: Some("runsc".into()),
+        storage_classes: HashMap::from([(
+            "truenas-nfs-dev".to_owned(),
+            json!({
+                "metadata": {
+                    "name": "truenas-nfs-dev",
+                    "annotations": { "storageclass.kubernetes.io/is-default-class": "true" }
+                },
+                "provisioner": "nfs.csi.k8s.io",
+                "reclaimPolicy": "Delete",
+                "parameters": {
+                    "share": "/mnt/Vault-SDD/k8s/dev/persistent",
+                    "onDelete": "archive",
+                    "subDir": "${pvc.metadata.namespace}-${pvc.metadata.name}-${pv.metadata.name}"
+                }
+            }),
+        )]),
+        pod_ready_after_gets: 1,
+        ..Default::default()
+    }));
+    let server = start_mock_k8s_server(&root, Arc::clone(&mock_state)).await;
+    let installation_id = Uuid::new_v4();
+    let tenant_id = Uuid::new_v4();
+    let policy_bytes = br#"{"allowed_argv":[["/usr/local/bin/aifm-unleash-readiness"]],"denied_executables":["sh","bash","curl","wget","rm","dd","mkfs","mount","umount","sudo","su","docker","podman","nsenter","unshare","reboot","shutdown"]}"#;
+    let policy: Policy = serde_json::from_slice(policy_bytes).unwrap();
+    let cfg = write_aifm_config_file(
+        &root,
+        &server,
+        installation_id,
+        tenant_id,
+        Some(json!({
+            "kind": "kubernetes",
+            "namespace": K8S_NAMESPACE,
+            "storage_class_name": "truenas-nfs-dev",
+            "service_account_name": "ai-guard-unleash-workspace-worker",
+            "runtime_class_name": "gvisor"
+        })),
+    );
+    let (svc, _, _) =
+        AifmService::open_from_config(&cfg, policy, policy_bytes, None, &Redactor::new(vec![]))
+            .unwrap();
+    let app = build_interconnect_app(&root, svc, tenant_id);
+    let base = format!("/api/v1/installations/{installation_id}/persistent-workspaces");
+    let (st_create, created) = send_json(
+        &app,
+        Method::POST,
+        &base,
+        Some(json!({
+            "schema_version": "aifm.persistent-workspace.v1",
+            "owner_principal_id": "alice@asterive",
+            "label": "CLD-077-shared",
+            "runtime_kind": "kubernetes",
+            "image_digest": WORKSPACE_IMAGE_DIGEST,
+            "c14_relay_config": {
+                "relay_url": "https://engine-v1.ovpt-aifm.svc.cluster.local:8447",
+                "model_profile_id": "claude-sonnet-managed",
+                "guardport_url": "https://gateway-mtls.ai-guard.svc.cluster.local:8443",
+                "internal_ui_port": 3000
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_create, StatusCode::CREATED, "created={created}");
+    let ws_id = created["workspace_id"].as_str().unwrap();
+    let (st_start, body) =
+        send_json(&app, Method::POST, &format!("{base}/{ws_id}/start"), None).await;
+    assert_eq!(
+        st_start,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "CLD-077: default shared truenas-nfs-dev must be refused fail-closed; got {body}"
+    );
+    {
+        let st = mock_state.lock().unwrap();
+        assert!(
+            st.pvcs.is_empty(),
+            "CLD-077: no PVC may be created on refusal"
+        );
+        assert!(
+            st.pods.is_empty(),
+            "CLD-077: no Pod may be created on refusal"
+        );
+        assert!(
+            st.secrets.is_empty(),
+            "CLD-077: no Secret may be created on refusal"
+        );
+    }
+
+    // Phase 2: capacity_enforcing_provisioners MUST reject shared-export nfs.csi.k8s.io at config validate().
+    let bad_cfg: PersistentWorkspaceBackendConfigV1 = serde_json::from_value(json!({
+        "kind": "kubernetes",
+        "namespace": K8S_NAMESPACE,
+        "storage_class_name": "truenas-nfs-dev",
+        "capacity_enforcing_provisioners": ["nfs.csi.k8s.io"],
+        "service_account_name": "ai-guard-unleash-workspace-worker",
+        "runtime_class_name": "gvisor"
+    }))
+    .unwrap();
+    assert!(
+        bad_cfg.validate().is_err(),
+        "CLD-077: nfs.csi.k8s.io must be rejected from capacity_enforcing_provisioners"
+    );
+
+    // Phase 3: V0 dedicated StorageClass `truenas-nfs-dev-workspaces` + aggregate storage_gib budget (20 GiB).
+    {
+        let mut st = mock_state.lock().unwrap();
+        st.storage_classes = homelab_storage_classes();
+        st.persistent_volumes = Some(Vec::new());
+        st.forbid_pv_list = true;
+        st.pv_lists_before_reclaim = Some(0);
+    }
+    let dir_v0 = root.join("v0-dedicated");
+    fs::create_dir(&dir_v0).unwrap();
+    fs::set_permissions(&dir_v0, fs::Permissions::from_mode(0o700)).unwrap();
+    let cfg_v0 = write_aifm_config_file(
+        &dir_v0,
+        &server,
+        installation_id,
+        tenant_id,
+        Some(json!({
+            "kind": "kubernetes",
+            "namespace": K8S_NAMESPACE,
+            "storage_class_name": "truenas-nfs-dev-workspaces",
+            "service_account_name": "ai-guard-unleash-workspace-worker",
+            "runtime_class_name": "gvisor"
+        })),
+    );
+    // Inject max_total_workspace_storage_gib = 20 into config JSON
+    let mut cfg_val: Value = serde_json::from_slice(&fs::read(&cfg_v0).unwrap()).unwrap();
+    cfg_val["max_total_workspace_storage_gib"] = json!(20);
+    fs::write(&cfg_v0, serde_json::to_vec_pretty(&cfg_val).unwrap()).unwrap();
+    fs::set_permissions(&cfg_v0, fs::Permissions::from_mode(0o600)).unwrap();
+    let policy2: Policy = serde_json::from_slice(policy_bytes).unwrap();
+    let (svc_v0, _, _) =
+        AifmService::open_from_config(&cfg_v0, policy2, policy_bytes, None, &Redactor::new(vec![]))
+            .unwrap();
+    let app_v0 = build_interconnect_app(&dir_v0, svc_v0, tenant_id);
+    let make_ws = |label: &str, gib: u32| {
+        json!({
+            "schema_version": "aifm.persistent-workspace.v1",
+            "owner_principal_id": "alice@asterive",
+            "label": label,
+            "runtime_kind": "kubernetes",
+            "image_digest": WORKSPACE_IMAGE_DIGEST,
+            "resources": { "storage_gib": gib },
+            "c14_relay_config": {
+                "relay_url": "https://engine-v1.ovpt-aifm.svc.cluster.local:8447",
+                "model_profile_id": "claude-sonnet-managed",
+                "guardport_url": "https://gateway-mtls.ai-guard.svc.cluster.local:8443",
+                "internal_ui_port": 3000
+            }
+        })
+    };
+    let (s1, w1) = send_json(&app_v0, Method::POST, &base, Some(make_ws("ws-1", 10))).await;
+    assert_eq!(s1, StatusCode::CREATED, "w1={w1}");
+    let (s2, w2) = send_json(&app_v0, Method::POST, &base, Some(make_ws("ws-2", 10))).await;
+    assert_eq!(s2, StatusCode::CREATED, "w2={w2}");
+    // 3rd workspace exceeds 20 GiB aggregate budget -> 429 QUOTA_EXCEEDED!
+    let (s3, w3) = send_json(&app_v0, Method::POST, &base, Some(make_ws("ws-3", 5))).await;
+    assert_eq!(
+        s3,
+        StatusCode::TOO_MANY_REQUESTS,
+        "CLD-077: aggregate storage_gib budget must refuse exceeding create; got {w3}"
+    );
+    // Start w1 on dedicated truenas-nfs-dev-workspaces -> 200 OK
+    let w1_id = w1["workspace_id"].as_str().unwrap();
+    let (st_s1, _) = send_json(
+        &app_v0,
+        Method::POST,
+        &format!("{base}/{w1_id}/start"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_s1,
+        StatusCode::OK,
+        "V0 dedicated workspaces class must start"
+    );
+
+    // Plant a legacy PVC for w2 on old truenas-nfs-dev -> start MUST fail closed (503) keeping PVC intact!
+    let w2_id = w2["workspace_id"].as_str().unwrap();
+    let w2_vol = w2["volume_name"].as_str().unwrap().to_owned();
+    mock_state.lock().unwrap().pvcs.insert(
+        w2_vol.clone(),
+        json!({
+            "spec": {
+                "storageClassName": "truenas-nfs-dev",
+                "resources": { "requests": { "storage": "10Gi" } }
+            }
+        }),
+    );
+    let (st_s2, _) = send_json(
+        &app_v0,
+        Method::POST,
+        &format!("{base}/{w2_id}/start"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_s2,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "CLD-077: legacy PVC on truenas-nfs-dev must be refused on start"
+    );
+    assert!(
+        mock_state.lock().unwrap().pvcs.contains_key(&w2_vol),
+        "CLD-077: refused legacy PVC must remain intact"
+    );
+
+    // Kill w1 (remove_volume=true) -> volume_removed=true & frees 10 GiB so ws-3 (10 GiB) succeeds!
+    let (st_k1, k1) = send_json(
+        &app_v0,
+        Method::POST,
+        &format!("{base}/{w1_id}/kill"),
+        Some(json!({"remove_volume": true, "reason": "cld077_budget_release"})),
+    )
+    .await;
+    assert_eq!(st_k1, StatusCode::OK, "k1={k1}");
+    assert_eq!(k1["volume_removed"], true, "k1={k1}");
+    let (s3_after, w3_after) = send_json(
+        &app_v0,
+        Method::POST,
+        &base,
+        Some(make_ws("ws-3-freed", 10)),
+    )
+    .await;
+    assert_eq!(
+        s3_after,
+        StatusCode::CREATED,
+        "CLD-077: killing w1 must release storage_gib budget; got {w3_after}"
+    );
+}
+
+/// CLD-087 RED/GREEN probe: kill(remove_volume=true) on Retain/archive StorageClass MUST
+/// keep the PVC intact and return volume_removed=false (never falsely attest RGPD erasure).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cld_087_kill_never_attests_volume_removed_on_retain_or_archive_storage_class() {
+    const CLAIM: &str = "aig-pw-vol-cld087-red";
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let mock_state = Arc::new(Mutex::new(MockK8sState {
+        pvcs: HashMap::from([(
+            CLAIM.to_owned(),
+            json!({"spec": {"storageClassName": "truenas-nfs-qa", "volumeName": "pv-cld087-qa"}}),
+        )]),
+        storage_classes: HashMap::from([(
+            "truenas-nfs-qa".to_owned(),
+            json!({
+                "provisioner": "nfs.csi.k8s.io",
+                "reclaimPolicy": "Retain",
+                "parameters": {"onDelete": "retain"}
+            }),
+        )]),
+        persistent_volumes: Some(vec![json!({
+            "metadata": {"name": "pv-cld087-qa"},
+            "spec": {
+                "claimRef": {"namespace": K8S_NAMESPACE, "name": CLAIM},
+                "persistentVolumeReclaimPolicy": "Retain",
+                "csi": {"driver": "nfs.csi.k8s.io", "volumeHandle": "10.61.0.1#mnt/k8s#qa#pv-cld087-qa#retain"}
+            }
+        })]),
+        ..Default::default()
+    }));
+    let server = start_mock_k8s_server(&root, Arc::clone(&mock_state)).await;
+    let tok_path = root.join("cld087-red.tok");
+    fs::write(&tok_path, K8S_BEARER_TOKEN).unwrap();
+    fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let authority = KubernetesAuthorityV1::new(
+        Uuid::new_v4(),
+        &server.endpoint,
+        CLUSTER_UID,
+        K8S_NAMESPACE,
+        NAMESPACE_UID,
+        &server.ca_sha256,
+    )
+    .unwrap();
+    let backend = K8sPwBackendAlias::connect(
+        &authority,
+        KubernetesCredentials::bearer(
+            PrivateFile::open(&server.ca_path, 65_536).unwrap(),
+            PrivateFile::open(&tok_path, 8192).unwrap(),
+        ),
+        K8S_NAMESPACE.into(),
+        "truenas-nfs-qa".into(),
+        "ai-guard-unleash-workspace-worker".into(),
+        "gvisor".into(),
+        None,
+    )
+    .unwrap()
+    .with_ready_timeouts(Duration::from_secs(1), Duration::from_millis(20));
+    let record: agentsandbox::aifm::PersistentWorkspaceRecordV1 = serde_json::from_value(json!({
+        "schema_version": "aifm.persistent-workspace.v1",
+        "workspace_id": Uuid::new_v4(),
+        "installation_id": Uuid::new_v4(),
+        "tenant_id": Uuid::new_v4(),
+        "owner_principal_id": "alice@asterive",
+        "owner_display_name": "Alice",
+        "label": "CLD-087-red",
+        "state": "RUNNING",
+        "generation": 2,
+        "runtime_kind": "kubernetes",
+        "image_digest": WORKSPACE_IMAGE_DIGEST,
+        "image_ref": WORKSPACE_IMAGE_REF,
+        "volume_name": CLAIM,
+        "workload_name": "aig-pw-wl-cld087-red",
+        "ui_base_path": "/ui-proxy/workspaces/00000000-0000-4000-8000-000000000087",
+        "resources": {},
+        "idle_sleep_secs": 300,
+        "ttl_secs": 3600,
+        "c14_relay_config": {
+            "relay_url": "https://engine-v1.ovpt-aifm.svc.cluster.local:8447",
+            "model_profile_id": "claude-sonnet-managed",
+            "guardport_url": "https://gateway-mtls.ai-guard.svc.cluster.local:8443",
+            "internal_ui_port": 3000
+        },
+        "storage_bytes_used": 0,
+        "created_at": 1,
+        "updated_at": 1,
+        "last_active_at": 1,
+        "expires_at": 3600
+    }))
+    .unwrap();
+    let removed =
+        agentsandbox::aifm::PersistentWorkspaceBackend::kill_workspace(&backend, &record, true)
+            .expect("kill itself succeeds");
+    assert!(
+        !removed,
+        "CLD-087: Retain StorageClass must report volume_removed=false"
+    );
+    assert!(
+        mock_state.lock().unwrap().pvcs.contains_key(CLAIM),
+        "CLD-087: Retain PVC must remain bound instead of silently unbinding"
+    );
+
+    // Full CLD-087 matrix: StorageClass x PV policy x least-privilege GET PV vs LIST fallback.
+    const NFS_CSI: &str = "nfs.csi.k8s.io";
+    const NFS_SUBDIR: &str = "k8s-sigs.io/nfs-subdir-external-provisioner";
+    let mut classes: HashMap<String, Value> = [
+        (
+            "truenas-nfs-dev",
+            NFS_CSI,
+            "Delete",
+            json!({"onDelete": "archive"}),
+        ),
+        (
+            "truenas-nfs-qa",
+            NFS_CSI,
+            "Retain",
+            json!({"onDelete": "retain"}),
+        ),
+        ("retain", "block.csi.example", "Retain", json!({})),
+        ("nfs-subdir", NFS_SUBDIR, "Delete", json!({})),
+        (
+            "nfs-subdir-archive",
+            NFS_SUBDIR,
+            "Delete",
+            json!({"archiveOnDelete": "true"}),
+        ),
+        ("erasing", NFS_CSI, "Delete", json!({"onDelete": "delete"})),
+        ("zfs-erasing", "zfs.csi.openebs.io", "Delete", json!({})),
+    ]
+    .map(|(name, prov, reclaim, params)| {
+        (
+            name.to_owned(),
+            json!({"provisioner": prov, "reclaimPolicy": reclaim, "parameters": params}),
+        )
+    })
+    .into();
+    classes.insert("unreadable".to_owned(), Value::Null);
+    let make_pv = |name: &str, namespace: &str, (reclaim, on_delete): (&str, &str)| {
+        let handle = format!("10.61.0.1#mnt/k8s#{namespace}-{CLAIM}-{name}#{name}#{on_delete}");
+        json!({
+            "metadata": {"name": name},
+            "spec": {
+                "claimRef": {"namespace": namespace, "name": CLAIM},
+                "persistentVolumeReclaimPolicy": reclaim,
+                "csi": {"driver": NFS_CSI, "volumeHandle": handle},
+            }
+        })
+    };
+    const ERASES: Option<(&str, &str)> = Some(("Delete", ""));
+    const ARCHIVES: Option<(&str, &str)> = Some(("Delete", "Archive"));
+    const RETAINS: Option<(&str, &str)> = Some(("Retain", ""));
+    // (pvc_class, pvc_has_vol_name, our_pv, forbid_list, lists_before_reclaim) -> (volume_removed, pvc_kept)
+    let cases = [
+        (
+            (Some("truenas-nfs-dev"), true, ERASES, true, Some(0)),
+            (false, true),
+        ),
+        (
+            (Some("truenas-nfs-qa"), true, ERASES, true, None),
+            (false, true),
+        ),
+        ((Some("retain"), true, ERASES, true, None), (false, true)),
+        (
+            (Some("nfs-subdir"), true, ERASES, true, Some(0)),
+            (false, true),
+        ),
+        (
+            (Some("nfs-subdir-archive"), true, ERASES, true, Some(0)),
+            (false, true),
+        ),
+        (
+            (Some("unreadable"), true, ERASES, true, Some(0)),
+            (false, true),
+        ),
+        (
+            (Some("missing"), true, ERASES, true, Some(0)),
+            (false, true),
+        ),
+        // Least-privilege V0 RBAC (forbid_list=true, GET /persistentvolumes/{pv_name} succeeds -> 404)
+        (
+            (Some("erasing"), true, ERASES, true, Some(2)),
+            (true, false),
+        ),
+        (
+            (Some("zfs-erasing"), true, ERASES, true, Some(1)),
+            (true, false),
+        ),
+        // PV #Archive & PV Retain MUST keep PVC even when StorageClass says Delete+delete
+        (
+            (Some("erasing"), true, ARCHIVES, true, Some(0)),
+            (false, true),
+        ),
+        ((Some("erasing"), true, RETAINS, true, None), (false, true)),
+        // Unreadable PV (403) keeps PVC intact
+        ((Some("erasing"), true, None, true, Some(0)), (false, true)),
+        // LIST fallback when volumeName absent
+        (
+            (Some("erasing"), false, ERASES, false, Some(2)),
+            (true, false),
+        ),
+        (
+            (Some("erasing"), false, ERASES, true, Some(0)),
+            (false, true),
+        ),
+        // PVC already absent
+        ((None, false, ERASES, false, Some(1)), (true, false)),
+        ((None, false, None, true, Some(0)), (false, false)),
+    ];
+    let mut observed = Vec::new();
+    for ((pvc_class, with_vol, our_pv, forbid_list, lists), _) in cases {
+        *mock_state.lock().unwrap() = MockK8sState {
+            pvcs: pvc_class
+                .map(|c| {
+                    let spec = if with_vol {
+                        json!({"storageClassName": c, "volumeName": "pv-ours-87"})
+                    } else {
+                        json!({"storageClassName": c})
+                    };
+                    (CLAIM.to_owned(), json!({"spec": spec}))
+                })
+                .into_iter()
+                .collect(),
+            storage_classes: classes.clone(),
+            persistent_volumes: our_pv.map(|ours| {
+                vec![
+                    make_pv("pv-other-87", "other", ("Retain", "archive")),
+                    make_pv("pv-ours-87", K8S_NAMESPACE, ours),
+                ]
+            }),
+            forbid_pv_list: forbid_list,
+            pv_lists_before_reclaim: lists,
+            ..Default::default()
+        };
+        let r =
+            agentsandbox::aifm::PersistentWorkspaceBackend::kill_workspace(&backend, &record, true)
+                .expect("kill succeeds");
+        observed.push((r, mock_state.lock().unwrap().pvcs.contains_key(CLAIM)));
+    }
+    assert_eq!(observed, cases.map(|(_, expected)| expected));
 }
