@@ -1020,11 +1020,10 @@ impl PersistentSessionManager {
                 &req.owner_principal_id,
                 now_ms,
             ) {
-                let record_ref = short_sha256_hex(session_id.as_bytes());
                 let safe_err = crate::redaction::Redactor::new(vec![]).text(&audit_err.to_string());
                 crate::observability::gateway_warn_with(
                     &format!(
-                        "persistent_session: failed to record volume_create_failed for session_ref={record_ref}: {safe_err}"
+                        "persistent_session: failed to record volume_create_failed for container={container_name}: {safe_err}"
                     ),
                     Some(&req.tenant_id),
                     None,
@@ -1046,11 +1045,10 @@ impl PersistentSessionManager {
                 &req.owner_principal_id,
                 now_ms,
             ) {
-                let record_ref = short_sha256_hex(session_id.as_bytes());
                 let safe_err = crate::redaction::Redactor::new(vec![]).text(&audit_err.to_string());
                 crate::observability::gateway_warn_with(
                     &format!(
-                        "persistent_session: failed to record container_start_failed for session_ref={record_ref}: {safe_err}"
+                        "persistent_session: failed to record container_start_failed for container={container_name}: {safe_err}"
                     ),
                     Some(&req.tenant_id),
                     None,
