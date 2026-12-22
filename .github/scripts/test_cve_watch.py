@@ -810,5 +810,29 @@ class TestPersistentToolCache(unittest.TestCase):
             self.assertIn("venv", run.call_args_list[0].args[0])
 
 
+class TestRegistryRefParsing(unittest.TestCase):
+    def test_parse_registry_ref_accepts_only_allowlisted_hosts_and_clean_repo_paths(self) -> None:
+        self.assertEqual(cw._parse_registry_ref("docker.io/library/node"), ("docker.io", "library/node"))
+        self.assertEqual(cw._parse_registry_ref("ghcr.io/ovpt-production/ai-guard"), ("ghcr.io", "ovpt-production/ai-guard"))
+        for malicious in [
+            "evil.example/docker.io/library/node",
+            "docker.io@evil.example/library/node",
+            "docker.io/library/../secret",
+            "ghcr.io/org/repo?scope=admin",
+            "ghcr.io/org/repo#frag",
+            "https://ghcr.io/org/repo",
+            "docker.io:443/library/node",
+            "ghcr.io/",
+            "docker.io/%2e%2e/escape",
+        ]:
+            self.assertIsNone(cw._parse_registry_ref(malicious), f"must reject {malicious}")
+
+    def test_resolve_registry_ref_never_calls_http_for_spoofed_host(self) -> None:
+        with mock.patch.object(cw, "http_json") as http_mock:
+            res = cw.resolve_registry_ref("evil.example/docker.io/node", ["24-"], None, None)
+            self.assertEqual(res, "evil.example/docker.io/node")
+            http_mock.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

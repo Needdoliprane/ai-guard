@@ -5,6 +5,46 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{collections::BTreeSet, net::IpAddr, time::Duration};
 
+pub(super) fn is_loopback_origin(origin: &reqwest::Url) -> bool {
+    origin.host_str().is_some_and(|host| {
+        host.trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
+pub(super) fn validate_control_request_url(
+    origin: &reqwest::Url,
+    path: &str,
+) -> ClientResult<reqwest::Url> {
+    let local = is_loopback_origin(origin);
+    if origin.host_str().is_none()
+        || !origin.username().is_empty()
+        || origin.password().is_some()
+        || origin.query().is_some()
+        || origin.fragment().is_some()
+        || !(origin.scheme() == "https" || (origin.scheme() == "http" && local))
+    {
+        return Err(HeldCreateClientError::InvalidConfiguration);
+    }
+    if !path.starts_with('/')
+        || path.len() > 1024
+        || path.contains("..")
+        || path.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'?' | b'#' | b'@' | b'\\')
+        })
+    {
+        return Err(HeldCreateClientError::InvalidRequest);
+    }
+    let mut url = origin.clone();
+    url.set_path(path);
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url)
+}
+
 pub(super) fn prepare(
     scope: HeldCreateClientScope,
     token: PrivateFile,
@@ -26,11 +66,7 @@ pub(super) fn prepare(
     }
     let origin = reqwest::Url::parse(&scope.gateway)
         .map_err(|_| HeldCreateClientError::InvalidConfiguration)?;
-    let local = origin.host_str().is_some_and(|host| {
-        host.trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-    });
+    let local = is_loopback_origin(&origin);
     if origin.host_str().is_none()
         || !origin.username().is_empty()
         || origin.password().is_some()
@@ -198,8 +234,7 @@ impl HeldCreateControlClient {
         body: Option<Vec<u8>>,
     ) -> ClientResult<(StatusCode, T)> {
         self.revalidate_material().await?;
-        let mut url = self.origin.clone();
-        url.set_path(path);
+        let request_url = validate_control_request_url(&self.origin, path)?;
         let mut request = self
             .http
             .request(
@@ -208,7 +243,7 @@ impl HeldCreateControlClient {
                 } else {
                     reqwest::Method::GET
                 },
-                url,
+                request_url,
             )
             .header(header::AUTHORIZATION, self.authorization.clone())
             .header(header::ACCEPT, "application/json")

@@ -13,6 +13,20 @@ function exactPct(held: bigint, max: bigint): { pct: number; level: "normal" | "
   return { pct, level };
 }
 
+function displayedPct(held: bigint, max: bigint, pct: number, locale: "fr" | "en"): string {
+  if (max === 0n) return "—";
+  if (held > max) {
+    // Limit only the arc to its domain. Keep the ratio exact in the text.
+    const tenths = (held * 1000n) / max;
+    if (tenths === 1000n) return "> 100%";
+    const whole = formatGroupedInteger((tenths / 10n).toString(), locale);
+    const decimal = tenths % 10n;
+    return whole + (decimal ? (locale === "fr" ? "," : ".") + decimal : "") + "%";
+  }
+  if (pct === 0 && held > 0n) return locale === "fr" ? "< 0,1%" : "< 0.1%";
+  return pct.toLocaleString(locale === "fr" ? "fr-FR" : "en-US") + "%";
+}
+
 export const QuotaGaugeChart = memo(function QuotaGaugeChart({ quota }: { quota: SummaryQuota }) {
   const { t, locale } = useI18n();
 
@@ -56,18 +70,18 @@ export const QuotaGaugeChart = memo(function QuotaGaugeChart({ quota }: { quota:
                 ? "var(--border-strong)"
                 : "var(--emerald-solid)";
         const barData = [{ name: m.label, value: pct, fill }];
-        const percent = m.max === 0n
-          ? "—"
-          : pct === 0 && m.held > 0n
-            ? (locale === "fr" ? "< 0,1%" : "< 0.1%")
-            : pct.toLocaleString(locale === "fr" ? "fr-FR" : "en-US") + "%";
+        const bytes = locale === "fr" ? "o" : "B";
+        const exact = m.key === "memory"
+          ? `${formatGroupedInteger(quota.held_memory_bytes, locale)} ${bytes} / ${formatGroupedInteger(quota.max_memory_bytes, locale)} ${bytes}`
+          : null;
+        const percent = displayedPct(m.held, m.max, pct, locale);
 
         return (
           <div
             key={m.key}
             className="flex flex-col items-center rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/50 p-3.5 text-center"
           >
-            <div className="relative h-28 w-28" role="img" aria-label={`${m.label}: ${m.heldText} / ${m.maxText} (${percent})`}>
+            <div className="relative h-28 w-28" role="img" aria-label={`${m.label}: ${m.heldText} / ${m.maxText}${exact ? ` · ${exact}` : ""} (${percent})`}>
               <ResponsiveContainer width="100%" height="100%">
                 <RadialBarChart
                   cx="50%"
@@ -107,6 +121,7 @@ export const QuotaGaugeChart = memo(function QuotaGaugeChart({ quota }: { quota:
             <p className="mt-0.5 text-[11px] text-[var(--ink-muted)] tabular-nums">
               {m.heldText} / {m.maxText}
             </p>
+            {exact && <p className="mt-1 break-words text-[11px] tabular-nums text-[var(--ink-secondary)]">{exact}</p>}
           </div>
         );
       })}

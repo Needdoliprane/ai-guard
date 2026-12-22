@@ -9,8 +9,10 @@ test("the Markdown heading names the active search and unspecified decision", as
     provenance: "observed", decision: null, resource: { kind: "project", resource_id: "Target" },
     resource_display_name: "Target",
   } };
+  // FIAB-806: include an out-of-search row to verify the Markdown export excludes it.
+  const outside = { metadata: { ...item.metadata, id: "2", resource_display_name: "Unrelated" } };
   const render = view("views/JournalView", "JournalView", dashboard({
-    recentEvents: async () => ({ items: [item], next_cursor: null }),
+    recentEvents: async () => ({ items: [item, outside], next_cursor: null }),
     journalTrends: async () => ({ buckets: [] }),
   }));
   const control = key => render().find(p => p["data-testid"] === "journal-" + key);
@@ -24,6 +26,9 @@ test("the Markdown heading names the active search and unspecified decision", as
   t.mock.method(URL, "createObjectURL", blob => { file = blob; throw captured; });
   assert.throws(() => control("export-md").onSelect(), e => e === captured);
   const markdown = await file.text();
+  const projects = markdown.split("\n").filter(line => line.startsWith("| ")).slice(2)
+    .map(line => line.split(" | ")[3]);
+  assert.deepEqual(projects, ["Target"], "R3-03 (FIAB-806): export only the rows matching the heading");
   assert.match(markdown, /\*\*Active filters\*\*: .*unspecified · Search: Target$/im);
   assert.match(markdown, /\| Unspecified \|/);
 });

@@ -54,7 +54,7 @@ import { OverviewView } from "./views/OverviewView.tsx";
 import { ApprovalsView } from "./views/ApprovalsView.tsx";
 import { SessionsView } from "./views/SessionsView.tsx";
 import { EgressView } from "./views/EgressView.tsx";
-import { SupervisionView } from "./views/SupervisionView.tsx";
+import { SupervisionView, type AttentionTarget } from "./views/SupervisionView.tsx";
 import { JournalView } from "./views/JournalView.tsx";
 import { UsersView } from "./views/UsersView.tsx";
 import {
@@ -154,8 +154,16 @@ function WorkspaceApp() {
   const [egressAutoDraft, setEgressAutoDraft] = useState<EgressWizardInitialDraft | null>(null);
   const [sessionAutoWizard, setSessionAutoWizard] = useState(false);
   const [usageNavigation, setUsageNavigation] = useState<UsageNavigationState>(INITIAL_USAGE_NAVIGATION);
+  const [attentionTarget, setAttentionTarget] = useState<AttentionTarget | undefined>();
+  useEffect(() => {
+    if (view !== "supervision") setAttentionTarget(undefined);
+  }, [view]);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  const [fleetFilter, setFleetFilter] = useState<{ id: string; term: string } | null>(null);
+  useEffect(() => {
+    setFleetFilter(null);
+  }, [context?.id]);
 
   const navigateView = useCallback((next: ViewId, pushHistory = true) => {
     setViewState(next);
@@ -1121,7 +1129,10 @@ function WorkspaceApp() {
               }
               navigateView("egress");
             }}
-            onNavigate={(v) => navigateView(v as ViewId)}
+            onNavigate={(v, target) => {
+              setAttentionTarget(target);
+              navigateView(v as ViewId);
+            }}
             onAccessDoubt={() => void refreshIdentity()}
             onPendingApprovalsCount={setPendingApprovals}
           />
@@ -1158,6 +1169,10 @@ function WorkspaceApp() {
           />
         ) : view === "supervision" ? (
           <SupervisionView
+            key={context.id}
+            initialSearch={fleetFilter?.id === context.id ? fleetFilter.term : ""}
+            onSearchChange={(term) => setFleetFilter({ id: context.id, term })}
+            initialTarget={attentionTarget}
             api={api}
             context={context}
             principal={identity.principal}

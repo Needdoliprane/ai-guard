@@ -14,7 +14,7 @@ export function view(path, name, props, toast = {}) {
   let i;
   function useState(initial) {
     const key = i++;
-    if (!(key in slots)) slots[key] = initial;
+    if (!(key in slots)) slots[key] = typeof initial === "function" ? initial() : initial;
     return [slots[key], next => { slots[key] = typeof next === "function" ? next(slots[key]) : next; }];
   }
   function useMemo(make, deps) {

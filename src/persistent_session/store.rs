@@ -76,11 +76,22 @@ impl PersistentSessionStore {
         Ok(store)
     }
 
+    /// Deterministic isolated SQLite filename for a single tenant (non-secret public identifier).
+    pub(crate) fn tenant_db_filename(tenant_id: &str) -> String {
+        use hmac::{Hmac, Mac};
+        type HmacSha256 = Hmac<Sha256>;
+        const TENANT_DB_DOMAIN: &[u8] = b"ai-guard.persistent-session.tenant-db.v1";
+        let mut mac = HmacSha256::new_from_slice(TENANT_DB_DOMAIN)
+            .expect("domain key is valid for HMAC-SHA256");
+        mac.update(tenant_id.as_bytes());
+        let tag = mac.finalize().into_bytes();
+        let digest = hex::encode(tag);
+        format!("tenant-{}.sqlite", &digest[..32])
+    }
+
     /// Deterministic isolated SQLite file path for a single tenant.
     pub fn tenant_db_path(&self, tenant_id: &str) -> PathBuf {
-        let digest = hex::encode(Sha256::digest(tenant_id.as_bytes()));
-        self.tenants_dir
-            .join(format!("tenant-{}.sqlite", &digest[..32]))
+        self.tenants_dir.join(Self::tenant_db_filename(tenant_id))
     }
 
     /// Number of currently discovered/initialized per-tenant databases.
@@ -1968,10 +1979,12 @@ mod crash_recovery_tests {
 
         // Even if the WAL sidecars were never created or discarded after a cold SIGKILL,
         // the published tenant-*.sqlite file must open cleanly and retain tenant_meta.tenant_id.
-        let db_path = dir.path().join("tenants").join(format!(
-            "tenant-{}.sqlite",
-            &hex::encode(Sha256::digest(b"tenant-sigkill-proof"))[..32]
-        ));
+        let db_path = dir
+            .path()
+            .join("tenants")
+            .join(PersistentSessionStore::tenant_db_filename(
+                "tenant-sigkill-proof",
+            ));
         assert!(db_path.is_file());
         let reopened = PersistentSessionStore::open(dir.path()).unwrap();
         let revs = reopened

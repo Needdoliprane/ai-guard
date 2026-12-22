@@ -99,13 +99,17 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.verify.outputs.sha }}
+          ref: main
+          fetch-depth: 0
           persist-credentials: false
       - name: Produce and re-verify the release manifest and the CycloneDX SBOM
         shell: bash
         run: |
           set -euo pipefail
           umask 077
+          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$RELEASE_SHA" HEAD
+          git switch --detach "$RELEASE_SHA"
           test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
           export AI_GUARD_VERSION="${RELEASE_TAG#v}"
           cargo fetch --locked
@@ -180,11 +184,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.verify.outputs.sha }}
+          ref: main
+          fetch-depth: 0
           persist-credentials: false
       - name: Build and package native binaries
         shell: bash
         run: |
+          set -euo pipefail
+          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$RELEASE_SHA" HEAD
+          git switch --detach "$RELEASE_SHA"
           test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
           test "$(rustc -vV | sed -n 's/^host: //p')" = "$RUST_TARGET"
           export AI_GUARD_VERSION="${RELEASE_TAG#v}"

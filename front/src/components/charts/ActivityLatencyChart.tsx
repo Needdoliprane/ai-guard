@@ -32,6 +32,7 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
 }) {
   const { t, locale } = useI18n();
   const numTag = locale === "fr" ? "fr-FR" : "en-US";
+  const hasLatency = showLatency && points.some((p) => p.p50Ms != null || p.p95Ms != null);
   const hasIndeterminate = points.some((p) => p.indeterminate);
   const hasUnspecified = points.some((p) => (p.unspecified ?? 0) > 0);
 
@@ -39,7 +40,7 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
     <div className="space-y-3">
       <div className="h-56 w-full" role="img" aria-label={showLatency ? t("activityLatencyTitle") : t("activityOnlyTitle")}>
         <ResponsiveContainer width="100%" height="100%">
-          <ComposedChart data={points} margin={{ top: 8, right: showLatency ? 8 : 4, left: -16, bottom: 0 }}>
+          <ComposedChart data={points} margin={{ top: 8, right: hasLatency ? 8 : 4, left: -16, bottom: 0 }}>
             <CartesianGrid strokeDasharray="3 3" vertical={false} />
             <XAxis
               dataKey="label"
@@ -53,7 +54,7 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
               tickLine={false}
               axisLine={false}
             />
-            {showLatency ? (
+            {hasLatency ? (
               <YAxis
                 yAxisId="ms"
                 orientation="right"
@@ -93,18 +94,21 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
                             <strong>{row.unspecified.toLocaleString(numTag)}</strong>
                           </div>
                         ) : null}
+                        {showLatency && row.p50Ms == null && row.p95Ms == null && row.allow + row.deny + row.review > 0 ? (
+                          <p>{locale === "fr" ? "Durée non mesurée" : "Duration not measured"}</p>
+                        ) : null}
                         {showLatency && (row.p50Ms != null || row.p95Ms != null) ? (
                           <div className="border-t border-[var(--border)] pt-1 mt-1 space-y-0.5">
                             {row.p50Ms != null ? (
                               <div className="flex justify-between gap-4">
                                 <span className="text-[var(--indigo-ink)]">p50</span>
-                                <strong>{row.p50Ms.toFixed(1)} ms</strong>
+                                <strong>{row.p50Ms.toLocaleString(numTag, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} ms</strong>
                               </div>
                             ) : null}
                             {row.p95Ms != null ? (
                               <div className="flex justify-between gap-4">
                                 <span className="text-[var(--ink)]">p95</span>
-                                <strong>{row.p95Ms.toFixed(1)} ms</strong>
+                                <strong>{row.p95Ms.toLocaleString(numTag, { minimumFractionDigits: 1, maximumFractionDigits: 1 })} ms</strong>
                               </div>
                             ) : null}
                           </div>
@@ -121,7 +125,7 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
               <Bar yAxisId="count" dataKey="unspecified" stackId="v" fill="var(--ink-muted)" maxBarSize={24} isAnimationActive={false} />
             ) : null}
             <Bar yAxisId="count" dataKey="deny" stackId="v" fill="var(--rose-solid)" radius={[4, 4, 0, 0]} maxBarSize={24} isAnimationActive={false} />
-            {showLatency ? (
+            {hasLatency ? (
               <>
                 <Line
                   yAxisId="ms"
@@ -163,7 +167,7 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
           <span className="h-2.5 w-2.5 rounded-sm bg-[var(--rose-solid)]" aria-hidden="true" />
           {t("deny")}
         </span>
-        {showLatency ? (
+        {hasLatency ? (
           <>
             <span className="inline-flex items-center gap-1.5">
               <span className="h-0.5 w-3.5 bg-[var(--indigo-solid)]" aria-hidden="true" />
@@ -185,6 +189,43 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
           <span className="text-[var(--amber-ink)]">· {t("partialBucketsNote")}</span>
         ) : null}
       </div>
+
+      {!showLatency && (
+        <details className="text-sm">
+          <summary>{locale === "fr" ? "Consulter les tranches" : "Show time buckets"}</summary>
+          <div className="ag-table-wrap">
+            <table className="ag-table">
+              <caption>{t("activityOnlyTitle")}</caption>
+              <thead>
+                <tr>
+                  <th scope="col">UTC</th>
+                  <th scope="col">{t("allow")}</th>
+                  <th scope="col">{t("review")}</th>
+                  <th scope="col">{t("deny")}</th>
+                  <th scope="col">{t("unspecified")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {points.map((point, index) => (
+                  <tr key={index}>
+                    <th scope="row">{point.rangeLabel}</th>
+                    {point.indeterminate ? (
+                      <td colSpan={4}>{t("indeterminateCoverage")}</td>
+                    ) : (
+                      <>
+                        <td>{point.allow.toLocaleString(numTag)}</td>
+                        <td>{point.review.toLocaleString(numTag)}</td>
+                        <td>{point.deny.toLocaleString(numTag)}</td>
+                        <td>{(point.unspecified ?? 0).toLocaleString(numTag)}</td>
+                      </>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      )}
     </div>
   );
 });

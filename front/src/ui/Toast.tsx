@@ -26,8 +26,17 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([]);
   const [announcement, setAnnouncement] = useState("");
   const nextId = useRef(1);
+  const announcementTimers = useRef(new Set<ReturnType<typeof setTimeout>>());
   const timers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
   const regionRef = useRef<HTMLDivElement | null>(null);
+  const focused = useRef(new Set<number>());
+  const hovered = useRef(new Set<number>());
+
+  useEffect(() => {
+    const visible = new Set(items.map((item) => item.id));
+    for (const id of focused.current) if (!visible.has(id)) focused.current.delete(id);
+    for (const id of hovered.current) if (!visible.has(id)) hovered.current.delete(id);
+  }, [items]);
   const closeBtnRefs = useRef(new Map<number, HTMLButtonElement | null>());
   const priorFocusRef = useRef<HTMLElement | null>(null);
   const { t } = useI18n();
@@ -86,13 +95,23 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     [dismiss],
   );
 
+  const cancelAnnouncements = useCallback(() => {
+    for (const timer of announcementTimers.current) clearTimeout(timer);
+    announcementTimers.current.clear();
+  }, []);
+  useEffect(() => cancelAnnouncements, [cancelAnnouncements]);
+
   const clear = useCallback(() => {
+    cancelAnnouncements();
+    setAnnouncement("");
     for (const timer of timers.current.values()) {
       clearTimeout(timer);
     }
     timers.current.clear();
+    focused.current.clear();
+    hovered.current.clear();
     setItems([]);
-  }, []);
+  }, [cancelAnnouncements]);
 
   const push = useCallback(
     (toast: Omit<ToastItem, "id">) => {
@@ -100,7 +119,11 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       setItems((prev) => [...prev.slice(-3), { ...toast, id }]);
       const spoken = toast.description ? `${toast.title}. ${toast.description}` : toast.title;
       setAnnouncement("");
-      setTimeout(() => setAnnouncement(spoken), 20);
+      const announcementTimer = setTimeout(() => {
+        announcementTimers.current.delete(announcementTimer);
+        setAnnouncement(spoken);
+      }, 20);
+      announcementTimers.current.add(announcementTimer);
       // Announce via ariaNotify when supported (Modern Web Guidance)
       const doc = document as Document & { ariaNotify?: (msg: string) => void };
       if (typeof doc.ariaNotify === "function") {
@@ -164,6 +187,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
             <div
               key={item.id}
               onFocus={(e) => {
+                focused.current.add(item.id);
                 if (e.relatedTarget instanceof HTMLElement && !regionRef.current?.contains(e.relatedTarget)) {
                   priorFocusRef.current = e.relatedTarget;
                 }
@@ -171,13 +195,18 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                 if (timer) clearTimeout(timer);
               }}
               onMouseEnter={() => {
+                hovered.current.add(item.id);
                 const timer = timers.current.get(item.id);
                 if (timer) clearTimeout(timer);
               }}
               onBlur={() => {
+                focused.current.delete(item.id);
+                if (hovered.current.has(item.id)) return;
                 scheduleDismiss(item.id, item.tone === "error" ? 6000 : 3000);
               }}
               onMouseLeave={() => {
+                hovered.current.delete(item.id);
+                if (focused.current.has(item.id)) return;
                 scheduleDismiss(item.id, item.tone === "error" ? 6000 : 3000);
               }}
               className={cn(

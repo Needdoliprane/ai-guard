@@ -6110,7 +6110,8 @@ impl AifmStore {
         }
         record.state = PersistentWorkspaceStateV1::Paused;
         record.internal_ui_endpoint = None;
-        record.updated_at = now_unix;
+        // A checkpoint may have committed while pause was waiting for the backend.
+        record.updated_at = record.updated_at.max(now_unix);
         let ws_str = workspace_id.to_string();
         let revoked_sessions = tx
             .execute(
@@ -6151,7 +6152,7 @@ impl AifmStore {
              WHERE workspace_id = ?3 AND installation_id = ?4 AND tenant_id = ?5",
             params![
                 record.state.as_str(),
-                now_unix,
+                record.updated_at,
                 ws_str,
                 installation_id.to_string(),
                 tenant_id.to_string(),
@@ -6192,6 +6193,31 @@ impl AifmStore {
         if record.state == PersistentWorkspaceStateV1::Killed {
             return Err(AifmStoreError::Conflict(
                 "cannot checkpoint killed persistent workspace".into(),
+            ));
+        }
+        // An older capture can finish after the five newer receipts have committed.
+        // Equal capture times still favor the incoming receipt by sequence.
+        let outside_window: bool = tx
+            .query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM persistent_workspace_checkpoints
+                    WHERE workspace_id = ?1 AND installation_id = ?2 AND tenant_id = ?3
+                      AND created_at > ?4
+                    LIMIT 1 OFFSET ?5
+                )",
+                params![
+                    workspace_id.to_string(),
+                    installation_id.to_string(),
+                    tenant_id.to_string(),
+                    now_unix,
+                    CHECKPOINTS_KEPT_PER_WORKSPACE - 1,
+                ],
+                |row| row.get(0),
+            )
+            .map_err(|_| AifmStoreError::Unavailable("read checkpoint window failed".into()))?;
+        if outside_window {
+            return Err(AifmStoreError::Conflict(
+                "newer captures already fill the checkpoint window".into(),
             ));
         }
         let pruned: Vec<(String, i64)> = tx

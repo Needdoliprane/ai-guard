@@ -20,8 +20,9 @@ test("sanitizeCsvCell et stripBidiControls neutralisent injections tableur et co
   assert.equal(stripBidiControls("ok\u202Eevil\u2066iso\u2069\u200F"), "okeviliso");
 });
 
-test("sanitizeMarkdownCell neutralise pipes, backticks, chevrons HTML, bidi et secrets", () => {
+test("sanitizeMarkdownCell neutralise pipes, backticks, backslashes, chevrons HTML, bidi et secrets", () => {
   assert.equal(sanitizeMarkdownCell("<script>alert(1)</script>|`x`"), "&lt;script&gt;alert(1)&lt;/script&gt;\\|\\`x\\`");
+  assert.equal(sanitizeMarkdownCell("a\\|b\\`c\\d"), "a\\\\\\|b\\\\\\`c\\\\d");
   assert.equal(sanitizeMarkdownCell("token sk-1234567890abcdef"), "token [REDACTED]");
   assert.equal(sanitizeMarkdownCell("reason \u202Espoof\u202C"), "reason spoof");
 });

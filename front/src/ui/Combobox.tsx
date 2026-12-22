@@ -47,9 +47,10 @@ export function Combobox({
   const { locale, t } = useI18n();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [activeIndex, setActiveIndex] = useState(0);
+  const [requestedIndex, setActiveIndex] = useState(0);
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const listboxId = useId();
 
   const selectedOption = useMemo(
@@ -68,12 +69,18 @@ export function Combobox({
   }, [options, query]);
 
   const trimmedQuery = query.trim();
-  const canUseCustom =
-    allowCustom &&
-    trimmedQuery.length > 0 &&
-    !options.some((opt) => opt.value.toLowerCase() === trimmedQuery.toLowerCase());
+  const canUseCustom = useMemo(() => {
+    if (!allowCustom || !trimmedQuery) return false;
+    const candidate = trimmedQuery.toLowerCase();
+    return !options.some((opt) => opt.value.toLowerCase() === candidate);
+  }, [allowCustom, options, trimmedQuery]);
 
   const totalCount = filtered.length + (canUseCustom ? 1 : 0);
+  const lastIndex = Math.max(0, totalCount - 1);
+  const activeIndex = Math.max(0, Math.min(requestedIndex, lastIndex));
+  useEffect(() => {
+    setActiveIndex((previous) => Math.max(0, Math.min(previous, lastIndex)));
+  }, [lastIndex]);
 
   useEffect(() => {
     setActiveIndex(0);
@@ -97,16 +104,21 @@ export function Combobox({
     queueMicrotask(() => inputRef.current?.focus());
   };
 
+  const closeAndRefocus = () => {
+    setOpen(false);
+    triggerRef.current?.focus();
+  };
+
   const commitOption = (opt: ComboboxOption) => {
     onChange(opt.value, opt);
-    setOpen(false);
+    closeAndRefocus();
     setQuery("");
   };
 
   const commitCustom = () => {
     if (!trimmedQuery) return;
     onChange(trimmedQuery);
-    setOpen(false);
+    closeAndRefocus();
     setQuery("");
   };
 
@@ -114,10 +126,17 @@ export function Combobox({
     open && totalCount > 0 ? `${listboxId}-opt-${activeIndex}` : undefined;
 
   return (
-    <div ref={containerRef} className={cn("relative", className)}>
+    <div
+      ref={containerRef}
+      className={cn("relative", className)}
+      onBlur={(event) => {
+        if (open && !event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+      }}
+    >
       <button
         type="button"
         role="combobox"
+        ref={triggerRef}
         aria-expanded={open}
         aria-controls={listboxId}
         aria-haspopup="listbox"
@@ -145,6 +164,12 @@ export function Combobox({
         <div
           className="absolute left-0 right-0 top-full z-40 mt-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-raised)] p-1.5 shadow-[var(--shadow-md)]"
           data-testid={dataTestId ? `${dataTestId}-panel` : undefined}
+          onKeyDown={(event) => {
+            if (event.key !== "Escape" || event.nativeEvent?.isComposing) return;
+            event.preventDefault();
+            event.stopPropagation();
+            closeAndRefocus();
+          }}
         >
           <div className="relative mb-1.5">
             <Search
@@ -157,10 +182,11 @@ export function Combobox({
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => {
+                if (e.nativeEvent?.isComposing) return;
                 if (e.key === "Escape") {
                   e.preventDefault();
                   e.stopPropagation();
-                  setOpen(false);
+                  closeAndRefocus();
                 } else if (e.key === "ArrowDown") {
                   e.preventDefault();
                   setActiveIndex((i) => (totalCount === 0 ? 0 : (i + 1) % totalCount));
@@ -202,7 +228,7 @@ export function Combobox({
                   setQuery("");
                   inputRef.current?.focus();
                 }}
-                aria-label={t("close")}
+                aria-label={t("clearSearch")}
                 className="absolute right-2 top-1/2 -translate-y-1/2 flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
               >
                 <X className="h-3.5 w-3.5" aria-hidden="true" />

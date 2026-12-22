@@ -88,8 +88,18 @@ export function PersistentSessionWizardModal({
   const [created, setCreated] = useState<PersistentSessionRecordV1 | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const openedCatalog = useRef<string | null>(null);
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      openedCatalog.current = null;
+      return;
+    }
+    const catalogKey = JSON.stringify([
+      imageOptions.map((option) => option.value).sort(),
+      providerOptions.map((option) => option.value).sort(),
+    ]);
+    if (openedCatalog.current === catalogKey) return;
+    openedCatalog.current = catalogKey;
     launchingRef.current = false;
     setStep(1);
     setCreated(null);

@@ -592,14 +592,29 @@ fn attention(
         }
     }
     let by_kind = counts(items.iter().map(|item| (item.kind.clone(), 1)));
-    // Newest recorded fact first; facts without an instant last, then by id.
-    items.sort_by(|a, b| {
-        b.at.cmp(&a.at)
+    // Compare instants before truncation, preserving the original timestamp in the report.
+    let mut timed = items
+        .into_iter()
+        .map(|item| {
+            let at = item
+                .at
+                .as_deref()
+                .map(chrono::DateTime::parse_from_rfc3339)
+                .transpose()?;
+            Ok((at, item))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    timed.sort_unstable_by(|(ta, a), (tb, b)| {
+        tb.cmp(ta)
             .then_with(|| a.subject_id.cmp(&b.subject_id))
             .then_with(|| a.kind.cmp(&b.kind))
     });
-    let has_more = items.len() > SUMMARY_MAX_ATTENTION;
-    items.truncate(SUMMARY_MAX_ATTENTION);
+    let has_more = timed.len() > SUMMARY_MAX_ATTENTION;
+    let items = timed
+        .into_iter()
+        .take(SUMMARY_MAX_ATTENTION)
+        .map(|(_, item)| item)
+        .collect();
     Ok(SummarySectionV1::Ready {
         coverage: SummaryCoverageV1::CompleteRegistry,
         data: SummaryAttentionV1 {
@@ -780,3 +795,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "human_summary_time_tests.rs"]
+mod time_tests;

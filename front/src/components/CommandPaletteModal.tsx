@@ -23,7 +23,7 @@ export function CommandPaletteModal({
   actions: PaletteAction[];
 }) {
   const [query, setQuery] = useState("");
-  const [activeIndex, setActiveIndex] = useState(0);
+  const [requestedIndex, setActiveIndex] = useState(0);
   const { t } = useI18n();
 
   useEffect(() => {
@@ -40,6 +40,11 @@ export function CommandPaletteModal({
       `${a.label} ${a.group} ${a.keywords ?? ""}`.toLowerCase().includes(term),
     );
   }, [actions, query]);
+  const lastIndex = Math.max(0, filtered.length - 1);
+  const activeIndex = Math.max(0, Math.min(requestedIndex, lastIndex));
+  useEffect(() => {
+    setActiveIndex((previous) => Math.max(0, Math.min(previous, lastIndex)));
+  }, [lastIndex]);
 
   useEffect(() => {
     setActiveIndex(0);
@@ -68,9 +73,10 @@ export function CommandPaletteModal({
             onChange={(e) => setQuery(e.target.value)}
             data-testid="palette-search-input"
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
               if (e.key === "ArrowDown") {
                 e.preventDefault();
-                setActiveIndex((i) => Math.min(filtered.length - 1, i + 1));
+                setActiveIndex((i) => Math.min(lastIndex, i + 1));
               } else if (e.key === "ArrowUp") {
                 e.preventDefault();
                 setActiveIndex((i) => Math.max(0, i - 1));

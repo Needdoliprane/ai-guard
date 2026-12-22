@@ -407,6 +407,15 @@ fn incomplete_or_unknown_lock_content_is_refused_before_any_output() {
         .find(|line| line.trim_start().starts_with("\"integrity\": \""))
         .expect("SETUP: an integrity line")
         .to_owned();
+    let repository_package = fs::read_to_string(support::repository().join("front/package.json"))
+        .expect("SETUP: front/package.json");
+    let vite_dep = repository_package
+        .lines()
+        .find(|line| line.trim_start().starts_with("\"vite\": \""))
+        .expect("SETUP: a vite dependency line")
+        .trim()
+        .trim_end_matches(',')
+        .to_owned();
     let registry = "source = \"registry+https://github.com/rust-lang/crates.io-index\"";
     let cases: [(&str, &str, String, String, &str); 12] = [
         (
@@ -482,8 +491,8 @@ fn incomplete_or_unknown_lock_content_is_refused_before_any_output() {
         (
             "package.json and lock differ",
             "front/package.json",
-            "\"vite\": \"7.3.7\"".into(),
-            "\"vite\": \"7.3.7\",\n    \"left-pad\": \"1.3.0\"".into(),
+            vite_dep.clone(),
+            format!("{vite_dep},\n    \"left-pad\": \"1.3.0\""),
             "does not match front/package.json",
         ),
         (
