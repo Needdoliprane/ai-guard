@@ -1,6 +1,6 @@
 # Base images are pinned by multi-platform index digest, verified with
-# `docker buildx imagetools inspect` on 2026-12-10 (node 24-trixie-slim,
-# rust 1.99.1-trixie, debian trixie-slim). Update tag and digest together,
+# `docker buildx imagetools inspect` on 2026-12-21 (node 24.24.0-trixie-slim)
+# and 2026-12-10 (rust 1.99.1-trixie). Update tag and digest together,
 # never the digest alone.
 FROM docker.io/library/rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS rust-toolchain
 
@@ -21,9 +21,30 @@ ENV AI_GUARD_VERSION=${AI_GUARD_VERSION} \
     CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO}
 RUN cargo build --release --locked --bin ai-guard-provider --bin ai-guard-relay --bin ai-guard-activity
 
+# npm 11.21.3 bundles tar 7.5.22. Apply the compatible fix for CVE-2026-140242
+# before installing providers and in the runtime. Revisit on the next Node pin.
+FROM docker.io/library/node:24.24.0-trixie-slim@sha256:fc3d17e5f2086c620cceb5410af6a7b1e44e6e3079865fbd991101784c896fe6 AS node-base
+FROM node-base AS npm-tar
+USER node
+WORKDIR /tmp
+RUN npm pack --ignore-scripts --loglevel=error --fetch-retries=1 tar@7.5.24 \
+    && echo 'b68fcec6e0a4e4379538d7238ce0d3eda7a846ae4d20f3e57cf734b4d30bfb02e59dfeaee41709cfded4ba4bf7a53de3ce8ae416151ebf296402206bf99995db  tar-7.5.24.tgz' | sha512sum -c - \
+    && tar -xzf tar-7.5.24.tgz
+
+FROM node-base AS worker-node
+RUN cd /usr/local/lib/node_modules/npm \
+    && test "$(node -p "require('./package.json').dependencies.tar")" = '^7.5.22' \
+    && test "$(node -p "require('./node_modules/tar/package.json').version")" = 7.5.22 \
+    && rm -rf node_modules/tar
+COPY --from=npm-tar --chown=0:0 /tmp/package/ /usr/local/lib/node_modules/npm/node_modules/tar/
+RUN cd /usr/local/lib/node_modules/npm \
+    && test "$(node -p "require('./node_modules/tar/package.json').version")" = 7.5.24 \
+    && node -e "require('tar')" \
+    && npm --version
+
 # Install optional npm provider CLIs in an isolated stage without lifecycle
 # scripts and without any trusted worker helpers or managed hook templates.
-FROM docker.io/library/node:24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7 AS provider-npm
+FROM worker-node AS provider-npm
 ARG CODEX_VERSION=""
 ARG CLAUDE_CODE_VERSION=""
 ARG CLAUDE_ACTIVITY_PROFILE=""
@@ -45,7 +66,7 @@ RUN mkdir -p /opt/ai-guard-providers/bin /opt/ai-guard-providers/lib \
     fi \
     && npm cache clean --force
 
-FROM docker.io/library/node:24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7
+FROM worker-node
 ARG CODEX_VERSION=""
 ARG CLAUDE_CODE_VERSION=""
 # Managed Claude Code hook profile, computed by `agentsandbox build` from
@@ -56,7 +77,8 @@ LABEL ai-guard.image.recipe="images/worker.Dockerfile" \
     ai-guard.provider.codex.requested-version="${CODEX_VERSION}" \
     ai-guard.provider.claude-code.requested-version="${CLAUDE_CODE_VERSION}"
 ARG CVE_BASE_REFRESH=0
-RUN DEBIAN_FRONTEND=noninteractive apt-get update \
+ARG DEBIAN_SEC_EPOCH=20261221-CVE-2026-150246
+RUN DEBIAN_FRONTEND=noninteractive apt-get --error-on=any update \
     && DEBIAN_FRONTEND=noninteractive apt-get upgrade --yes \
     && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends bash git python3 python3-pip python3-venv curl ca-certificates build-essential pkg-config tar coreutils findutils \
     && apt-get clean \
@@ -65,6 +87,15 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get update \
     && groupmod --new-name agent node \
     && mkdir -p /workspace /home/agent \
     && chown 1000:1000 /workspace /home/agent
+# Fail the build if a mirror or a cached base predates the Trixie fixes.
+RUN set -eu; \
+    check_minimum() { \
+      installed="$(dpkg-query -W -f='${Version}' "$1")"; \
+      dpkg --compare-versions "$installed" ge "$2" || { echo "$1: $installed < $2" >&2; exit 1; }; \
+    }; \
+    for pkg in libc6 libc-bin; do check_minimum "$pkg" '2.41-12+deb13u6'; done; \
+    check_minimum libzstd1 '1.5.7+dfsg-1+deb13u1'; \
+    for pkg in passwd login.defs; do check_minimum "$pkg" '1:4.17.5-0+deb13u1'; done
 COPY --from=rust-toolchain /usr/local/cargo/ /usr/local/cargo/
 COPY --from=rust-toolchain /usr/local/rustup/ /usr/local/rustup/
 # Optional providers are staged in `provider-npm` and linked only to their own

@@ -482,8 +482,8 @@ fn incomplete_or_unknown_lock_content_is_refused_before_any_output() {
         (
             "package.json and lock differ",
             "front/package.json",
-            "\"vite\": \"7.3.7\"".into(),
-            "\"vite\": \"7.3.7\",\n    \"left-pad\": \"1.3.0\"".into(),
+            "\"devDependencies\": {".into(),
+            "\"devDependencies\": {\n    \"left-pad\": \"1.3.0\",".into(),
             "does not match front/package.json",
         ),
         (

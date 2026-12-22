@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   rust-check:
-    runs-on: ${{ vars.CI_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       AI_GUARD_BUILD_REVISION: ${{ github.sha }}
@@ -75,7 +75,7 @@ jobs:
     # CDX-GUARD-025: execute SQLite-only (--no-default-features) unit tests in parallel
     # with rust-check so the SQLite-only profile is verified at runtime without extending
     # rust-check's wall-clock duration.
-    runs-on: ${{ vars.CI_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       AI_GUARD_BUILD_REVISION: ${{ github.sha }}
@@ -98,7 +98,7 @@ jobs:
   rust-integration-tests:
     # AUD-GUARD-004: execute 100% of integration test binaries under tests/*.rs on dev/main/PR
     # via deterministic 4-way sharding (no silent allowlist omissions).
-    runs-on: ${{ vars.CI_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RUNS_ON) || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
