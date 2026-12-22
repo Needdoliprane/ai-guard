@@ -17,7 +17,7 @@ patches:
       kind: Deployment
       name: ingress
 images:
-  - name: ghcr.io/needdoliprane/ai-guard-control
+  - name: ghcr.io/ovpt-production/ai-guard-control
     newName: registry.k8s.home.arpa/dev/ai-guard-control
     newTag: sha-524a2b215332
     digest: sha256:a4af40b55461c866bf1243546faf778539a161a231ef10342393fcee89375602

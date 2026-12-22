@@ -11,7 +11,7 @@ Développé en **Rust** (gateway, broker, CLI, serveur dashboard) avec une inter
 ## Démarrer en 3 commandes (5 minutes)
 
 ```sh
-git clone https://github.com/Needdoliprane/ai-guard.git && cd ai-guard
+git clone https://github.com/ovpt-production/ai-guard.git && cd ai-guard
 make doctor       # Vérifie Rust, Node, Docker/Podman, OpenSSL 3 et les ports libres
 make quickstart   # Initialise en 0700, démarre la pile locale + smoke test verify-audit
 make demo         # Action autorisée + SSRF 169.254.169.254 bloqué + chaîne d'audit vérifiée
