@@ -2,7 +2,7 @@
   "schema": "ovpt.release.v1",
   "product_name": "OVPT AI-Guard",
   "slug": "ai-guard",
-  "github_repository": "Needdoliprane/ai-guard",
+  "github_repository": "ovpt-production/ai-guard",
   "visibility": "public",
   "license": "Apache-2.0",
   "profiles": [
@@ -24,8 +24,8 @@
     {
       "service": "ai-guard-control-ghcr",
       "registry": "ghcr",
-      "repository": "needdoliprane/ai-guard-control",
-      "url": "https://github.com/Needdoliprane/ai-guard/pkgs/container/ai-guard-control",
+      "repository": "ovpt-production/ai-guard-control",
+      "url": "https://github.com/ovpt-production/ai-guard/pkgs/container/ai-guard-control",
       "platforms": [
         "linux/amd64"
       ],

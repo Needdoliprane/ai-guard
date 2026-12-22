@@ -24,8 +24,12 @@ OCI_WF_PATH = REPO_ROOT / ".github" / "workflows" / "publish-oci-control.yaml"
 CANONICAL_SCRIPT_SHA256 = (
     "96b8b5dba714dc40cfab509752543c965aa2a341d4931f2e6e61f530eef363bc"
 )
-ALLOWED_GITHUB_RUNNERS = {
-    "ubuntu-24.04",
+EXPECTED_RELEASE_LINUX_RUNNER = (
+    "${{ vars.CI_RELEASE_RUNS_ON && !github.event.pull_request.head.repo.fork "
+    "&& fromJSON(vars.CI_RELEASE_RUNS_ON) || 'ubuntu-24.04' }}"
+)
+ALLOWED_RELEASE_RUNNERS = {
+    EXPECTED_RELEASE_LINUX_RUNNER,
     "ubuntu-22.04",
     "ubuntu-24.04-arm",
     "macos-15",
@@ -72,7 +76,7 @@ class TestOvptReleasePipeline(unittest.TestCase):
         self.assertEqual(data.get("schema"), "ovpt.release.v1")
         self.assertEqual(data.get("product_name"), "OVPT AI-Guard")
         self.assertEqual(data.get("slug"), "ai-guard")
-        self.assertEqual(data.get("github_repository"), "Needdoliprane/ai-guard")
+        self.assertEqual(data.get("github_repository"), "ovpt-production/ai-guard")
         self.assertEqual(data.get("visibility"), "public")
         self.assertEqual(data.get("license"), "Apache-2.0")
         self.assertEqual(
@@ -92,8 +96,8 @@ class TestOvptReleasePipeline(unittest.TestCase):
 
         ghcr = images["ai-guard-control-ghcr"]
         self.assertEqual(ghcr["registry"], "ghcr")
-        self.assertEqual(ghcr["repository"], "needdoliprane/ai-guard-control")
-        self.assertIn("Needdoliprane/ai-guard", ghcr["url"])
+        self.assertEqual(ghcr["repository"], "ovpt-production/ai-guard-control")
+        self.assertIn("ovpt-production/ai-guard", ghcr["url"])
         self.assertEqual(ghcr["platforms"], ["linux/amd64"])
 
         globs = set(data.get("migrations_globs", []))
@@ -221,7 +225,7 @@ class TestOvptReleasePipeline(unittest.TestCase):
                     "--prerelease",
                     "auto",
                     "--ci-run-url",
-                    "https://github.com/Needdoliprane/ai-guard/actions/runs/99999999",
+                    "https://github.com/ovpt-production/ai-guard/actions/runs/99999999",
                     "--repo-dir",
                     str(REPO_ROOT),
                     "--images-digests",
@@ -257,9 +261,9 @@ class TestOvptReleasePipeline(unittest.TestCase):
                 "## 2. Images Conteneur (Registres & Digests Immuables)",
                 "Docker Hub (`dolicorp/ai-guard-control`)",
                 "https://hub.docker.com/r/dolicorp/ai-guard-control",
-                "GHCR (`ghcr.io/needdoliprane/ai-guard-control`)",
+                "GHCR (`ghcr.io/ovpt-production/ai-guard-control`)",
                 f"docker pull dolicorp/ai-guard-control:v26.12.20.0-rc.0@{digest}",
-                f"docker pull ghcr.io/needdoliprane/ai-guard-control:v26.12.20.0-rc.0@{digest}",
+                f"docker pull ghcr.io/ovpt-production/ai-guard-control:v26.12.20.0-rc.0@{digest}",
                 "## 3. Binaires & Installeurs Natifs",
                 "ai-guard-v26.12.20.0-rc.0-x86_64-unknown-linux-gnu.tar.gz",
                 "ai-guard-v26.12.20.0-rc.0-frontend.tar.gz",
@@ -273,14 +277,14 @@ class TestOvptReleasePipeline(unittest.TestCase):
                 "`release-manifest-v26.12.20.0-rc.0.json`",
                 "`SHA256SUMS.txt`",
                 "`actions/attest-build-provenance`",
-                "gh attestation verify SHA256SUMS.txt -R Needdoliprane/ai-guard",
+                "gh attestation verify SHA256SUMS.txt -R ovpt-production/ai-guard",
                 "## 6. Exploitation, Migrations & Airgap",
             ]:
                 self.assertIn(needle, md, f"Missing expected section/item: {needle}")
 
             self.assertEqual(receipt["schema"], "ovpt.release.v1")
             self.assertEqual(receipt["product"], "ai-guard")
-            self.assertEqual(receipt["repository"], "Needdoliprane/ai-guard")
+            self.assertEqual(receipt["repository"], "ovpt-production/ai-guard")
             self.assertEqual(receipt["tag"], "v26.12.20.0-rc.0")
             self.assertTrue(receipt["prerelease"])
             self.assertEqual(receipt["security_gate"], "PASS")
@@ -467,7 +471,8 @@ class TestOvptReleasePipeline(unittest.TestCase):
 
     def test_release_workflow_github_hosted_only_sha_pinned_and_ovpt_v1(self) -> None:
         wf = RELEASE_WF_PATH.read_text(encoding="utf-8")
-        # 1. Zero self-hosted / NAS runners in public release.yaml.
+        # 1. CLD-066 isolation: isolated CI_RELEASE_RUNS_ON pool (anti-fork) with ubuntu-24.04
+        # fallback, ZERO hardcoded self-hosted / NAS and ZERO shared CI_RUNS_ON pool.
         for forbidden in ("self-hosted", "CI_RUNS_ON", "nas-runner", "homelab-runner"):
             self.assertNotIn(
                 forbidden,
@@ -483,8 +488,8 @@ class TestOvptReleasePipeline(unittest.TestCase):
         for runner in runs_on_lines:
             self.assertIn(
                 runner,
-                ALLOWED_GITHUB_RUNNERS,
-                f"Unexpected non-GitHub-hosted runs-on: {runner}",
+                ALLOWED_RELEASE_RUNNERS,
+                f"Unexpected release runs-on: {runner}",
             )
 
         # 2. Every GitHub Action must be pinned to a full 40-hex commit SHA.
@@ -880,7 +885,7 @@ class TestOvptReleasePipeline(unittest.TestCase):
             d1 = "sha256:" + "1" * 64
             d3 = "sha256:" + "3" * 64
             d_bad = "sha256:" + "9" * 64
-            ghcr = "ghcr.io/needdoliprane/ai-guard-control"
+            ghcr = "ghcr.io/ovpt-production/ai-guard-control"
             dh = "docker.io/dolicorp/ai-guard-control"
 
             def run_case(

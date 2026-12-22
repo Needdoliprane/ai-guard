@@ -34,7 +34,7 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: stage-private
-          image: ghcr.io/needdoliprane/ai-guard-control:sha-placeholder
+          image: ghcr.io/ovpt-production/ai-guard-control:sha-placeholder
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh
@@ -72,7 +72,7 @@ spec:
               mountPath: /run/mtls
       containers:
         - name: web-egress-mediator
-          image: ghcr.io/needdoliprane/ai-guard-control:sha-placeholder
+          image: ghcr.io/ovpt-production/ai-guard-control:sha-placeholder
           imagePullPolicy: IfNotPresent
           args:
             - "web-egress-mediator"

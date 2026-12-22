@@ -43,7 +43,7 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: stage-private-inputs
-          image: ghcr.io/needdoliprane/ai-guard-control:sha-placeholder
+          image: ghcr.io/ovpt-production/ai-guard-control:sha-placeholder
           imagePullPolicy: IfNotPresent
           command:
             - "/bin/sh"
@@ -82,7 +82,7 @@ spec:
               mountPath: /run/warm-pool-private
       containers:
         - name: controller
-          image: ghcr.io/needdoliprane/ai-guard-control:sha-placeholder
+          image: ghcr.io/ovpt-production/ai-guard-control:sha-placeholder
           imagePullPolicy: IfNotPresent
           env:
             - name: POD_NAME

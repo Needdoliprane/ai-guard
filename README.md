@@ -11,7 +11,7 @@ Built in **Rust** (gateway, broker, CLI, dashboard server) with an offline-bundl
 ## Start in 3 commands (5 minutes)
 
 ```sh
-git clone https://github.com/Needdoliprane/ai-guard.git && cd ai-guard
+git clone https://github.com/ovpt-production/ai-guard.git && cd ai-guard
 make doctor       # Checks Rust, Node, Docker/Podman, OpenSSL 3, and free ports
 make quickstart   # Initializes 0700 state, starts local stack + verify-audit smoke test
 make demo         # Allowed action + SSRF 169.254.169.254 blocked + cryptographic audit check
@@ -150,4 +150,4 @@ Browse the full [setup manual index](docs/setup/README.md) and [executable scena
 - **Contributing:** Application code outside `front/` is Rust. Read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md). Product changes update English/French docs and examples together.
 - **Security:** Report vulnerabilities privately via GitHub Security Advisories — see [SECURITY.md](SECURITY.md) ([FR](SECURITY.fr.md)).
 - **License:** [Apache-2.0](LICENSE).
-- **Automated CVE-Watch:** [`.github/workflows/cve-watch.yml`](.github/workflows/cve-watch.yml) runs via `CI_RUNS_ON` (local `self-hosted`/`nas` worker, fallback `ubuntu-24.04`) every 6 h (`20 0,6,12,18 * * *` UTC) from [`.github/cve-watch.json`](.github/cve-watch.json). Fork PRs are excluded and never receive secrets (`CVE_BOT_TOKEN`, `DOCKERHUB_*`). [`.github/workflows/cve-auto-tag.yml`](.github/workflows/cve-auto-tag.yml) computes the aligned CalVer `vYY.MM.DD.FIX` candidate and cleans up `sec/cve-watch` without pushing solitary tags.
+- **Automated CVE-Watch:** [`.github/workflows/cve-watch.yml`](.github/workflows/cve-watch.yml) runs via the isolated `CI_RELEASE_RUNS_ON` pool (dedicated `self-hosted`/`nas-release` worker, fallback `ubuntu-24.04`, `CLD-066`) every 6 h (`20 0,6,12,18 * * *` UTC) from [`.github/cve-watch.json`](.github/cve-watch.json). Fork PRs are excluded and never receive secrets (`CVE_BOT_TOKEN`, `DOCKERHUB_*`). [`.github/workflows/cve-auto-tag.yml`](.github/workflows/cve-auto-tag.yml) computes the aligned CalVer `vYY.MM.DD.FIX` candidate and cleans up `sec/cve-watch` without pushing solitary tags.

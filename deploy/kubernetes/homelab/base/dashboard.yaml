@@ -27,7 +27,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: dashboard
-          image: ghcr.io/needdoliprane/ai-guard-control:sha-placeholder
+          image: ghcr.io/ovpt-production/ai-guard-control:sha-placeholder
           imagePullPolicy: IfNotPresent
           args:
             - "dashboard"
