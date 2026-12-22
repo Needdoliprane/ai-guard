@@ -60,18 +60,39 @@ function resolveLocalPassword(username) {
   return username;
 }
 
+const DEFAULT_DEMO_CA_PATH = "/Volumes/personal_folder/ovtp-ops/.state/public/ca.crt";
+
+function resolveExplicitDemoCa() {
+  const certs = [];
+  for (const candidate of [
+    process.env.AI_GUARD_DEMO_CA_CERT,
+    process.env.NODE_EXTRA_CA_CERTS,
+    DEFAULT_DEMO_CA_PATH,
+  ]) {
+    if (candidate && existsSync(candidate)) {
+      const pem = readFileSync(candidate, "utf8").trim();
+      if (pem.includes("BEGIN CERTIFICATE") && !certs.includes(pem)) {
+        certs.push(pem);
+      }
+    }
+  }
+  return certs.length > 0 ? certs.join("\n") : undefined;
+}
+
 function rawRequest(rawUrl, options = {}) {
   return new Promise((resolvePromise, rejectPromise) => {
     const parsed = new URL(rawUrl);
-    const mod = parsed.protocol === "https:" ? https : http;
+    const isHttps = parsed.protocol === "https:";
+    const mod = isHttps ? https : http;
+    const ca = isHttps ? resolveExplicitDemoCa() : undefined;
     const req = mod.request(
       {
         hostname: parsed.hostname,
-        port: parsed.port || (parsed.protocol === "https:" ? 443 : 80),
+        port: parsed.port || (isHttps ? 443 : 80),
         path: `${parsed.pathname}${parsed.search}`,
         method: options.method || "GET",
         headers: options.headers || {},
-        ...(parsed.protocol === "https:" ? { rejectUnauthorized: false } : {}),
+        ...(isHttps ? { rejectUnauthorized: true, ...(ca ? { ca } : {}) } : {}),
       },
       (res) => {
         const chunks = [];

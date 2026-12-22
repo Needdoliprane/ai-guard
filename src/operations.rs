@@ -683,7 +683,8 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
                         report.transport,
                     );
                     if let Some(model) = &report.model {
-                        println!("Model {model}");
+                        let safe_model = crate::redaction::Redactor::new(vec![]).text(model);
+                        println!("Model {safe_model}");
                     }
                     println!(
                         "Provenance client={} auth_mode={} profile={} model={}",
@@ -915,8 +916,9 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
             wait_for_operator_access(&gateway, &dashboard, local.credential()?, namespace, Duration::from_secs(45))
                 .await.with_context(|| format!(
                     "stack {stack_name} was started, but named operator access was not confirmed within 45 seconds; inspect the {} compose logs", runtime.kind))?;
+            let safe_stack = crate::redaction::Redactor::new(vec![]).text(&stack_name);
             println!(
-                "Stack: {stack_name}\nGateway: {gateway}\nDashboard: {dashboard}\nLocal human credential file: {}",
+                "Stack: {safe_stack}\nGateway: {gateway}\nDashboard: {dashboard}\nLocal human credential file: {}",
                 local.credential_path().display()
             );
         }
@@ -952,8 +954,9 @@ pub async fn execute(command: OperatorCommand) -> Result<()> {
             )
             .await?;
             println!("{}", String::from_utf8_lossy(&output.bytes));
+            let safe_stack = crate::redaction::Redactor::new(vec![]).text(&stack_name);
             println!(
-                "Control-plane stack {stack_name} stopped. Audit and session volumes retained."
+                "Control-plane stack {safe_stack} stopped. Audit and session volumes retained."
             );
         }
         OperatorCommand::Run(command) => command.execute().await?,

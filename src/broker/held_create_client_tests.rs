@@ -536,7 +536,7 @@ impl Fixture {
     }
 
     pub(crate) fn client(&self, url: &str) -> HeldCreateControlClient {
-        self.client_with_known_secrets(url, Vec::new())
+        self.client_with_redacted_values(url, Vec::new())
     }
 
     fn client_with_ca(&self, url: &str, ca_path: &Path) -> HeldCreateControlClient {
@@ -546,7 +546,7 @@ impl Fixture {
             .expect("construct client with explicitly retained private CA and bearer files")
     }
 
-    fn client_with_known_secrets(
+    fn client_with_redacted_values(
         &self,
         url: &str,
         additional: Vec<String>,
@@ -1459,7 +1459,7 @@ async fn client_rejects_redirects_duplicate_response_keys_secrets_and_oversize()
     let f = Fixture::new(TENANT);
     let head = f.store().head().unwrap();
     let server = f.serve(true, QuotaPolicyV1::default()).await;
-    let client = f.client_with_known_secrets(&server.url, vec![f.intent.image.clone()]);
+    let client = f.client_with_redacted_values(&server.url, vec![f.intent.image.clone()]);
     let error = client
         .reserve(&f.intent)
         .await
@@ -1480,8 +1480,8 @@ async fn explicit_ca_trust_is_required_for_a_tls_control_gateway() {
         .serve_tls(&server_material, Arc::clone(&request_count))
         .await;
 
-    let trusted_client = f.client_with_ca(&server.url, &server_material.ca);
-    let protocol = trusted_client.protocol().await.unwrap();
+    let ca_verified_client = f.client_with_ca(&server.url, &server_material.ca);
+    let protocol = ca_verified_client.protocol().await.unwrap();
     assert_eq!(protocol.schema_version, 9);
     assert_eq!(protocol.tenant_id, f.tenant);
     let after_trusted_request = request_count.load(Ordering::SeqCst);
@@ -1600,4 +1600,38 @@ fn constructor_bounds_known_secrets_and_includes_the_bearer_in_its_distinct_coun
         (true, true, true),
         "invalid secret configuration refusal results: empty={empty_secret_refused}, oversized={oversized_secret_refused}, over_count={over_count_refused}"
     );
+}
+
+#[test]
+fn m286_control_request_url_rejects_non_loopback_cleartext_and_unsafe_paths() {
+    use crate::broker::held_create_client::validate_control_request_url_for_test;
+
+    let https_origin = reqwest::Url::parse("https://control.example.invalid/").unwrap();
+    let loopback_http = reqwest::Url::parse("http://127.0.0.1:8787/").unwrap();
+    let remote_http = reqwest::Url::parse("http://192.0.2.10:8787/").unwrap();
+    let dns_http = reqwest::Url::parse("http://localhost:8787/").unwrap();
+
+    assert!(validate_control_request_url_for_test(&https_origin, "/control/protocol").is_ok());
+    assert!(validate_control_request_url_for_test(&loopback_http, "/control/protocol").is_ok());
+    assert_eq!(
+        validate_control_request_url_for_test(&remote_http, "/control/protocol"),
+        Err(HeldCreateClientError::InvalidConfiguration)
+    );
+    assert_eq!(
+        validate_control_request_url_for_test(&dns_http, "/control/protocol"),
+        Err(HeldCreateClientError::InvalidConfiguration)
+    );
+    for bad_path in [
+        "control/protocol",
+        "/control/protocol?token=leak",
+        "/control/protocol#frag",
+        "/control/../secret",
+        "/control/@evil",
+    ] {
+        assert_eq!(
+            validate_control_request_url_for_test(&https_origin, bad_path),
+            Err(HeldCreateClientError::InvalidRequest),
+            "unsafe request path must be rejected fail-closed: {bad_path}"
+        );
+    }
 }

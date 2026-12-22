@@ -1,0 +1,16 @@
+name: "OVPT ai-guard CodeQL config"
+
+paths-ignore:
+  - "tests/**"
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*_test.rs"
+  - "**/*_tests.rs"
+  - "**/*.test.*"
+  - "**/*.spec.*"
+  - "**/fixtures/**"
+  - "**/testdata/**"
+  - "**/benches/**"
+  - "**/examples/**"
+  - "front/e2e/**"
+  - "front/tests/**"

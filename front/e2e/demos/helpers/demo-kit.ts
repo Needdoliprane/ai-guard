@@ -157,6 +157,25 @@ interface HttpRawResponse {
   body: string;
 }
 
+const DEFAULT_DEMO_CA_PATH = "/Volumes/personal_folder/ovtp-ops/.state/public/ca.crt";
+
+function resolveExplicitDemoCa(): string | undefined {
+  const certs: string[] = [];
+  for (const candidate of [
+    process.env.AI_GUARD_DEMO_CA_CERT,
+    process.env.NODE_EXTRA_CA_CERTS,
+    DEFAULT_DEMO_CA_PATH,
+  ]) {
+    if (candidate && existsSync(candidate)) {
+      const pem = readFileSync(candidate, "utf8").trim();
+      if (pem.includes("BEGIN CERTIFICATE") && !certs.includes(pem)) {
+        certs.push(pem);
+      }
+    }
+  }
+  return certs.length > 0 ? certs.join("\n") : undefined;
+}
+
 function rawRequest(
   rawUrl: string,
   options: { method?: string; headers?: Record<string, string>; body?: string } = {},
@@ -165,6 +184,7 @@ function rawRequest(
     const parsed = new URL(rawUrl);
     const isHttps = parsed.protocol === "https:";
     const mod = isHttps ? https : http;
+    const ca = isHttps ? resolveExplicitDemoCa() : undefined;
     const req = mod.request(
       {
         hostname: parsed.hostname,
@@ -172,7 +192,7 @@ function rawRequest(
         path: `${parsed.pathname}${parsed.search}`,
         method: options.method || "GET",
         headers: options.headers || {},
-        ...(isHttps ? { rejectUnauthorized: false } : {}),
+        ...(isHttps ? { rejectUnauthorized: true, ...(ca ? { ca } : {}) } : {}),
       },
       (res) => {
         const chunks: Buffer[] = [];

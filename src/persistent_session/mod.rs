@@ -56,7 +56,7 @@ pub use store::PersistentSessionStore;
 use crate::egress::browser_profile::verify_worker_zero_llm_secrets;
 use crate::guard_v1::kill_switch::{KillSwitchCoordinator, KillSwitchRecord, KillSwitchScope};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -1020,8 +1020,13 @@ impl PersistentSessionManager {
                 &req.owner_principal_id,
                 now_ms,
             ) {
-                eprintln!(
-                    "persistent_session: failed to record volume_create_failed for {session_id}: {audit_err}"
+                let safe_err = crate::redaction::Redactor::new(vec![]).text(&audit_err.to_string());
+                crate::observability::gateway_warn_with(
+                    &format!(
+                        "persistent_session: failed to record volume_create_failed for container={container_name}: {safe_err}"
+                    ),
+                    Some(&req.tenant_id),
+                    None,
                 );
             }
             return Err(err);
@@ -1040,8 +1045,13 @@ impl PersistentSessionManager {
                 &req.owner_principal_id,
                 now_ms,
             ) {
-                eprintln!(
-                    "persistent_session: failed to record container_start_failed for {session_id}: {audit_err}"
+                let safe_err = crate::redaction::Redactor::new(vec![]).text(&audit_err.to_string());
+                crate::observability::gateway_warn_with(
+                    &format!(
+                        "persistent_session: failed to record container_start_failed for container={container_name}: {safe_err}"
+                    ),
+                    Some(&req.tenant_id),
+                    None,
                 );
             }
             return Err(err);
@@ -2594,8 +2604,14 @@ pub(crate) fn validate_identifier(
 }
 
 pub(crate) fn short_sha256_hex(input: &[u8]) -> String {
-    let digest = Sha256::digest(input);
-    hex::encode(&digest[..6])
+    use hmac::{Hmac, Mac};
+    type HmacSha256 = Hmac<Sha256>;
+    const TENANT_TAG_DOMAIN: &[u8] = b"ai-guard.persistent-session.tenant-tag.v1";
+    let mut mac =
+        HmacSha256::new_from_slice(TENANT_TAG_DOMAIN).expect("domain key is valid for HMAC-SHA256");
+    mac.update(input);
+    let tag = mac.finalize().into_bytes();
+    hex::encode(&tag[..6])
 }
 
 /// Validate an explicit Egress HTTP/HTTPS proxy URL (clean URL without embedded credentials).
@@ -2667,6 +2683,7 @@ pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), PersistentSessionErr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::Digest;
     use std::sync::Mutex;
 
     #[derive(Default)]

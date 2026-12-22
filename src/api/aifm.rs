@@ -1922,16 +1922,22 @@ async fn pause_persistent_workspace(
 }
 
 async fn checkpoint_persistent_workspace(
+    State(state): State<GatewayState>,
     auth: AifmAuthenticated,
     Path((installation_raw, workspace_raw)): Path<(String, String)>,
     headers: HeaderMap,
     body: Body,
 ) -> AifmApiResult<Response> {
     let AifmAuthenticated {
-        service,
+        service: _,
         identity,
         _permit,
     } = auth;
+    let service = state
+        .aifm
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| err_code(AifmErrorCodeV1::NotFound))?;
     let installation_id = parse_canonical_uuid(&installation_raw)?;
     let workspace_id = parse_canonical_uuid(&workspace_raw)?;
     verify_scope_async(&service, &identity, installation_id).await?;
@@ -2027,10 +2033,15 @@ async fn kill_persistent_workspace(
     body: Body,
 ) -> AifmApiResult<Response> {
     let AifmAuthenticated {
-        service,
+        service: _,
         identity,
         _permit,
     } = auth;
+    let service = state
+        .aifm
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| err_code(AifmErrorCodeV1::NotFound))?;
     let installation_id = parse_canonical_uuid(&installation_raw)?;
     let workspace_id = parse_canonical_uuid(&workspace_raw)?;
     verify_scope_async(&service, &identity, installation_id).await?;
@@ -2089,10 +2100,15 @@ async fn kill_switch_data_workspace(
     body: Body,
 ) -> AifmApiResult<Response> {
     let AifmAuthenticated {
-        service,
+        service: _,
         identity,
         _permit,
     } = auth;
+    let service = state
+        .aifm
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| err_code(AifmErrorCodeV1::NotFound))?;
     let installation_id = parse_canonical_uuid(&installation_raw)?;
     let data_workspace_id = parse_canonical_uuid(&data_workspace_raw)?;
     verify_scope_async(&service, &identity, installation_id).await?;

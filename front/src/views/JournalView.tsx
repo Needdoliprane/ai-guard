@@ -1,23 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, Download, FileSpreadsheet, FileText, Radio, Search } from "lucide-react";
-import type { HumanApiClient } from "../human-api.ts";
-import { HumanSuperseded } from "../human-api.ts";
-import type { HumanContext, HumanEvent } from "../human-model.ts";
+import { HumanApiError, HumanSuperseded, type HumanApiClient } from "../human-api.ts";
+import type { HumanContext, HumanEvent, ReadReceipt } from "../human-model.ts";
 import { can } from "../access-model.ts";
 import type { JournalTrends, TrendWindow } from "../journal-trends-model.ts";
-import { JOURNAL_MAX_EVENTS } from "../journal-store.ts";
+import { JOURNAL_MAX_EVENTS, LIVE_RETRY_DELAYS, LIVE_STABLE_MS } from "../journal-store.ts";
 import {
   humanEventKind,
   humanEventSource,
+  isOpaqueMachineId,
   humanGuardScopeLabel,
+  humanResourceKind,
   humanResourceLabel,
   humanTenantName,
+  relativeTimeFormats,
 } from "../human-display.ts";
 import {
   collectDataWorkspaceOptions,
   formatDataWorkspaceLabel,
 } from "../data-workspace-display.ts";
-import { formatAuditEventsCsv, formatAuditEventsMarkdown } from "../export-format.ts";
+import { eventCoverageLabel, formatAuditEventsCsv, formatAuditEventsMarkdown, journalResourceIndex } from "../export-format.ts";
+import { FILTER_ANNOUNCE_MS } from "../supervision-model.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card, CardHeader } from "../ui/Card.tsx";
 import { Badge, type BadgeTone } from "../ui/Badge.tsx";
@@ -26,6 +29,7 @@ import { EmptyState } from "../ui/EmptyState.tsx";
 import { TableSkeleton } from "../ui/Skeleton.tsx";
 import { RelativeTime } from "../ui/RelativeTime.tsx";
 import { DropdownMenu } from "../ui/RadixPrimitives.tsx";
+import { TechDetailsButton } from "../ui/TechDetailsDrawer.tsx";
 import { InspectionDrawer } from "../ui/InspectionDrawer.tsx";
 import { ActivityLatencyChart, type ActivityLatencyPoint } from "../components/charts/ActivityLatencyChart.tsx";
 import { useToast } from "../ui/Toast.tsx";
@@ -69,18 +73,33 @@ export function JournalView({
   const canStream = can(context, "events_stream");
   const canTrends = can(context, "journal_trends_read");
 
-  const [{ events, history }, setList] = useState({ events: [] as HumanEvent[], history: false, trimmed: false });
+  const [{ events, history, trimmed, received }, setList] = useState({
+    events: [] as HumanEvent[],
+    history: false,
+    trimmed: false,
+    received: 0,
+  });
+  const [lastPageReceipt, setLastPageReceipt] = useState<ReadReceipt | null>(null);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [cursorExpired, setCursorExpired] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const olderButton = useRef<HTMLButtonElement>(null);
   const shownCount = useRef<HTMLSpanElement>(null);
-  const [liveStatus, setLiveStatus] = useState<"connecting" | "live" | "retrying" | "off">("off");
+  const [liveStale, setLiveStale] = useState(false);
+  const [liveStatus, setLiveStatus] = useState<"connecting" | "live" | "retrying" | "suspended" | "off">("off");
+  const suspendedByTab = useRef(false);
   const [search, setSearch] = useState("");
   const [decisionFilter, setDecisionFilter] = useState<"all" | "allow" | "deny" | "review" | "none">("all");
+  type Origin = HumanEvent["metadata"]["provenance"];
+  type Kind = HumanEvent["metadata"]["resource"]["kind"];
+  const [origin, setOrigin] = useState<Origin | "all">("all");
+  const [kind, setKind] = useState<Kind | "all">("all");
   const [workspaceFilter, setWorkspaceFilter] = useState<string>("all");
   const allWorkspaces = useRef<HTMLButtonElement>(null);
+  const [scope, setScope] = useState<{ resource: HumanEvent["metadata"]["resource"]; label: string } | null>(null);
+  const scopeText = scope ? `${humanResourceKind(scope.resource.kind, locale)} · ${scope.label}` : "";
   const [selectedEvent, setSelectedEvent] = useState<{ event: HumanEvent; index: number } | null>(null);
 
   const [trendWindow, setTrendWindow] = useState<TrendWindow>("1h");
@@ -94,6 +113,7 @@ export function JournalView({
   const olderPending = useRef(false);
   const streamAbortRef = useRef<AbortController | null>(null);
   const trendAbortRef = useRef<AbortController | null>(null);
+  const pendingTrend = useRef<TrendWindow | null>(null);
 
   const loadTrends = useCallback(
     async (win: TrendWindow) => {
@@ -101,6 +121,7 @@ export function JournalView({
       trendAbortRef.current?.abort();
       const controller = new AbortController();
       trendAbortRef.current = controller;
+      pendingTrend.current = win;
       setTrends(null);
       setTrendsLoading(true);
       try {
@@ -115,6 +136,7 @@ export function JournalView({
       } finally {
         if (!controller.signal.aborted) {
           trendAbortRef.current = null;
+          pendingTrend.current = null;
           setTrendsLoading(false);
         }
       }
@@ -123,6 +145,7 @@ export function JournalView({
   );
 
   const openJournal = useCallback(async () => {
+    suspendedByTab.current = false;
     abortRef.current?.abort();
     streamAbortRef.current?.abort();
     setLiveStatus("off");
@@ -130,50 +153,122 @@ export function JournalView({
     abortRef.current = controller;
     olderPending.current = false;
     setLoadingOlder(false);
+    setCursorExpired(false);
     setLoading(true);
+    setLastPageReceipt(null);
     readingList.current = true;
 
     try {
-      const page = await api.recentEvents({ view: "metadata", limit: 100 }, controller.signal);
+      const page = await api.recentEvents(
+        { view: "metadata", limit: 100, ...(scope ? { resource: scope.resource } : {}) },
+        controller.signal,
+      );
       if (controller.signal.aborted) return;
       const button = retryList.current;
       if (button && button.ownerDocument.activeElement === button) journal.current?.focus();
       setError(null);
-      setList({ events: page.items, history: false, trimmed: false });
+      setLiveStale(false);
+      setList({ events: page.items, history: false, trimmed: false, received: 0 });
+      setLastPageReceipt(page.read_receipt);
       setNextCursor(page.next_cursor);
       setLoading(false);
 
       if (canStream && page.live_cursor && !api.readBudgetStopped) {
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+          suspendedByTab.current = true;
+          setLiveStatus("suspended");
+          return;
+        }
         const streamCtrl = new AbortController();
         streamAbortRef.current = streamCtrl;
-        void api
-          .listen(
-            { view: "metadata", cursor: page.live_cursor, limit: 100 },
-            streamCtrl.signal,
-            (batch) => {
-              if (streamCtrl.signal.aborted || batch.items.length === 0) return;
-              setList((prev) => {
-                if (prev.history) return prev;
-                const seen = new Set(prev.events.map((e) => e.metadata.id));
-                const fresh = batch.items.filter((e) => !seen.has(e.metadata.id));
-                if (fresh.length === 0) return prev;
-                const rows = [...fresh.reverse(), ...prev.events];
-                return { events: rows.slice(0, JOURNAL_MAX_EVENTS), history: false,
-                  trimmed: prev.trimmed || rows.length > JOURNAL_MAX_EVENTS };
-              });
-            },
-            (status) => {
-              if (!streamCtrl.signal.aborted) setLiveStatus(status === "closed" ? "off" : status);
-            },
-          )
-          .catch(() => {
-            if (!streamCtrl.signal.aborted) setLiveStatus("off");
-          });
+        let position = page.live_cursor;
+        let retries = 0;
+        let liveSince: number | null = null;
+        let partial = false;
+        let interrupted = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        streamCtrl.signal.addEventListener(
+          "abort",
+          () => {
+            if (timer !== null) clearTimeout(timer);
+          },
+          { once: true },
+        );
+        const markGap = () => {
+          if (partial) interrupted = true;
+          setLiveStale(true);
+        };
+        const connect = () => {
+          if (streamCtrl.signal.aborted || api.readBudgetStopped) return;
+          void api
+            .listen(
+              { view: "metadata", cursor: position, limit: 100, ...(scope ? { resource: scope.resource } : {}) },
+              streamCtrl.signal,
+              (batch, nextPosition) => {
+                if (streamCtrl.signal.aborted) return;
+                position = nextPosition;
+                retries = 0;
+                if (batch.items.length === 0) return;
+                partial = batch.has_more;
+                if (!partial) {
+                  if (!interrupted) setLiveStale(false);
+                  interrupted = false;
+                }
+                setList((prev) => {
+                  if (prev.history) return prev;
+                  const seen = new Set(prev.events.map((e) => e.metadata.id));
+                  const fresh = batch.items.filter((event) => {
+                    if (seen.has(event.metadata.id)) return false;
+                    seen.add(event.metadata.id);
+                    return true;
+                  });
+                  if (fresh.length === 0) return prev;
+                  const rows = [...fresh.reverse(), ...prev.events];
+                  return {
+                    events: rows.slice(0, JOURNAL_MAX_EVENTS),
+                    history: false,
+                    received: prev.received + fresh.length,
+                    trimmed: prev.trimmed || rows.length > JOURNAL_MAX_EVENTS,
+                  };
+                });
+              },
+              (status) => {
+                if (streamCtrl.signal.aborted) return;
+                if (status === "live") liveSince = Date.now();
+                if (status === "retrying") markGap();
+                setLiveStatus(status === "closed" ? "off" : status);
+              },
+            )
+            .catch((reason: unknown) => {
+              if (streamCtrl.signal.aborted) return;
+              if (
+                !(
+                  reason instanceof HumanApiError &&
+                  reason.retryAction === "retry" &&
+                  [502, 503, 504].includes(reason.status)
+                )
+              ) {
+                setLiveStatus("off");
+                return;
+              }
+              markGap();
+              if (liveSince !== null && Date.now() - liveSince >= LIVE_STABLE_MS) retries = 0;
+              liveSince = null;
+              const delay = LIVE_RETRY_DELAYS[retries++];
+              if (delay === undefined) {
+                setLiveStatus("off");
+                return;
+              }
+              setLiveStatus("retrying");
+              timer = setTimeout(connect, delay);
+            });
+        };
+        connect();
       }
     } catch (err) {
       if (!controller.signal.aborted && !(err instanceof HumanSuperseded)) {
         // Retire displayed events, details, and stream state immediately on refusal or outage.
-        setList({ events: [], history: false, trimmed: false });
+        setList({ events: [], history: false, trimmed: false, received: 0 });
         setNextCursor(null);
         setSelectedEvent(null);
         setLiveStatus("off");
@@ -187,21 +282,46 @@ export function JournalView({
         if (button && button.ownerDocument.activeElement === button) journal.current?.focus();
       }
     }
-  }, [api, canStream, t]);
+  }, [api, canStream, scope, t]);
 
   useEffect(() => {
     void openJournal();
-    if (canTrends) void loadTrends(trendWindow);
     return () => {
       abortRef.current?.abort();
       streamAbortRef.current?.abort();
-      trendAbortRef.current?.abort();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [context.id, refreshSignal, scope]);
+
+  useEffect(() => {
+    if (canTrends) void loadTrends(trendWindow);
+    return () => trendAbortRef.current?.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [context.id, refreshSignal]);
 
   useEffect(() => {
+    if (!canStream || history || typeof document === "undefined" ||
+        typeof document.addEventListener !== "function") return;
+    const visibilityChanged = () => {
+      if (document.visibilityState === "hidden") {
+        const stream = streamAbortRef.current;
+        if (!stream || stream.signal.aborted) return;
+        stream.abort();
+        suspendedByTab.current = true;
+        setLiveStatus("suspended");
+      } else if (document.visibilityState === "visible" && suspendedByTab.current) {
+        suspendedByTab.current = false;
+        if (api.readBudgetStopped) setLiveStatus("off");
+        else if (!readingList.current) void openJournal();
+      }
+    };
+    document.addEventListener("visibilitychange", visibilityChanged);
+    return () => document.removeEventListener("visibilitychange", visibilityChanged);
+  }, [api, canStream, history, openJournal]);
+
+  useEffect(() => {
     if (!history) return;
+    suspendedByTab.current = false;
     streamAbortRef.current?.abort();
     setLiveStatus("off");
   }, [history]);
@@ -212,23 +332,35 @@ export function JournalView({
     olderPending.current = true;
     setLoadingOlder(true);
     try {
-      const page = await api.recentEvents({ view: "metadata", cursor: nextCursor, limit: 100 }, signal);
+      const page = await api.recentEvents(
+        { view: "metadata", cursor: nextCursor, limit: 100, ...(scope ? { resource: scope.resource } : {}) },
+        signal,
+      );
       if (signal.aborted) return;
       setList((prev) => {
         const seen = new Set(prev.events.map((e) => e.metadata.id));
         const older = page.items.filter((e) => !seen.has(e.metadata.id));
         if (!older.length) return prev;
         // A live update may have evicted rows between the displayed tail and this cursor.
-        if (prev.trimmed) return { events: older, history: true, trimmed: false };
+        if (prev.trimmed) return { events: older, history: true, trimmed: false, received: prev.received };
         const rows = [...prev.events, ...older];
-        return { events: rows.slice(-JOURNAL_MAX_EVENTS),
-          history: prev.history || rows.length > JOURNAL_MAX_EVENTS, trimmed: false };
+        return {
+          events: rows.slice(-JOURNAL_MAX_EVENTS),
+          received: prev.received,
+          history: prev.history || rows.length > JOURNAL_MAX_EVENTS,
+          trimmed: false,
+        };
       });
       const button = olderButton.current;
       if (!page.next_cursor && button && button.ownerDocument.activeElement === button) shownCount.current?.focus();
+      setLastPageReceipt(page.read_receipt);
       setNextCursor(page.next_cursor);
     } catch (err) {
       if (!signal.aborted && !(err instanceof HumanSuperseded)) {
+        if (err instanceof HumanApiError && err.code === "invalid_cursor") {
+          setNextCursor(null);
+          setCursorExpired(true);
+        }
         toast.error((err instanceof Error && err.message.trim()) || t("unavailable"));
       }
     } finally {
@@ -239,36 +371,103 @@ export function JournalView({
     }
   };
 
-  const workspaceOptions = useMemo(
-    () => collectDataWorkspaceOptions(events.map((e) => e.metadata), locale),
-    [events, locale],
-  );
+  const workspaceOptions = useMemo(() => {
+    const choices = collectDataWorkspaceOptions(events.map((e) => e.metadata), locale);
+    const groups = new Map<string, string[]>();
+    for (const option of choices) {
+      const ids = groups.get(option.label) ?? [];
+      ids.push(option.id);
+      groups.set(option.label, ids);
+    }
+    const names = new Map<string, string>();
+    for (const [label, ids] of groups) {
+      if (ids.length > 1) ids.sort().forEach((id, i) => names.set(id, `${label} #${i + 1}`));
+    }
+    return choices.map((option) => ({ ...option, label: names.get(option.id) ?? option.label }));
+  }, [events, locale]);
+  const workspaceLabel = useMemo(() => {
+    const byId = new Map(workspaceOptions.map(({ id, label }) => [id, label]));
+    return (metadata: HumanEvent["metadata"]) =>
+      byId.get(metadata.data_workspace_id ?? "") ??
+      formatDataWorkspaceLabel(metadata.data_workspace_slug, metadata.data_workspace_id, locale);
+  }, [workspaceOptions, locale]);
 
   const missingWorkspace = !loading && !error && workspaceFilter !== "all" &&
     !workspaceOptions.some((option) => option.id === workspaceFilter);
 
+  const resourceIndex = useMemo(() => journalResourceIndex(events), [events]);
   const filtered = useMemo(() => {
-    const term = search.trim().toLowerCase();
+    const terms = search.normalize("NFC").toLowerCase().split(/\s+/).filter(Boolean);
     return events.filter((ev) => {
+      if (origin !== "all" && ev.metadata.provenance !== origin) return false;
+      if (kind !== "all" && ev.metadata.resource.kind !== kind) return false;
       if (workspaceFilter !== "all" && ev.metadata.data_workspace_id !== workspaceFilter) {
         return false;
       }
       const d = ev.metadata.decision;
       if (decisionFilter === "none" && d !== null) return false;
       if (decisionFilter !== "all" && decisionFilter !== "none" && d !== decisionFilter) return false;
-      if (!term) return true;
+      if (!terms.length) return true;
       const kindLabel = humanEventKind(ev.metadata.kind, locale);
-      const wsLabel =
-        formatDataWorkspaceLabel(ev.metadata.data_workspace_slug, ev.metadata.data_workspace_id, locale) ?? "";
-      const hay = `${kindLabel} ${ev.metadata.kind} ${ev.metadata.source} ${ev.metadata.actor_display_name ?? ""} ${ev.metadata.resource_display_name ?? ""} ${wsLabel}`.toLowerCase();
-      return hay.includes(term);
+      const resource = ev.metadata.resource;
+      const readableResource = isOpaqueMachineId(resource.resource_id)
+        ? ""
+        : humanResourceLabel({ resource, display_name: ev.metadata.resource_display_name }, 0, locale);
+      const wsLabel = workspaceLabel(ev.metadata) ?? "";
+      const hay = `${kindLabel} ${ev.metadata.kind} ${ev.metadata.source} ${ev.metadata.actor_display_name ?? ""} ${ev.metadata.resource_display_name ?? ""} ${readableResource} ${wsLabel}`
+        .normalize("NFC")
+        .toLowerCase();
+      return terms.every((term) => hay.includes(term));
     });
-  }, [decisionFilter, events, locale, search, workspaceFilter]);
+  }, [decisionFilter, events, kind, locale, origin, search, workspaceFilter, workspaceLabel]);
 
   const recentMatches = filtered.slice(0, 25);
+  const rowTimes = relativeTimeFormats(locale);
+
+  const [announcement, setAnnouncement] = useState("");
+  const announced = useRef("");
+  const priorFilters = useRef({ search, decisionFilter, workspaceFilter, origin, kind });
+  const resultSize = useRef({ shown: 0, loaded: 0 });
+  useEffect(() => {
+    resultSize.current = { shown: filtered.length, loaded: events.length };
+  }, [filtered.length, events.length]);
+  useEffect(() => {
+    const prior = priorFilters.current;
+    priorFilters.current = { search, decisionFilter, workspaceFilter, origin, kind };
+    if (
+      search === prior.search &&
+      decisionFilter === prior.decisionFilter &&
+      workspaceFilter === prior.workspaceFilter &&
+      origin === prior.origin &&
+      kind === prior.kind
+    ) {
+      return;
+    }
+    let repeat: ReturnType<typeof setTimeout> | undefined;
+    const notice = setTimeout(() => {
+      const { shown, loaded } = resultSize.current;
+      const label = locale === "fr" ? "Lignes affichées / chargées" : "Rows shown / loaded";
+      const message = `${label} ${shown} / ${loaded}`;
+      if (message === announced.current) {
+        setAnnouncement("");
+        repeat = setTimeout(() => setAnnouncement(message), 100);
+      } else {
+        announced.current = message;
+        setAnnouncement(message);
+      }
+    }, FILTER_ANNOUNCE_MS);
+    return () => {
+      clearTimeout(notice);
+      if (repeat !== undefined) clearTimeout(repeat);
+    };
+  }, [search, decisionFilter, workspaceFilter, origin, kind, locale]);
 
   const trendPoints = useMemo<ActivityLatencyPoint[]>(() => {
     if (!trends) return [];
+    const detail = new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", {
+      timeZone: "UTC", year: "numeric", month: "short", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", fractionalSecondDigits: 3,
+    });
     const fmt =
       trendWindow === "7d"
         ? new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", {
@@ -283,7 +482,7 @@ export function JournalView({
           });
     return trends.buckets.map((b) => ({
       label: fmt.format(new Date(b.start_at)),
-      rangeLabel: `${fmt.format(new Date(b.start_at))} – ${fmt.format(new Date(b.end_at))} UTC`,
+      rangeLabel: `${detail.format(new Date(b.start_at))} – ${detail.format(new Date(b.end_at))} UTC`,
       allow: b.counts?.allow ?? 0,
       deny: b.counts?.deny ?? 0,
       review: b.counts?.review ?? 0,
@@ -294,19 +493,23 @@ export function JournalView({
 
   const handleExportCsv = () => {
     const dateStamp = new Date().toISOString().slice(0, 10);
-    const csv = formatAuditEventsCsv(filtered, locale);
+    const csv = formatAuditEventsCsv(filtered, locale, resourceIndex);
     triggerFileDownload(csv, `ai-guard-journal-${dateStamp}.csv`, "text/csv;charset=utf-8");
     toast.success(locale === "fr" ? "Export CSV propre téléchargé." : "Clean CSV export downloaded.");
   };
 
   const workspaceCaption = locale === "fr" ? "Espace" : "Workspace";
   const handleExportMarkdown = () => {
-    const dateStamp = new Date().toISOString().slice(0, 10);
+    const exportedAtIso = new Date().toISOString();
+    const dateStamp = exportedAtIso.slice(0, 10);
     const activeWorkspaceLabel =
       workspaceFilter !== "all"
         ? workspaceOptions.find((opt) => opt.id === workspaceFilter)?.label ?? ""
         : "";
     const filterParts = [
+      scopeText ? `${t("resourceColumn")} · ${scopeText}` : "",
+      origin === "all" ? "" : `${t("provenance")} · ${provenanceText(origin)}`,
+      kind === "all" ? "" : `${t("resourceColumn")} · ${humanResourceKind(kind, locale)}`,
       activeWorkspaceLabel ? `${workspaceCaption}: ${activeWorkspaceLabel}` : "",
       decisionFilter !== "all" ? `${t("decisionLabel")}: ${decisionText(decisionFilter === "none" ? null : decisionFilter)}` : "",
       search.trim() ? `${locale === "fr" ? "Recherche" : "Search"}: ${search.trim()}` : "",
@@ -314,7 +517,8 @@ export function JournalView({
     const md = formatAuditEventsMarkdown(filtered, {
       locale,
       workspaceName: humanTenantName(context, locale),
-      exportedAtIso: new Date().toISOString(),
+      exportedAtIso,
+      resourceIndex,
       filterSummary: filterParts.join(" · "),
     });
     triggerFileDownload(md, `ai-guard-journal-${dateStamp}.md`, "text/markdown;charset=utf-8");
@@ -353,13 +557,23 @@ export function JournalView({
                     ? t("liveConnecting")
                     : liveStatus === "retrying"
                       ? t("liveRetrying")
-                      : t("liveOff")}
+                      : liveStatus === "suspended"
+                        ? t("liveSuspended")
+                        : t("liveOff")}
+                {canStream && !loading && !error && !history ? (
+                  <span>
+                    {locale === "fr" ? " · reçus " : " · received "}
+                    {received}
+                  </span>
+                ) : null}
               </span>
             </Badge>
           </div>
           <p className="mt-1 text-sm text-[var(--ink-secondary)]">{t("journalSub")}</p>
+          {liveStale && !history && !loading && !error ? <p role="status">{t("staleWarning")}</p> : null}
         </div>
 
+        <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">{announcement}</span>
         {/* Clean CSV & Markdown Export Dropdown (formula-injection safe, zero secrets) */}
         <DropdownMenu.Root modal={false}>
           <DropdownMenu.Trigger asChild>
@@ -430,6 +644,7 @@ export function JournalView({
                     aria-pressed={trendWindow === win}
                     data-testid={`journal-trend-${win}`}
                     onClick={() => {
+                      if (pendingTrend.current === win) return;
                       setTrendWindow(win);
                       void loadTrends(win);
                     }}
@@ -446,6 +661,19 @@ export function JournalView({
               </div>
             }
           />
+          {trends?.read_receipt ? (
+            <div className="flex flex-wrap items-center gap-2 px-5 pb-3 text-xs">
+              <span>{locale === "fr" ? "Tendances évaluées le " : "Trends evaluated at "}</span>
+              <time dateTime={trends.evaluated_at}>{trends.evaluated_at}</time>
+              <TechDetailsButton
+                label={locale === "fr" ? "Reçu des tendances" : "Trends receipt"}
+                entries={[
+                  { label: "Read receipt ID", value: trends.read_receipt.request_id },
+                  { label: "Audit event ID", value: trends.read_receipt.audit_event_id },
+                ]}
+              />
+            </div>
+          ) : null}
           <div ref={trendRegionRef} tabIndex={-1} role="group" aria-label={t("activityOnlyTitle")} className="px-5 pb-5">
             {showTrendRetry ? (
               <div
@@ -475,6 +703,50 @@ export function JournalView({
         </Card>
       ) : null}
 
+      {scope ? (
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <span>{scopeText}</span>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            loading={loading}
+            onClick={() => {
+              if (!readingList.current) {
+                setSelectedEvent(null);
+                setScope(null);
+              }
+            }}
+          >
+            {locale === "fr" ? "Retirer la limite" : "Clear limit"}
+          </Button>
+        </div>
+      ) : null}
+
+      <div className="flex flex-wrap gap-3 text-sm">
+        <label>
+          {t("provenance")}{" "}
+          <select value={origin} onChange={(e) => setOrigin(e.target.value as Origin | "all")}>
+            <option value="all">{t("allCategories")}</option>
+            {(["observed", "declared", "inferred"] as const).map((value) => (
+              <option key={value} value={value}>
+                {provenanceText(value)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          {t("resourceColumn")}{" "}
+          <select value={kind} onChange={(e) => setKind(e.target.value as Kind | "all")}>
+            <option value="all">{t("allCategories")}</option>
+            {(["project", "agent", "session", "sandbox"] as const).map((value) => (
+              <option key={value} value={value}>
+                {humanResourceKind(value, locale)}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
       {/* Filter Bar */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="relative flex-1 max-w-md">
@@ -597,9 +869,21 @@ export function JournalView({
         <EmptyState
           icon={<FileText className="h-6 w-6" />}
           title={t("noEventsTitle")}
-          description={nextCursor
-            ? locale === "fr" ? "Chargez les événements plus anciens pour poursuivre la recherche." : "Load older events to continue searching."
-            : t("noEventsDesc")}
+          description={
+            nextCursor
+              ? locale === "fr"
+                ? "Chargez les événements plus anciens pour poursuivre la recherche."
+                : "Load older events to continue searching."
+              : history
+                ? locale === "fr"
+                  ? "Modifiez les filtres ou revenez aux plus récents pour reprendre le direct."
+                  : "Change the filters or return to newest to resume live updates."
+                : liveStatus === "live"
+                  ? t("noEventsDesc")
+                  : locale === "fr"
+                    ? "Modifiez les filtres ou actualisez le journal."
+                    : "Change the filters or refresh the journal."
+          }
         />
       ) : (
         <Card className="overflow-hidden">
@@ -611,6 +895,7 @@ export function JournalView({
                   <th>{t("eventColumn")}</th>
                   <th>{t("resourceColumn")}</th>
                   <th>{t("provenance")}</th>
+                  <th>{locale === "fr" ? "Couverture" : "Coverage"}</th>
                   <th>{t("decisionLabel")}</th>
                   <th className="text-right">{t("actions")}</th>
                 </tr>
@@ -619,18 +904,14 @@ export function JournalView({
                 {filtered.map((ev, idx) => {
                   const resLabel = humanResourceLabel(
                     { resource: ev.metadata.resource, display_name: ev.metadata.resource_display_name },
-                    idx,
+                    resourceIndex(ev, idx),
                     locale,
                   );
-                  const wsLabel = formatDataWorkspaceLabel(
-                    ev.metadata.data_workspace_slug,
-                    ev.metadata.data_workspace_id,
-                    locale,
-                  );
+                  const wsLabel = workspaceLabel(ev.metadata);
                   return (
                     <tr key={ev.metadata.id}>
                       <td data-label={t("date")}>
-                        <RelativeTime iso={ev.metadata.received_at} className="text-xs text-[var(--ink-muted)]" />
+                        <RelativeTime formats={rowTimes} iso={ev.metadata.received_at} className="text-xs text-[var(--ink-muted)]" />
                       </td>
                       <td data-label={t("eventColumn")}>
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -653,12 +934,30 @@ export function JournalView({
                       <td data-label={t("provenance")}>
                         <Badge tone="neutral">{provenanceText(ev.metadata.provenance)}</Badge>
                       </td>
+                      <td data-label={locale === "fr" ? "Couverture" : "Coverage"}>
+                        <Badge tone={ev.metadata.coverage === "partial" ? "amber" : "neutral"}>
+                          {eventCoverageLabel(ev.metadata.coverage, locale)}
+                        </Badge>
+                      </td>
                       <td data-label={t("decisionLabel")}>
                         <Badge tone={decisionTone(ev.metadata.decision)} dot>
                           {decisionText(ev.metadata.decision)}
                         </Badge>
                       </td>
                       <td data-label={t("actions")} className="text-right">
+                        {!scope ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => {
+                              setSelectedEvent(null);
+                              setScope({ resource: ev.metadata.resource, label: resLabel });
+                            }}
+                          >
+                            {locale === "fr" ? "Limiter" : "Limit"}
+                          </Button>
+                        ) : null}
                         <Button
                           variant="ghost"
                           size="sm"
@@ -677,18 +976,61 @@ export function JournalView({
         </Card>
       )}
 
-      {history && (
+      {(history || cursorExpired) ? (
         <div className="flex flex-wrap items-center gap-3">
           <span role="status">
-            {locale === "fr" ? "Historique" : "History"}
-            {canStream && (locale === "fr" ? " · Direct suspendu" : " · Live updates paused")}
+            {cursorExpired
+              ? locale === "fr"
+                ? "Position perdue. Reprendre depuis les plus récents."
+                : "Page unavailable. Start again from the newest entries."
+              : locale === "fr"
+                ? "Historique"
+                : "History"}
+            {history && canStream ? (locale === "fr" ? " · Direct suspendu" : " · Live updates paused") : null}
           </span>
           <Button ref={newestButton} variant="secondary" size="sm" loading={loading} data-testid="journal-newest"
             onClick={() => { if (!readingList.current) void openJournal(); }}>
             {locale === "fr" ? "Revenir aux plus récents" : "Return to newest"}
           </Button>
         </div>
-      )}
+      ) : null}
+      {trimmed && !history && !loading && !error ? (
+        <div className="flex flex-wrap gap-3">
+          <span role="status">
+            {locale === "fr"
+              ? "Fenêtre partielle · des lignes plus anciennes ont quitté la liste."
+              : "Partial window · older rows have left the list."}
+          </span>
+          {!nextCursor ? (
+            <Button
+              ref={newestButton}
+              data-testid="journal-restart-live"
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                if (!readingList.current) void openJournal();
+              }}
+            >
+              {locale === "fr" ? "Relire depuis les plus récents" : "Reload from newest"}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+      {!loading && !error && lastPageReceipt ? (
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span>{locale === "fr" ? "Dernière page lue" : "Last page read"}</span>
+          <time dateTime={lastPageReceipt.received_at}>
+            {new Date(lastPageReceipt.received_at).toLocaleString(locale === "fr" ? "fr-FR" : "en-US")}
+          </time>
+          <TechDetailsButton
+            label={locale === "fr" ? "Reçu de page" : "Page receipt"}
+            entries={[
+              { label: "Read receipt ID", value: lastPageReceipt.request_id },
+              { label: "Audit event ID", value: lastPageReceipt.audit_event_id },
+            ]}
+          />
+        </div>
+      ) : null}
       {!loading && !error && (
         <div className="flex flex-wrap items-center justify-between gap-3">
           <span ref={shownCount} tabIndex={-1} className="text-sm" data-testid="journal-shown-count">
@@ -723,7 +1065,7 @@ export function JournalView({
                     resource: selectedEvent.event.metadata.resource,
                     display_name: selectedEvent.event.metadata.resource_display_name,
                   },
-                  selectedEvent.index,
+                  resourceIndex(selectedEvent.event, selectedEvent.index),
                   locale,
                 ),
                 decisionLabel: decisionText(selectedEvent.event.metadata.decision),

@@ -22,6 +22,14 @@ mod validation;
 #[cfg(test)]
 use http::MaterialTestGate;
 
+#[cfg(test)]
+pub(crate) fn validate_control_request_url_for_test(
+    origin: &reqwest::Url,
+    path: &str,
+) -> ClientResult<reqwest::Url> {
+    http::validate_control_request_url(origin, path)
+}
+
 pub(crate) type ClientResult<T> = Result<T, HeldCreateClientError>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

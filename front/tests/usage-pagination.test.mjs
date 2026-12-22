@@ -266,6 +266,13 @@ test("PREC-024: pagination supports 1/10/25/50 sizes, 49/50/51 and 103 rows, lea
         await setImmediate();
         nodes = mounted.render({ navigation: navState });
         assert.deepEqual(extractRowDurations(nodes), [51]);
+        const row = nodes.find(n => n.type === "tr" && n.props.children?.[0]?.type === "td");
+        const cpu = row.props.children[3].props.children.join("");
+        assert.equal(
+          cpu.replace(/\s+/gu, " "),
+          locale === "fr" ? "5 100 mCPU·s" : "5,100 mCPU·s",
+          "FIAB-1175 / T5-15: 100 mCPU for 51 seconds",
+        );
         assert.match(extractRowNumbers(nodes)[0], /#51\b/);
       }
       mounted.unmount();
@@ -428,6 +435,12 @@ test("PREC-024: pagination supports 1/10/25/50 sizes, 49/50/51 and 103 rows, lea
     nodes = mounted.render({ navigation: navState });
     assert.equal(navState.cursors.length, 3);
     assert.deepEqual(extractRowDurations(nodes), [101, 102, 103]);
+
+    prevBtn().props.onClick();
+    await setImmediate();
+    nodes = mounted.render({ navigation: navState });
+    assert.equal(navState.cursors.length, 2, "FIAB-1418 / T7-25: previous page after returning to page three");
+    assert.deepEqual(extractRowDurations(nodes), Array.from({ length: 50 }, (_, i) => 51 + i));
 
     mounted.unmount();
   }

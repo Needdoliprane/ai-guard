@@ -76,6 +76,7 @@ import {
   humanPrincipalName,
   humanResourceLabel,
   humanRuntimeLabel,
+  humanAttentionKind,
   humanWorkerLabel,
   humanWorkerState,
 } from "../human-display.ts";
@@ -272,6 +273,13 @@ export function SessionsView({
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [loadedConversation, setConversation] = useState<SessionConversationViewV1 | null>(null);
   const conversation = loadedConversation?.session_id === selectedSessionId ? loadedConversation : null;
+  const reason = conversation?.status === "closed" ? conversation.closed_reason : null;
+  const closeNotice =
+    reason === "expired" ? (locale === "fr" ? "Échéance atteinte" : "Deadline reached")
+    : reason === "channel_lost" ? (locale === "fr" ? "Canal perdu" : "Channel lost")
+    : reason === "attempt_ended" ? (locale === "fr" ? "Tentative terminée" : "Attempt ended")
+    : reason === "broker_rotated" ? (locale === "fr" ? "Changement de broker" : "Broker changed")
+    : null;
   const [conversationRevision, refreshConversation] = useState(0);
   const [convLoading, setConvLoading] = useState(false);
   const [convError, setConvError] = useState<string | null>(null);
@@ -280,8 +288,19 @@ export function SessionsView({
     conversation && selectedSessionId === conversation.session_id
       ? `${conversation.session_id}:${conversation.input_epoch}`
       : null;
+  const visibleDraftKey = useRef(draftKey);
+  useEffect(() => {
+    visibleDraftKey.current = draftKey;
+  }, [draftKey]);
   const currentInstruction = draftKey ? instructionDrafts.get(draftKey) : undefined;
   const draft = currentInstruction?.text ?? "";
+  const instructionField = useRef<HTMLTextAreaElement>(null);
+  const pendingCaret = useRef<{
+    key: string;
+    start: number;
+    end: number;
+    direction: "forward" | "backward" | "none";
+  } | null>(null);
   const [sendingMsg, setSendingMsg] = useState(false);
   const pendingMessages = useRef(new Map<string, SessionMessageJourney>());
   const [lastReceipt, setLastReceipt] = useState<SessionMessageReceipt | null>(null);
@@ -319,6 +338,11 @@ export function SessionsView({
     () => targets.find((tg) => tg.launch_target_id === selectedTargetId) ?? null,
     [selectedTargetId, targets],
   );
+
+  useEffect(() => {
+    if (targetsLoading || targetsReadFailed || targetNext || launchBusy || prepareReceipt) return;
+    if (selectedTargetId && !selectedTarget) setSelectedTargetId("");
+  }, [launchBusy, prepareReceipt, selectedTarget, selectedTargetId, targetNext, targetsLoading, targetsReadFailed]);
 
   const targetOptions = useMemo<ComboboxOption[]>(
     () =>
@@ -896,6 +920,19 @@ export function SessionsView({
   };
 
   useEffect(() => {
+    const field = instructionField.current;
+    const key = visibleDraftKey.current;
+    if (field) {
+      pendingCaret.current =
+        key && field.ownerDocument?.activeElement === field
+          ? {
+              key,
+              start: field.selectionStart,
+              end: field.selectionEnd,
+              direction: field.selectionDirection,
+            }
+          : null;
+    }
     setConvError(null);
     setConversation(null);
     if (!canMessage || !selectedSessionId || !isNonNilCanonicalUuid(selectedSessionId)) {
@@ -909,11 +946,22 @@ export function SessionsView({
       view => { if (!signal.aborted) setConversation(view); },
       err => {
         if (!signal.aborted && !(err instanceof HumanSuperseded))
-          setConvError(err instanceof Error ? err.message : t("unavailable"));
+          setConvError((err instanceof Error && err.message.trim()) || t("unavailable"));
       },
     ).finally(() => { if (!signal.aborted) setConvLoading(false); });
     return () => controller.abort();
-  }, [api, canMessage, selectedSessionId, conversationRevision, t]);
+  }, [api, canMessage, selectedSessionId, conversationRevision, refreshSignal, t]);
+
+  useEffect(() => {
+    if (convLoading) return;
+    const caret = pendingCaret.current;
+    pendingCaret.current = null;
+    const field = instructionField.current;
+    if (!field || !caret || caret.key !== draftKey) return;
+    if (field.ownerDocument?.activeElement !== field.ownerDocument?.body) return;
+    field.focus({ preventScroll: true });
+    field.setSelectionRange(caret.start, caret.end, caret.direction);
+  }, [convLoading, draftKey]);
 
   const refreshAfterPersistentError = async (err: unknown) => {
     if (err instanceof HumanSuperseded || abortRef.current?.signal.aborted) return;
@@ -1136,7 +1184,7 @@ export function SessionsView({
         return next;
       });
       toast.success(locale === "fr" ? "Consigne enregistrée dans l’audit." : "Instruction recorded in audit.");
-      refreshConversation(n => n + 1);
+      if (visibleDraftKey.current === sentKey) refreshConversation(n => n + 1);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("unavailable"));
     } finally {
@@ -1162,6 +1210,11 @@ export function SessionsView({
   };
 
   const activeStep = launchReceipt ? 2 : prepareReceipt ? 1 : 0;
+  const lastMessage = conversation?.messages
+    ?.filter((message) => message.input_epoch === conversation.input_epoch)
+    .at(-1);
+  const latestSteps = lastMessage?.steps ?? [];
+  const latestState = latestSteps.at(-1)?.state;
   const draftBytes = useMemo(() => new TextEncoder().encode(draft).length, [draft]);
   const selectedSessionResource = useMemo(
     () => sessions.find((s) => s.resource.resource_id === selectedSessionId) ?? null,
@@ -2267,10 +2320,11 @@ export function SessionsView({
                           ? humanConversationStatus(conversation.status, locale)
                           : convLoading
                             ? t("loading")
-                            : locale === "fr"
-                              ? "Canal prêt"
-                              : "Channel ready"}
+                            : t("unavailable")}
                       </Badge>
+                      {closeNotice ? (
+                        <span className="text-xs">{closeNotice}</span>
+                      ) : null}
                       {conversation?.provider ? (
                         <span className="text-xs text-[var(--ink-secondary)]">{conversation.provider}</span>
                       ) : null}
@@ -2282,9 +2336,26 @@ export function SessionsView({
                     ) : null}
                   </div>
 
+                  {conversation?.messages_truncated ? (
+                    <p role="status" className="text-xs text-[var(--ink-muted)]">
+                      {locale === "fr"
+                        ? "Historique partiel · seules les dernières consignes sont fournies."
+                        : "Partial history · only the latest instructions are included."}
+                    </p>
+                  ) : conversation?.conversation && !conversation.messages?.length ? (
+                    <p className="text-xs text-[var(--ink-muted)]">
+                      {locale === "fr" ? "Aucune consigne enregistrée." : "No recorded instructions."}
+                    </p>
+                  ) : null}
+
+                  {latestState ? (
+                    <p role="status" className="text-sm font-medium">
+                      {locale === "fr" ? "Dernière étape de la consigne · " : "Latest instruction state · "}
+                      {humanDeliveryStep(latestState, locale)}
+                    </p>
+                  ) : null}
                   <ol className="grid grid-cols-5 gap-1.5 pt-1">
                     {CONVERSATION_STAGES.map((stage, i) => {
-                      const latestSteps = conversation?.messages?.at(-1)?.steps ?? [];
                       const reached = latestSteps.some((st) => st.state === stage);
                       return (
                         <li
@@ -2321,6 +2392,7 @@ export function SessionsView({
                           return next;
                         });
                       }}
+                      ref={instructionField}
                       data-testid="session-instruction-input"
                       placeholder={t("instructionPlaceholder")}
                       aria-label={t("instructionPlaceholder")}
@@ -2448,6 +2520,12 @@ export function SessionsView({
                       <Badge tone={workerTone(w.state)} dot>
                         {humanWorkerState(w.state, locale)}
                       </Badge>
+                      {w.allocation_inconsistent ? (
+                        <Badge tone="amber">{humanAttentionKind("worker_allocation_inconsistent", locale)}</Badge>
+                      ) : null}
+                      {w.last_observation?.oom_killed === true ? (
+                        <Badge tone="rose">{humanAttentionKind("worker_oom_killed", locale)}</Badge>
+                      ) : null}
                     </td>
                     <td data-label="Runtime">{humanRuntimeLabel(w.runtime_kind)}</td>
                     <td data-label="CPU / RAM" className="tabular-nums text-xs text-[var(--ink-secondary)]">
@@ -2456,7 +2534,7 @@ export function SessionsView({
                     </td>
                     <td data-label={t("date")}>
                       <RelativeTime
-                        iso={w.last_observation?.observed_at ?? w.observed_started_at}
+                        iso={w.last_observation?.observed_at ?? null}
                         className="text-xs text-[var(--ink-muted)]"
                       />
                     </td>

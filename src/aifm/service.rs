@@ -29,8 +29,9 @@ use crate::{
             PersistentWorkspaceDeleteResponseV1, PersistentWorkspaceListResponseV1,
             PersistentWorkspaceRecordV1, PersistentWorkspaceStateV1, UI_PROXY_PATH_PREFIX,
             UiProxyAccessError, UiTicketResponseV1, VerifiedUiProxySessionV1,
-            generate_proxy_hmac_key, validate_principal_id, workspace_checkpoint_target,
-            workspace_volume_name, workspace_workload_name,
+            confine_checkpoint_path, generate_proxy_hmac_key, validate_checkpoint_archive_name,
+            validate_principal_id, workspace_checkpoint_target, workspace_volume_name,
+            workspace_workload_name,
         },
         store::{
             ActivatePolicyOutcome, AifmStore, AifmStoreError, BeginJobCreateOutcome,
@@ -1949,14 +1950,7 @@ impl AifmService {
             return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
         }
         let backend = self.require_persistent_workspace_backend()?;
-        let ckpt_dir = self.state_dir.join("persistent-workspace-checkpoints");
-        std::fs::create_dir_all(&ckpt_dir)
-            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&ckpt_dir, std::fs::Permissions::from_mode(0o700));
-        }
+        let ckpt_dir = self.ensure_confined_checkpoints_dir()?;
         // OPUS-036: Refuse checkpoint capture fail-closed if the gateway volume lacks headroom
         // for a 64 MiB archive plus a 64 MiB SQLite WAL reserve.
         ensure_checkpoint_disk_headroom(&ckpt_dir, MIN_CHECKPOINT_DISK_FREE_BYTES)
@@ -1964,7 +1958,8 @@ impl AifmService {
         let _reservation = self.reserve_checkpoint_bytes(&ckpt_dir)?;
         let now = self.clock.now_unix();
         let (checkpoint_id, archive) = workspace_checkpoint_target(workspace_id, now);
-        let out_path = ckpt_dir.join(archive);
+        let out_path = confine_checkpoint_path(&ckpt_dir, &archive)
+            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
         let (sha256, size_bytes) = backend
             .checkpoint_workspace(&record, &out_path)
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
@@ -1990,9 +1985,44 @@ impl AifmService {
                 AifmServiceError::from(error)
             })?;
         for archive in pruned {
-            let _ = std::fs::remove_file(ckpt_dir.join(archive));
+            if let Ok(pruned_path) = confine_checkpoint_path(&ckpt_dir, &archive) {
+                let _ = std::fs::remove_file(pruned_path);
+            }
         }
         Ok(receipt)
+    }
+
+    fn ensure_confined_checkpoints_dir(&self) -> std::result::Result<PathBuf, AifmServiceError> {
+        let unavailable = || AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable);
+        if self
+            .state_dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(unavailable());
+        }
+        let canonical_state = std::fs::canonicalize(&self.state_dir).map_err(|_| unavailable())?;
+        let ckpt_dir = canonical_state.join("persistent-workspace-checkpoints");
+        if let Ok(meta) = std::fs::symlink_metadata(&ckpt_dir)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+        {
+            return Err(unavailable());
+        }
+        std::fs::create_dir_all(&ckpt_dir).map_err(|_| unavailable())?;
+        let meta = std::fs::symlink_metadata(&ckpt_dir).map_err(|_| unavailable())?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(unavailable());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&ckpt_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let canonical_ckpt = std::fs::canonicalize(&ckpt_dir).map_err(|_| unavailable())?;
+        if !canonical_ckpt.starts_with(&canonical_state) {
+            return Err(unavailable());
+        }
+        Ok(canonical_ckpt)
     }
 
     /// CLD-094: statvfs reads the node disk under an `emptyDir`, so the archives already in
@@ -2312,10 +2342,21 @@ impl AifmService {
             now,
         )?;
         let prefix = format!("ws-{workspace_id}-");
-        let archives = std::fs::read_dir(self.state_dir.join("persistent-workspace-checkpoints"));
-        for entry in archives.into_iter().flatten().flatten() {
-            if entry.file_name().to_string_lossy().starts_with(&prefix) {
-                let _ = std::fs::remove_file(entry.path());
+        if let Ok(ckpt_dir) = self.ensure_confined_checkpoints_dir()
+            && let Ok(archives) = std::fs::read_dir(&ckpt_dir)
+        {
+            for entry in archives.flatten() {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if name_str.starts_with(&prefix)
+                    && validate_checkpoint_archive_name(name_str).is_ok()
+                    && entry.file_type().is_ok_and(|ft| ft.is_file())
+                    && let Ok(confined) = confine_checkpoint_path(&ckpt_dir, name_str)
+                {
+                    let _ = std::fs::remove_file(confined);
+                }
             }
         }
         let ui_sessions_revoked = revoked_pre.saturating_add(revoked_post);

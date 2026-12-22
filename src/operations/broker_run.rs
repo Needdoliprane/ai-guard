@@ -226,7 +226,7 @@ impl RunCommand {
             timeout_seconds,
             capture_output,
         })?;
-        eprintln!("Operation: {operation_id}");
+        eprintln!("Operation: {}", operation_id.hyphenated());
         let client = match (
             self.broker_selection,
             self.broker_config,

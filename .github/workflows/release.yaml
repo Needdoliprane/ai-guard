@@ -376,7 +376,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.verify.outputs.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Produce and re-verify the release manifest and the CycloneDX SBOM
         shell: bash
@@ -764,12 +764,12 @@ jobs:
       VERIFIED_ASSETS_SHA256: ${{ needs.archive_checks.outputs.assets_sha256 }}
       LICENSE_SHA256: ${{ needs.verify.outputs.license_sha256 }}
       NOTICE_SHA256: ${{ needs.verify.outputs.notice_sha256 }}
-      RENDER_SCRIPT_SHA256: 96b8b5dba714dc40cfab509752543c965aa2a341d4931f2e6e61f530eef363bc
+      RENDER_SCRIPT_SHA256: b98a4ecc8f7f988f8518567659f5ac7db85cf8b1cddeb4e0b8c82fdefdd4095a
     steps:
       - name: Check out repository with full Git history for ovpt.release.v1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.verify.outputs.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: false

@@ -292,7 +292,7 @@ fn serve_enforcer_selection(
 fn command_id(value: Option<Uuid>) -> Result<Uuid> {
     let value = value.unwrap_or_else(Uuid::new_v4);
     ensure!(!value.is_nil(), "operation identities must not be nil");
-    eprintln!("Command: {value}");
+    eprintln!("Command: {}", value.hyphenated());
     Ok(value)
 }
 
@@ -467,7 +467,7 @@ pub async fn execute(args: BrokerArgs) -> Result<()> {
         BrokerCommand::Submit(args) => {
             let operation_id = args.operation_id.unwrap_or_else(Uuid::new_v4);
             ensure!(!operation_id.is_nil(), "operation identity must not be nil");
-            eprintln!("Operation: {operation_id}");
+            eprintln!("Operation: {}", operation_id.hyphenated());
             let execution = match args.client {
                 Some(client) => {
                     ensure!(
