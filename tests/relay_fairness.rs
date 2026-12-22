@@ -1089,11 +1089,16 @@ async fn expired_bodies_do_not_hold_capacity_at_shipped_limits() {
     assert_reopens_valid(&path, "tenant-a", SHIPPED_EVENTS);
 }
 
-/// Three small bodies with a three-second TTL fill the sender share of `w`.
-async fn fill_expiring(w: &World, grant: &RelayGrantV1, count: usize) -> Vec<RelaySendV1> {
+/// Small bodies with a bounded TTL fill the sender share of `w`.
+async fn fill_expiring_with_ttl(
+    w: &World,
+    grant: &RelayGrantV1,
+    count: usize,
+    ttl_seconds: u32,
+) -> Vec<RelaySendV1> {
     let mut sent = Vec::new();
     for index in 0..count {
-        let input = message(grant, 3, &format!("{MARKER} expiring {index}"));
+        let input = message(grant, ttl_seconds, &format!("{MARKER} expiring {index}"));
         let (status, answer) = relay_send(&w.app, &w.token_a1, &input).await;
         assert_eq!(status, StatusCode::CREATED, "{answer}");
         sent.push(input);
@@ -1105,8 +1110,21 @@ async fn fill_expiring(w: &World, grant: &RelayGrantV1, count: usize) -> Vec<Rel
     );
     sent
 }
+
+/// Three small bodies with a three-second TTL fill the sender share of `w`.
+async fn fill_expiring(w: &World, grant: &RelayGrantV1, count: usize) -> Vec<RelaySendV1> {
+    fill_expiring_with_ttl(w, grant, count, 3).await
+}
+
+async fn until_expired_after(ttl_seconds: u32) {
+    tokio::time::sleep(std::time::Duration::from_millis(
+        u64::from(ttl_seconds) * 1000 + 300,
+    ))
+    .await;
+}
+
 async fn until_expired() {
-    tokio::time::sleep(std::time::Duration::from_millis(3200)).await;
+    until_expired_after(3).await;
 }
 
 #[tokio::test]
@@ -1301,8 +1319,11 @@ async fn largest_cleanup_batch_dates_every_fact_after_the_previous_one_and_reope
     let path = w.path_a();
     let tasks = directed(&w.a1, &w.a2, "tasks");
     authorize(&w.app, &tasks).await;
-    fill_expiring(&w, &tasks, 33).await;
-    until_expired().await;
+    // 33 sequential audited relay sends can take >10 s on loaded NAS CI runners;
+    // keep all 33 bodies alive during the fill, then wait until all 33 have expired.
+    const LARGE_BATCH_TTL_SECONDS: u32 = 25;
+    fill_expiring_with_ttl(&w, &tasks, 33, LARGE_BATCH_TTL_SECONDS).await;
+    until_expired_after(LARGE_BATCH_TTL_SECONDS).await;
 
     let head = w.a.head().unwrap();
     let trigger = message(&tasks, 60, "after the largest batch");
