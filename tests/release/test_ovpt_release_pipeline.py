@@ -204,6 +204,7 @@ class TestOvptReleasePipeline(unittest.TestCase):
 
             out_md = tdir / "release-notes-v26.12.20.0-rc.0.md"
             out_json = tdir / "release-manifest-v26.12.20.0-rc.0.json"
+            head_sha = _run_git(REPO_ROOT, "rev-parse", "HEAD")
 
             proc = subprocess.run(
                 [
@@ -214,7 +215,7 @@ class TestOvptReleasePipeline(unittest.TestCase):
                     "--tag",
                     "v26.12.20.0-rc.0",
                     "--commit-sha",
-                    "ea39f9271ae68206fefb0c647887f921f1aba17f",
+                    head_sha,
                     "--released-at",
                     "2026-12-20T12:00:00Z",
                     "--prerelease",
