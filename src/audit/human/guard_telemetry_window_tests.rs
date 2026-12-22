@@ -561,3 +561,28 @@ fn fiab_743_guard_telemetry_4096_future_rows_do_not_hide_in_window_observation()
     }
     Ok(())
 }
+
+#[test]
+fn fiab_1472_latency_percentiles_sorts_once_and_preserves_exact_values() {
+    // Empty slice -> (None, None)
+    let mut empty: Vec<u64> = Vec::new();
+    assert_eq!(latency_percentiles(&mut empty), (None, None));
+
+    // Singleton -> identical p50 and p95 rounded to 0.1 ms
+    let mut one = vec![1_250];
+    assert_eq!(latency_percentiles(&mut one), (Some(1.3), Some(1.3)));
+
+    // Unsorted 20-element population: latency_percentiles sorts once in-place
+    // and reads both ranks via immutable percentile_ms(&[u64], pct).
+    let mut samples: Vec<u64> = (1..=20).rev().map(|n| n * 1_000).collect();
+    let (p50, p95) = latency_percentiles(&mut samples);
+    assert!(
+        samples.windows(2).all(|w| w[0] <= w[1]),
+        "FIAB-1472: latency_percentiles must sort samples in-place once"
+    );
+    assert_eq!(p50, Some(10.0), "FIAB-1472: exact p50 on 20 samples");
+    assert_eq!(p95, Some(19.0), "FIAB-1472: exact p95 on 20 samples");
+    // Immutable slice reader must agree without mutating
+    assert_eq!(percentile_ms(&samples, 0.50), p50);
+    assert_eq!(percentile_ms(&samples, 0.95), p95);
+}

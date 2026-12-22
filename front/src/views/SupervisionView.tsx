@@ -68,17 +68,25 @@ type DetailItem =
   | { kind: "broker"; item: HumanBroker; index: number }
   | { kind: "resource"; item: HumanResource; index: number };
 
+export type AttentionTarget = { kind: "worker" | "broker"; id: string };
+
 export function SupervisionView({
+  initialTarget,
   api,
   context,
   principal,
   refreshSignal,
+  initialSearch = "",
+  onSearchChange,
   onNavigate,
 }: {
   api: HumanApiClient;
   context: HumanContext;
   principal: Principal;
   refreshSignal: number;
+  initialSearch?: string;
+  onSearchChange?: (term: string) => void;
+  initialTarget?: AttentionTarget;
   onNavigate?: (view: string) => void;
 }) {
   const { t, locale } = useI18n();
@@ -91,7 +99,7 @@ export function SupervisionView({
     : "Heartbeat from a previous incarnation";
   const defaultTab = canWorkers ? "workers" : canBrokers ? "brokers" : "resources";
   const [tab, setTab] = useState<string>(defaultTab);
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useState(initialSearch);
   const [pages, setPages] = useState<{
     workers: RegistryWindow<HumanWorker> | null; resources: RegistryWindow<HumanResource> | null;
   }>({ workers: null, resources: null });
@@ -101,6 +109,8 @@ export function SupervisionView({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [detail, setDetail] = useState<DetailItem | null>(null);
+  const [pendingTarget, setPendingTarget] = useState(initialTarget);
+  const [targetMissing, setTargetMissing] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const windowRef = useRef(pages);
   const pending = useRef(false);
@@ -181,6 +191,40 @@ export function SupervisionView({
     void load();
     return () => abortRef.current?.abort();
   }, [load, refreshSignal]);
+
+  useEffect(() => {
+    if (!pendingTarget || loading || error) return;
+    if (detail) {
+      setPendingTarget(undefined);
+      setTargetMissing(false);
+      return;
+    }
+    if (pendingTarget.kind === "worker") {
+      const list = workers ?? [];
+      const index = list.findIndex((row) => row.worker_id === pendingTarget.id);
+      const item = list[index];
+      if (item) {
+        setTab("workers");
+        setDetail({ kind: "worker", item, index });
+      } else {
+        setTargetMissing(true);
+        return;
+      }
+    } else {
+      const list = brokers ?? [];
+      const index = list.findIndex((row) => row.broker_id === pendingTarget.id);
+      const item = list[index];
+      if (item) {
+        setTab("brokers");
+        setDetail({ kind: "broker", item, index });
+      } else {
+        setTargetMissing(true);
+        return;
+      }
+    }
+    setTargetMissing(false);
+    setPendingTarget(undefined);
+  }, [pendingTarget, loading, error, detail, workers, brokers]);
 
   function continuation(source: "workers" | "resources", cap: number) {
     const window = pages[source];
@@ -305,7 +349,10 @@ export function SupervisionView({
           <input
             type="search"
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              onSearchChange?.(e.target.value);
+            }}
             data-testid="supervision-search-input"
             placeholder={t("filterPlaceholder")}
             aria-label={t("filterPlaceholder")}
@@ -313,6 +360,14 @@ export function SupervisionView({
           />
         </div>
       </div>
+
+      {targetMissing ? (
+        <p role="status">
+          {locale === "fr"
+            ? "L’élément choisi est hors de la liste chargée."
+            : "The selected item is not in the loaded list."}
+        </p>
+      ) : null}
 
       {!loading && error ? (
         <div

@@ -1059,11 +1059,11 @@ export function formatRelativeTime(
   if (absSec < 60) {
     return { relative: rtf.format(diffSec, "second"), exact };
   }
-  const diffMin = Math.round(diffSec / 60);
+  const diffMin = Math.round((ts - nowMs) / 60_000);
   if (Math.abs(diffMin) < 60) {
     return { relative: rtf.format(diffMin, "minute"), exact };
   }
-  const diffHour = Math.round(diffMin / 60);
+  const diffHour = Math.round((ts - nowMs) / 3_600_000);
   if (Math.abs(diffHour) < 24) {
     return { relative: rtf.format(diffHour, "hour"), exact };
   }

@@ -378,16 +378,23 @@ fn format_rfc3339_ms(ms: i64) -> String {
         .to_rfc3339()
 }
 
-fn percentile_ms(samples_us: &mut [u64], pct: f64) -> Option<f64> {
+fn percentile_ms(samples_us: &[u64], pct: f64) -> Option<f64> {
     if samples_us.is_empty() {
         return None;
     }
-    samples_us.sort_unstable();
     let idx = (((samples_us.len() as f64) * pct).ceil() as usize)
         .saturating_sub(1)
         .min(samples_us.len() - 1);
     let ms = (samples_us[idx] as f64) / 1_000.0;
     Some((ms * 10.0).round() / 10.0)
+}
+
+fn latency_percentiles(samples_us: &mut [u64]) -> (Option<f64>, Option<f64>) {
+    samples_us.sort_unstable();
+    (
+        percentile_ms(samples_us, 0.50),
+        percentile_ms(samples_us, 0.95),
+    )
 }
 
 /// Truncate `raw` so its UTF-16 code-unit length (matching JS `string.length` in
@@ -990,17 +997,19 @@ impl Store {
                 }
             }
 
-            let latency_ms = GuardLatencySummaryV1 {
-                samples: all_durations_us.len() as u64,
-                p50: percentile_ms(&mut all_durations_us, 0.50),
-                p95: percentile_ms(&mut all_durations_us, 0.95),
+            let latency_ms = {
+                let (p50, p95) = latency_percentiles(&mut all_durations_us);
+                GuardLatencySummaryV1 {
+                    samples: all_durations_us.len() as u64,
+                    p50,
+                    p95,
+                }
             };
             let buckets: Vec<GuardTelemetryBucketV1> = accs
                 .into_iter()
                 .map(|mut b| {
                     let count = b.allow + b.deny + b.require_approval;
-                    let p50_ms = percentile_ms(&mut b.durations_us, 0.50);
-                    let p95_ms = percentile_ms(&mut b.durations_us, 0.95);
+                    let (p50_ms, p95_ms) = latency_percentiles(&mut b.durations_us);
                     GuardTelemetryBucketV1 {
                         start_at: b.start_at.to_rfc3339(),
                         end_at: b.end_at.to_rfc3339(),

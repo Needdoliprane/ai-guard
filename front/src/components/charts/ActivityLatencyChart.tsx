@@ -94,6 +94,9 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
                             <strong>{row.unspecified.toLocaleString(numTag)}</strong>
                           </div>
                         ) : null}
+                        {showLatency && row.p50Ms == null && row.p95Ms == null && row.allow + row.deny + row.review > 0 ? (
+                          <p>{locale === "fr" ? "Durée non mesurée" : "Duration not measured"}</p>
+                        ) : null}
                         {showLatency && (row.p50Ms != null || row.p95Ms != null) ? (
                           <div className="border-t border-[var(--border)] pt-1 mt-1 space-y-0.5">
                             {row.p50Ms != null ? (

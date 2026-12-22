@@ -20,7 +20,18 @@ import { can } from "../access-model.ts";
 import { type HumanSummary, type SummaryWindow } from "../summary-model.ts";
 import type { JournalTrends, TrendWindow } from "../journal-trends-model.ts";
 import type { GuardTelemetry, GuardTelemetryWindow } from "../guard-telemetry-model.ts";
-import { formatCount, formatGroupedInteger, formatPerSecond, formatGibSeconds, humanAttentionKind, humanTenantName } from "../human-display.ts";
+import {
+  formatCount,
+  formatGroupedInteger,
+  formatPerSecond,
+  formatGibSeconds,
+  humanAttentionKind,
+  humanBrokerState,
+  humanRuntimeLabel,
+  humanTenantName,
+  humanWorkerState,
+} from "../human-display.ts";
+import type { AttentionTarget } from "./SupervisionView.tsx";
 import { overviewVerdicts } from "../overview-verdicts.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card, CardHeader, KpiCard } from "../ui/Card.tsx";
@@ -99,20 +110,23 @@ export function OverviewView({
   onOpenSimulator?: () => void;
   onOpenHealth?: () => void;
   onOpenEgressWizard?: () => void;
-  onNavigate: (view: string) => void;
+  onNavigate: (view: string, target?: AttentionTarget) => void;
   onAccessDoubt: () => void;
   onPendingApprovalsCount?: (count: number) => void;
 }) {
   const { t, locale } = useI18n();
+  const [telemetryUnavailable, setTelemetryUnavailable] = useState(false);
   const [period, setPeriod] = useState<OverviewPeriod>("24h");
   const [cadenceMs, setCadenceMs] = useState<number>(120000);
   const [summary, setSummary] = useState<HumanSummary | null>(null);
   const [trends, setTrends] = useState<JournalTrends | null>(null);
   const [telemetry, setTelemetry] = useState<GuardTelemetry | null>(null);
+  const [showAllFacts, setShowAllFacts] = useState(false);
   const [pendingCount, setPendingCount] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const reading = useRef(false);
 
   const canSummary = can(context, "summary_read");
   const canTrends = can(context, "journal_trends_read");
@@ -123,6 +137,7 @@ export function OverviewView({
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    reading.current = true;
     if (!summary) {
       setError(null);
       setLoading(true);
@@ -137,6 +152,7 @@ export function OverviewView({
     ]);
 
     if (controller.signal.aborted) return;
+    reading.current = false;
 
     if (summaryRes.status === "fulfilled") {
       setError(null);
@@ -162,8 +178,10 @@ export function OverviewView({
     }
 
     if (telemetryRes.status === "fulfilled") {
+      setTelemetryUnavailable(false);
       setTelemetry(telemetryRes.value);
     } else if (!(telemetryRes.reason instanceof HumanSuperseded)) {
+      setTelemetryUnavailable(true);
       setTelemetry(null);
     }
 
@@ -190,13 +208,18 @@ export function OverviewView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [context.id, period, refreshSignal]);
 
+  const latestLoad = useRef(loadData);
+  useEffect(() => {
+    latestLoad.current = loadData;
+  }, [loadData]);
+
   useEffect(() => {
     if (cadenceMs <= 0 || api.readBudgetStopped) return;
     const timer = setInterval(() => {
-      if (document.visibilityState === "visible") void loadData();
+      if (document.visibilityState === "visible" && !reading.current) void latestLoad.current();
     }, cadenceMs);
     return () => clearInterval(timer);
-  }, [cadenceMs, api.readBudgetStopped, loadData]);
+  }, [cadenceMs, api.readBudgetStopped, context.id, period]);
 
   const verdictData = overviewVerdicts(period, summary, telemetry);
   const totalVerdicts = verdictData
@@ -250,6 +273,11 @@ export function OverviewView({
   const brokersSec = summary?.sections.brokers.status === "ready" ? summary.sections.brokers.data : null;
   const usage = summary?.period.window === period ? summary.sections.usage : undefined;
   const quotaSec = summary?.sections.quota.status === "ready" ? summary.sections.quota.data : null;
+  const measuredScope = telemetry?.buckets.reduce((n, b) => n + b.count, 0) ?? 0;
+  const latencyCoverage =
+    telemetry && telemetry.latency_ms.samples > 0 && telemetry.latency_ms.samples < measuredScope
+      ? `${telemetry.latency_ms.samples}/${measuredScope}${locale === "fr" ? " durées mesurées" : " measured durations"}`
+      : null;
   const resourcesSec = summary?.sections.resources.status === "ready" ? summary.sections.resources.data : null;
   const membershipsSec = summary?.sections.memberships.status === "ready" ? summary.sections.memberships.data : null;
   const attentionSec = summary?.sections.attention.status === "ready" ? summary.sections.attention.data : null;
@@ -262,6 +290,12 @@ export function OverviewView({
     if (!resourcesSec) return null;
     return Object.values(resourcesSec.by_kind).reduce((acc, v) => acc + BigInt(v), 0n);
   }, [resourcesSec]);
+
+  const renderWorkerCounts = (states: Readonly<Record<string, string>>, held: string) =>
+    [
+      ...Object.entries(states).map(([state, n]) => `${humanWorkerState(state, locale)} ${formatGroupedInteger(n, locale)}`),
+      `${locale === "fr" ? "Réservations " : "Reservations "}${formatGroupedInteger(held, locale)}`,
+    ].join(" · ");
 
   const activeWorkersCount = useMemo(() => {
     if (!workersSec) return null;
@@ -276,7 +310,20 @@ export function OverviewView({
     return BigInt(brokersSec.by_state.current ?? "0");
   }, [brokersSec]);
 
+  const partialSummary =
+    !verdictData &&
+    summary?.period.window === period &&
+    summary.sections.decisions.status === "ready" &&
+    !summary.sections.decisions.data.complete
+      ? summary.sections.decisions.data
+      : null;
   const tenantLabel = humanTenantName(context, locale);
+  const cadenceOptions = [
+    { value: "30000", label: `${t("autoRefresh")} · ${t("every30s")}` },
+    { value: "120000", label: `${t("autoRefresh")} · ${t("every2m")}` },
+    { value: "0", label: t("manual") },
+  ];
+  const cadenceLabel = cadenceOptions.find((item) => item.value === String(cadenceMs))?.label;
 
   return (
     <div className="space-y-6">
@@ -319,7 +366,11 @@ export function OverviewView({
                 type="button"
                 aria-pressed={period === win}
                 data-testid={`overview-period-${win}`}
-                onClick={() => setPeriod(win)}
+                onClick={() => {
+                  if (period === win) return;
+                  setLoading(true);
+                  setPeriod(win);
+                }}
                 className={cn(
                   "rounded-lg px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer",
                   period === win
@@ -335,14 +386,10 @@ export function OverviewView({
           <RadixSelect
             value={String(cadenceMs)}
             onValueChange={(v) => setCadenceMs(Number(v))}
-            ariaLabel={t("autoRefresh")}
+            ariaLabel={`${locale === "fr" ? "Actualisation" : "Refresh interval"} · ${cadenceLabel ?? t("autoRefresh")}`}
             placeholder={t("autoRefresh")}
             className="h-9 text-xs"
-            options={[
-              { value: "30000", label: `${t("autoRefresh")} · ${t("every30s")}` },
-              { value: "120000", label: `${t("autoRefresh")} · ${t("every2m")}` },
-              { value: "0", label: t("manual") },
-            ]}
+            options={cadenceOptions}
           />
         </div>
       </div>
@@ -427,6 +474,14 @@ export function OverviewView({
         </div>
       ) : null}
 
+      {telemetryUnavailable && !telemetry && trends ? (
+        <p role="status" className="text-sm text-[var(--amber-ink)]">
+          {locale === "fr"
+            ? "Télémétrie indisponible. Le graphique présente les événements du journal sans mesure de latence."
+            : "Telemetry unavailable. The chart shows journal events without latency measurements."}
+        </p>
+      ) : null}
+
       {/* Smart KPI Row — Disciplined 4-card max symmetrical row (zero orphan gaps!) */}
       {loading && !summary ? (
         <KpiGridSkeleton count={4} />
@@ -458,10 +513,10 @@ export function OverviewView({
                 <KpiCard
                   key="latency"
                   label={`${t("latencyP95")} · ${windowLabel(telemetry.window)}`}
-                  value={`${telemetry.latency_ms.p95.toFixed(1)} ms`}
+                  value={`${telemetry.latency_ms.p95.toLocaleString(locale === "fr" ? "fr-FR" : "en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} ms`}
                   sublabel={
                     telemetry.latency_ms.p50 != null
-                      ? `p50 ${telemetry.latency_ms.p50.toFixed(1)} ms · ${samplesText}`
+                      ? `p50 ${telemetry.latency_ms.p50.toLocaleString(locale === "fr" ? "fr-FR" : "en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} ms · ${samplesText}`
                       : samplesText
                   }
                   icon={<Gauge className="h-4 w-4" />}
@@ -562,6 +617,42 @@ export function OverviewView({
         </div>
       )}
 
+      {workersSec ? (
+        <details className="rounded-xl border border-[var(--border)] p-4 text-sm">
+          <summary className="cursor-pointer">
+            {locale === "fr" ? "Flotte par groupe de lancement" : "Fleet by launch group"}
+          </summary>
+          <p className="my-2">{renderWorkerCounts(workersSec.by_state, workersSec.quota_held)}</p>
+          {!workersSec.groups_complete ? (
+            <p role="status">
+              {locale === "fr"
+                ? "Liste des groupes partielle. Les comptes ci-dessus couvrent toute la flotte enregistrée."
+                : "Partial list of groups. Counts above cover the entire registered fleet."}
+            </p>
+          ) : null}
+          <ul className="space-y-2">
+            {workersSec.groups.map((group, i) => (
+              <li key={i}>
+                <span>{humanRuntimeLabel(group.runtime_kind)} #{i + 1} · </span>
+                <span>
+                  {group.broker
+                    ? humanBrokerState(group.broker.state, locale)
+                    : group.association === "unregistered"
+                      ? locale === "fr"
+                        ? "Autorité non enregistrée"
+                        : "Unregistered authority"
+                      : locale === "fr"
+                        ? "Rattachement inconnu"
+                        : "Association unknown"}
+                </span>
+                {" · "}
+                {renderWorkerCounts(group.by_state, group.quota_held)}
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
+
       {(usage?.status === "ready" || usage?.status === "unavailable") ? (
         <Card>
           <div className="space-y-2 p-5 text-sm" data-testid="overview-usage">
@@ -617,12 +708,33 @@ export function OverviewView({
             }
           />
           <div className="px-5 pb-5 flex-1 flex items-center">
-            {loading && !summary ? (
-              <Skeleton className="h-44 w-full" />
+            {loading && !verdictData ? (
+              summary ? (
+                <p role="status" className="py-8 text-center text-sm">{t("loading")}</p>
+              ) : (
+                <Skeleton className="h-44 w-full" />
+              )
             ) : (
               <div className="w-full">
                 {verdictData ? (
                   <VerdictDistributionChart data={verdictData} />
+                ) : partialSummary ? (
+                  <div className="p-3 text-sm" role="status">
+                    <p>{locale === "fr" ? "Décompte partiel du journal" : "Partial journal counts"}</p>
+                    {partialSummary.oldest_counted_at ? (
+                      <p>
+                        {locale === "fr" ? "Plus ancienne réception comptée " : "Oldest counted receipt "}
+                        <time dateTime={partialSummary.oldest_counted_at}>{partialSummary.oldest_counted_at}</time>
+                      </p>
+                    ) : null}
+                    <ul>
+                      {(["allow", "deny", "review"] as const).map((key) => (
+                        <li key={key}>
+                          {t(key)} · {formatGroupedInteger(partialSummary.by_outcome[key] ?? "0", locale)}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
                 ) : (
                   <p className="py-8 text-center text-sm text-[var(--ink-muted)]">{t("unavailable")}</p>
                 )}
@@ -637,11 +749,29 @@ export function OverviewView({
             subtitle={activityWindow && `${activitySubtitle} · ${windowLabel(activityWindow)}`}
             icon={<Activity className="h-4 w-4" />}
           />
+          {!telemetry?.buckets.length && trends?.read_receipt ? (
+            <div className="flex flex-wrap items-center gap-2 px-5 pb-3 text-xs">
+              <span>{locale === "fr" ? "Tendances évaluées le " : "Trends evaluated at "}</span>
+              <time dateTime={trends.evaluated_at}>{trends.evaluated_at}</time>
+              <TechDetailsButton
+                label={locale === "fr" ? "Reçu des tendances" : "Trends receipt"}
+                entries={[
+                  { label: "Read receipt ID", value: trends.read_receipt.request_id },
+                  { label: "Audit event ID", value: trends.read_receipt.audit_event_id },
+                ]}
+              />
+            </div>
+          ) : null}
           <div className="px-5 pb-5 flex-1">
             {loading && activityPoints.length === 0 ? (
               <Skeleton className="h-56 w-full" />
             ) : activityPoints.length > 0 ? (
-              <ActivityLatencyChart points={activityPoints} showLatency={telemetry !== null} />
+              <>
+                {latencyCoverage ? (
+                  <p className="pb-2 text-xs text-[var(--ink-muted)]" role="status">{latencyCoverage}</p>
+                ) : null}
+                <ActivityLatencyChart points={activityPoints} showLatency={telemetry !== null} />
+              </>
             ) : (
               <div className="flex h-56 flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border)] bg-[var(--bg-subtle)]/40 text-center px-4">
                 <Activity className="h-6 w-6 text-[var(--ink-muted)]" aria-hidden="true" />
@@ -701,6 +831,23 @@ export function OverviewView({
               }
             />
             <div className="px-5 pb-5">
+              {attentionSec.items.length > 6 ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  aria-expanded={showAllFacts}
+                  onClick={() => setShowAllFacts((previous) => !previous)}
+                >
+                  {showAllFacts
+                    ? locale === "fr"
+                      ? "Réduire les points d’attention"
+                      : "Collapse attention items"
+                    : locale === "fr"
+                      ? `Voir les ${attentionSec.items.length} faits reçus`
+                      : `View ${attentionSec.items.length} received items`}
+                </Button>
+              ) : null}
               {attentionSec.items.length === 0 ? (
                 <div className="flex items-center gap-3 rounded-xl border border-[var(--emerald-border)] bg-[var(--emerald-bg)]/60 px-4 py-3 text-xs text-[var(--emerald-ink)]">
                   <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -708,7 +855,7 @@ export function OverviewView({
                 </div>
               ) : (
                 <ul className="divide-y divide-[var(--border)] rounded-xl border border-[var(--border)]">
-                  {attentionSec.items.slice(0, 6).map((item, i) => (
+                  {(showAllFacts ? attentionSec.items : attentionSec.items.slice(0, 6)).map((item, i) => (
                     <li
                       key={`${item.kind}-${item.subject_id}-${i}`}
                       className="flex items-center justify-between gap-3 px-4 py-3 text-xs"
@@ -721,7 +868,11 @@ export function OverviewView({
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
                         <RelativeTime iso={item.at} className="text-[var(--ink-muted)]" />
-                        <Button variant="ghost" size="sm" onClick={() => onNavigate("supervision")}>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => onNavigate("supervision", { kind: item.subject_kind, id: item.subject_id })}
+                        >
                           {t("inspect")}
                         </Button>
                       </div>

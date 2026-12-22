@@ -436,6 +436,12 @@ test("PREC-024: pagination supports 1/10/25/50 sizes, 49/50/51 and 103 rows, lea
     assert.equal(navState.cursors.length, 3);
     assert.deepEqual(extractRowDurations(nodes), [101, 102, 103]);
 
+    prevBtn().props.onClick();
+    await setImmediate();
+    nodes = mounted.render({ navigation: navState });
+    assert.equal(navState.cursors.length, 2, "FIAB-1418 / T7-25: previous page after returning to page three");
+    assert.deepEqual(extractRowDurations(nodes), Array.from({ length: 50 }, (_, i) => 51 + i));
+
     mounted.unmount();
   }
 });

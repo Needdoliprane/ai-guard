@@ -28,8 +28,10 @@ export const VerdictDistributionChart = memo(function VerdictDistributionChart({
 
   const slices = [
     { key: "allow", name: t("allow"), value: data.allow, color: "var(--emerald-solid)", dotClass: "bg-[var(--emerald-solid)]" },
-    { key: "require_approval", name: t("requireApproval"), value: data.requireApproval, color: "var(--amber-solid)", dotClass: "bg-[var(--amber-solid)]" },
-    ...(data.review ? [{ key: "review", name: t("review"), value: data.review, color: "var(--indigo-solid)", dotClass: "bg-[var(--indigo-solid)]" }] : []),
+    ...(data.review == null || data.requireApproval > 0
+      ? [{ key: "require_approval", name: t("requireApproval"), value: data.requireApproval, color: "var(--amber-solid)", dotClass: "bg-[var(--amber-solid)]" }]
+      : []),
+    ...(data.review != null ? [{ key: "review", name: t("review"), value: data.review, color: "var(--indigo-solid)", dotClass: "bg-[var(--indigo-solid)]" }] : []),
     { key: "deny", name: t("deny"), value: data.deny, color: "var(--rose-solid)", dotClass: "bg-[var(--rose-solid)]" },
   ];
 

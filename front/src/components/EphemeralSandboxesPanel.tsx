@@ -419,7 +419,7 @@ export function EphemeralSandboxesPanel({
                       className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg)] border border-[var(--border)]/60"
                       role="progressbar"
                       aria-valuenow={Math.max(1, stageIdx + 1)}
-                      aria-valuemin={1}
+                      aria-valuemin={0}
                       aria-valuemax={EPHEMERAL_SANDBOX_STAGES.length}
                       aria-label={locale === "fr" ? "Progression du cycle de vie" : "Lifecycle progress"}
                     >

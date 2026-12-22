@@ -55,6 +55,14 @@ function provenanceLabel(provenance: HumanEvent["metadata"]["provenance"], local
   return locale === "fr" ? "Inféré" : "Inferred";
 }
 
+export function eventCoverageLabel(coverage: HumanEvent["metadata"]["coverage"], locale: Locale): string {
+  const values =
+    locale === "fr"
+      ? { native: "Native", observed: "Observée", generic: "Générique", partial: "Partielle" }
+      : { native: "Native", observed: "Observed", generic: "Generic", partial: "Partial" };
+  return values[coverage] ?? "";
+}
+
 export function journalResourceIndex(events: readonly HumanEvent[]) {
   const ordinals = new Map<string, number>();
   const key = ({ metadata: { resource } }: HumanEvent) => resource.kind + ":" + resource.resource_id;
@@ -70,8 +78,8 @@ export function formatAuditEventsCsv(
 ): string {
   const headers =
     locale === "fr"
-      ? ["Date (UTC)", "Événement", "Acteur", "Ressource", "Provenance", "Décision", "Source", "Espace métier"]
-      : ["Timestamp (UTC)", "Event", "Actor", "Resource", "Provenance", "Decision", "Source", "Data workspace"];
+      ? ["Date (UTC)", "Événement", "Acteur", "Ressource", "Provenance", "Décision", "Source", "Couverture", "Espace métier"]
+      : ["Timestamp (UTC)", "Event", "Actor", "Resource", "Provenance", "Decision", "Source", "Coverage", "Data workspace"];
 
   const rows = [headers.map(sanitizeCsvCell).join(",")];
   for (let idx = 0; idx < events.length; idx++) {
@@ -95,6 +103,7 @@ export function formatAuditEventsCsv(
         provenanceLabel(ev.metadata.provenance, locale),
         decisionLabel(ev.metadata.decision, locale),
         humanEventSource(ev.metadata.source, locale),
+        eventCoverageLabel(ev.metadata.coverage, locale),
         formatDataWorkspaceLabel(ev.metadata.data_workspace_slug, ev.metadata.data_workspace_id, locale) ?? "",
       ]
         .map(sanitizeCsvCell)
@@ -124,8 +133,8 @@ export function formatAuditEventsMarkdown(
 
   const headers =
     locale === "fr"
-      ? ["Date (UTC)", "Événement", "Acteur", "Ressource", "Provenance", "Décision", "Source", "Espace métier"]
-      : ["Timestamp (UTC)", "Event", "Actor", "Resource", "Provenance", "Decision", "Source", "Data workspace"];
+      ? ["Date (UTC)", "Événement", "Acteur", "Ressource", "Provenance", "Décision", "Source", "Couverture", "Espace métier"]
+      : ["Timestamp (UTC)", "Event", "Actor", "Resource", "Provenance", "Decision", "Source", "Coverage", "Data workspace"];
 
   lines.push(`| ${headers.join(" | ")} |`);
   lines.push(`| ${headers.map(() => "---").join(" | ")} |`);
@@ -150,6 +159,7 @@ export function formatAuditEventsMarkdown(
       provenanceLabel(ev.metadata.provenance, locale),
       decisionLabel(ev.metadata.decision, locale),
       humanEventSource(ev.metadata.source, locale),
+      eventCoverageLabel(ev.metadata.coverage, locale),
       formatDataWorkspaceLabel(ev.metadata.data_workspace_slug, ev.metadata.data_workspace_id, locale) ?? "",
     ].map(sanitizeMarkdownCell);
     lines.push(`| ${cols.join(" | ")} |`);

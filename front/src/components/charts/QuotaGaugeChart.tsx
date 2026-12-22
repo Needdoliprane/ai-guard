@@ -13,6 +13,20 @@ function exactPct(held: bigint, max: bigint): { pct: number; level: "normal" | "
   return { pct, level };
 }
 
+function displayedPct(held: bigint, max: bigint, pct: number, locale: "fr" | "en"): string {
+  if (max === 0n) return "—";
+  if (held > max) {
+    // Limit only the arc to its domain. Keep the ratio exact in the text.
+    const tenths = (held * 1000n) / max;
+    if (tenths === 1000n) return "> 100%";
+    const whole = formatGroupedInteger((tenths / 10n).toString(), locale);
+    const decimal = tenths % 10n;
+    return whole + (decimal ? (locale === "fr" ? "," : ".") + decimal : "") + "%";
+  }
+  if (pct === 0 && held > 0n) return locale === "fr" ? "< 0,1%" : "< 0.1%";
+  return pct.toLocaleString(locale === "fr" ? "fr-FR" : "en-US") + "%";
+}
+
 export const QuotaGaugeChart = memo(function QuotaGaugeChart({ quota }: { quota: SummaryQuota }) {
   const { t, locale } = useI18n();
 
@@ -60,11 +74,7 @@ export const QuotaGaugeChart = memo(function QuotaGaugeChart({ quota }: { quota:
         const exact = m.key === "memory"
           ? `${formatGroupedInteger(quota.held_memory_bytes, locale)} ${bytes} / ${formatGroupedInteger(quota.max_memory_bytes, locale)} ${bytes}`
           : null;
-        const percent = m.max === 0n
-          ? "—"
-          : pct === 0 && m.held > 0n
-            ? (locale === "fr" ? "< 0,1%" : "< 0.1%")
-            : pct.toLocaleString(locale === "fr" ? "fr-FR" : "en-US") + "%";
+        const percent = displayedPct(m.held, m.max, pct, locale);
 
         return (
           <div

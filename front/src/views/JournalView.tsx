@@ -19,7 +19,8 @@ import {
   collectDataWorkspaceOptions,
   formatDataWorkspaceLabel,
 } from "../data-workspace-display.ts";
-import { formatAuditEventsCsv, formatAuditEventsMarkdown, journalResourceIndex } from "../export-format.ts";
+import { eventCoverageLabel, formatAuditEventsCsv, formatAuditEventsMarkdown, journalResourceIndex } from "../export-format.ts";
+import { FILTER_ANNOUNCE_MS } from "../supervision-model.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card, CardHeader } from "../ui/Card.tsx";
 import { Badge, type BadgeTone } from "../ui/Badge.tsx";
@@ -97,6 +98,8 @@ export function JournalView({
   const [kind, setKind] = useState<Kind | "all">("all");
   const [workspaceFilter, setWorkspaceFilter] = useState<string>("all");
   const allWorkspaces = useRef<HTMLButtonElement>(null);
+  const [scope, setScope] = useState<{ resource: HumanEvent["metadata"]["resource"]; label: string } | null>(null);
+  const scopeText = scope ? `${humanResourceKind(scope.resource.kind, locale)} · ${scope.label}` : "";
   const [selectedEvent, setSelectedEvent] = useState<{ event: HumanEvent; index: number } | null>(null);
 
   const [trendWindow, setTrendWindow] = useState<TrendWindow>("1h");
@@ -110,6 +113,7 @@ export function JournalView({
   const olderPending = useRef(false);
   const streamAbortRef = useRef<AbortController | null>(null);
   const trendAbortRef = useRef<AbortController | null>(null);
+  const pendingTrend = useRef<TrendWindow | null>(null);
 
   const loadTrends = useCallback(
     async (win: TrendWindow) => {
@@ -117,6 +121,7 @@ export function JournalView({
       trendAbortRef.current?.abort();
       const controller = new AbortController();
       trendAbortRef.current = controller;
+      pendingTrend.current = win;
       setTrends(null);
       setTrendsLoading(true);
       try {
@@ -131,6 +136,7 @@ export function JournalView({
       } finally {
         if (!controller.signal.aborted) {
           trendAbortRef.current = null;
+          pendingTrend.current = null;
           setTrendsLoading(false);
         }
       }
@@ -153,7 +159,10 @@ export function JournalView({
     readingList.current = true;
 
     try {
-      const page = await api.recentEvents({ view: "metadata", limit: 100 }, controller.signal);
+      const page = await api.recentEvents(
+        { view: "metadata", limit: 100, ...(scope ? { resource: scope.resource } : {}) },
+        controller.signal,
+      );
       if (controller.signal.aborted) return;
       const button = retryList.current;
       if (button && button.ownerDocument.activeElement === button) journal.current?.focus();
@@ -193,7 +202,7 @@ export function JournalView({
           if (streamCtrl.signal.aborted || api.readBudgetStopped) return;
           void api
             .listen(
-              { view: "metadata", cursor: position, limit: 100 },
+              { view: "metadata", cursor: position, limit: 100, ...(scope ? { resource: scope.resource } : {}) },
               streamCtrl.signal,
               (batch, nextPosition) => {
                 if (streamCtrl.signal.aborted) return;
@@ -273,16 +282,20 @@ export function JournalView({
         if (button && button.ownerDocument.activeElement === button) journal.current?.focus();
       }
     }
-  }, [api, canStream, t]);
+  }, [api, canStream, scope, t]);
 
   useEffect(() => {
     void openJournal();
-    if (canTrends) void loadTrends(trendWindow);
     return () => {
       abortRef.current?.abort();
       streamAbortRef.current?.abort();
-      trendAbortRef.current?.abort();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [context.id, refreshSignal, scope]);
+
+  useEffect(() => {
+    if (canTrends) void loadTrends(trendWindow);
+    return () => trendAbortRef.current?.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [context.id, refreshSignal]);
 
@@ -319,7 +332,10 @@ export function JournalView({
     olderPending.current = true;
     setLoadingOlder(true);
     try {
-      const page = await api.recentEvents({ view: "metadata", cursor: nextCursor, limit: 100 }, signal);
+      const page = await api.recentEvents(
+        { view: "metadata", cursor: nextCursor, limit: 100, ...(scope ? { resource: scope.resource } : {}) },
+        signal,
+      );
       if (signal.aborted) return;
       setList((prev) => {
         const seen = new Set(prev.events.map((e) => e.metadata.id));
@@ -381,7 +397,7 @@ export function JournalView({
 
   const resourceIndex = useMemo(() => journalResourceIndex(events), [events]);
   const filtered = useMemo(() => {
-    const term = search.trim().normalize("NFC").toLowerCase();
+    const terms = search.normalize("NFC").toLowerCase().split(/\s+/).filter(Boolean);
     return events.filter((ev) => {
       if (origin !== "all" && ev.metadata.provenance !== origin) return false;
       if (kind !== "all" && ev.metadata.resource.kind !== kind) return false;
@@ -391,7 +407,7 @@ export function JournalView({
       const d = ev.metadata.decision;
       if (decisionFilter === "none" && d !== null) return false;
       if (decisionFilter !== "all" && decisionFilter !== "none" && d !== decisionFilter) return false;
-      if (!term) return true;
+      if (!terms.length) return true;
       const kindLabel = humanEventKind(ev.metadata.kind, locale);
       const resource = ev.metadata.resource;
       const readableResource = isOpaqueMachineId(resource.resource_id)
@@ -401,12 +417,50 @@ export function JournalView({
       const hay = `${kindLabel} ${ev.metadata.kind} ${ev.metadata.source} ${ev.metadata.actor_display_name ?? ""} ${ev.metadata.resource_display_name ?? ""} ${readableResource} ${wsLabel}`
         .normalize("NFC")
         .toLowerCase();
-      return hay.includes(term);
+      return terms.every((term) => hay.includes(term));
     });
   }, [decisionFilter, events, kind, locale, origin, search, workspaceFilter, workspaceLabel]);
 
   const recentMatches = filtered.slice(0, 25);
   const rowTimes = relativeTimeFormats(locale);
+
+  const [announcement, setAnnouncement] = useState("");
+  const announced = useRef("");
+  const priorFilters = useRef({ search, decisionFilter, workspaceFilter, origin, kind });
+  const resultSize = useRef({ shown: 0, loaded: 0 });
+  useEffect(() => {
+    resultSize.current = { shown: filtered.length, loaded: events.length };
+  }, [filtered.length, events.length]);
+  useEffect(() => {
+    const prior = priorFilters.current;
+    priorFilters.current = { search, decisionFilter, workspaceFilter, origin, kind };
+    if (
+      search === prior.search &&
+      decisionFilter === prior.decisionFilter &&
+      workspaceFilter === prior.workspaceFilter &&
+      origin === prior.origin &&
+      kind === prior.kind
+    ) {
+      return;
+    }
+    let repeat: ReturnType<typeof setTimeout> | undefined;
+    const notice = setTimeout(() => {
+      const { shown, loaded } = resultSize.current;
+      const label = locale === "fr" ? "Lignes affichées / chargées" : "Rows shown / loaded";
+      const message = `${label} ${shown} / ${loaded}`;
+      if (message === announced.current) {
+        setAnnouncement("");
+        repeat = setTimeout(() => setAnnouncement(message), 100);
+      } else {
+        announced.current = message;
+        setAnnouncement(message);
+      }
+    }, FILTER_ANNOUNCE_MS);
+    return () => {
+      clearTimeout(notice);
+      if (repeat !== undefined) clearTimeout(repeat);
+    };
+  }, [search, decisionFilter, workspaceFilter, origin, kind, locale]);
 
   const trendPoints = useMemo<ActivityLatencyPoint[]>(() => {
     if (!trends) return [];
@@ -453,6 +507,7 @@ export function JournalView({
         ? workspaceOptions.find((opt) => opt.id === workspaceFilter)?.label ?? ""
         : "";
     const filterParts = [
+      scopeText ? `${t("resourceColumn")} · ${scopeText}` : "",
       origin === "all" ? "" : `${t("provenance")} · ${provenanceText(origin)}`,
       kind === "all" ? "" : `${t("resourceColumn")} · ${humanResourceKind(kind, locale)}`,
       activeWorkspaceLabel ? `${workspaceCaption}: ${activeWorkspaceLabel}` : "",
@@ -518,6 +573,7 @@ export function JournalView({
           {liveStale && !history && !loading && !error ? <p role="status">{t("staleWarning")}</p> : null}
         </div>
 
+        <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">{announcement}</span>
         {/* Clean CSV & Markdown Export Dropdown (formula-injection safe, zero secrets) */}
         <DropdownMenu.Root modal={false}>
           <DropdownMenu.Trigger asChild>
@@ -588,6 +644,7 @@ export function JournalView({
                     aria-pressed={trendWindow === win}
                     data-testid={`journal-trend-${win}`}
                     onClick={() => {
+                      if (pendingTrend.current === win) return;
                       setTrendWindow(win);
                       void loadTrends(win);
                     }}
@@ -604,6 +661,19 @@ export function JournalView({
               </div>
             }
           />
+          {trends?.read_receipt ? (
+            <div className="flex flex-wrap items-center gap-2 px-5 pb-3 text-xs">
+              <span>{locale === "fr" ? "Tendances évaluées le " : "Trends evaluated at "}</span>
+              <time dateTime={trends.evaluated_at}>{trends.evaluated_at}</time>
+              <TechDetailsButton
+                label={locale === "fr" ? "Reçu des tendances" : "Trends receipt"}
+                entries={[
+                  { label: "Read receipt ID", value: trends.read_receipt.request_id },
+                  { label: "Audit event ID", value: trends.read_receipt.audit_event_id },
+                ]}
+              />
+            </div>
+          ) : null}
           <div ref={trendRegionRef} tabIndex={-1} role="group" aria-label={t("activityOnlyTitle")} className="px-5 pb-5">
             {showTrendRetry ? (
               <div
@@ -631,6 +701,26 @@ export function JournalView({
             ) : null}
           </div>
         </Card>
+      ) : null}
+
+      {scope ? (
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <span>{scopeText}</span>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            loading={loading}
+            onClick={() => {
+              if (!readingList.current) {
+                setSelectedEvent(null);
+                setScope(null);
+              }
+            }}
+          >
+            {locale === "fr" ? "Retirer la limite" : "Clear limit"}
+          </Button>
+        </div>
       ) : null}
 
       <div className="flex flex-wrap gap-3 text-sm">
@@ -779,9 +869,21 @@ export function JournalView({
         <EmptyState
           icon={<FileText className="h-6 w-6" />}
           title={t("noEventsTitle")}
-          description={nextCursor
-            ? locale === "fr" ? "Chargez les événements plus anciens pour poursuivre la recherche." : "Load older events to continue searching."
-            : t("noEventsDesc")}
+          description={
+            nextCursor
+              ? locale === "fr"
+                ? "Chargez les événements plus anciens pour poursuivre la recherche."
+                : "Load older events to continue searching."
+              : history
+                ? locale === "fr"
+                  ? "Modifiez les filtres ou revenez aux plus récents pour reprendre le direct."
+                  : "Change the filters or return to newest to resume live updates."
+                : liveStatus === "live"
+                  ? t("noEventsDesc")
+                  : locale === "fr"
+                    ? "Modifiez les filtres ou actualisez le journal."
+                    : "Change the filters or refresh the journal."
+          }
         />
       ) : (
         <Card className="overflow-hidden">
@@ -793,6 +895,7 @@ export function JournalView({
                   <th>{t("eventColumn")}</th>
                   <th>{t("resourceColumn")}</th>
                   <th>{t("provenance")}</th>
+                  <th>{locale === "fr" ? "Couverture" : "Coverage"}</th>
                   <th>{t("decisionLabel")}</th>
                   <th className="text-right">{t("actions")}</th>
                 </tr>
@@ -831,12 +934,30 @@ export function JournalView({
                       <td data-label={t("provenance")}>
                         <Badge tone="neutral">{provenanceText(ev.metadata.provenance)}</Badge>
                       </td>
+                      <td data-label={locale === "fr" ? "Couverture" : "Coverage"}>
+                        <Badge tone={ev.metadata.coverage === "partial" ? "amber" : "neutral"}>
+                          {eventCoverageLabel(ev.metadata.coverage, locale)}
+                        </Badge>
+                      </td>
                       <td data-label={t("decisionLabel")}>
                         <Badge tone={decisionTone(ev.metadata.decision)} dot>
                           {decisionText(ev.metadata.decision)}
                         </Badge>
                       </td>
                       <td data-label={t("actions")} className="text-right">
+                        {!scope ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => {
+                              setSelectedEvent(null);
+                              setScope({ resource: ev.metadata.resource, label: resLabel });
+                            }}
+                          >
+                            {locale === "fr" ? "Limiter" : "Limit"}
+                          </Button>
+                        ) : null}
                         <Button
                           variant="ghost"
                           size="sm"
