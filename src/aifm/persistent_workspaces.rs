@@ -1406,13 +1406,145 @@ impl fmt::Display for PersistentWorkspaceBackendError {
 
 impl std::error::Error for PersistentWorkspaceBackendError {}
 
+/// Validate that an archive filename strictly matches `ws-<uuid>-<unix_ts>-<uuid>.tar.gz`
+/// with no path separators, traversal components, or non-ASCII characters.
+pub fn validate_checkpoint_archive_name(
+    name: &str,
+) -> Result<&str, PersistentWorkspaceBackendError> {
+    if name.is_empty()
+        || name.len() > 160
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || !name.is_ascii()
+    {
+        return Err(PersistentWorkspaceBackendError::new(
+            "invalid checkpoint archive filename",
+            false,
+        ));
+    }
+    let Some(stem) = name
+        .strip_prefix("ws-")
+        .and_then(|s| s.strip_suffix(".tar.gz"))
+    else {
+        return Err(PersistentWorkspaceBackendError::new(
+            "checkpoint archive filename must match ws-<uuid>-<ts>-<uuid>.tar.gz",
+            false,
+        ));
+    };
+    // UUID is 36 ASCII chars (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+    // stem = <workspace_uuid:36>-<at>-<checkpoint_uuid:36>
+    if stem.len() < 36 + 1 + 1 + 1 + 36 {
+        return Err(PersistentWorkspaceBackendError::new(
+            "checkpoint archive filename truncated",
+            false,
+        ));
+    }
+    let bytes = stem.as_bytes();
+    let ws_part = &stem[..36];
+    let ckpt_part = &stem[stem.len() - 36..];
+    if bytes[36] != b'-' || bytes[stem.len() - 37] != b'-' {
+        return Err(PersistentWorkspaceBackendError::new(
+            "checkpoint archive filename delimiters invalid",
+            false,
+        ));
+    }
+    let at_part = &stem[37..stem.len() - 37];
+    if Uuid::parse_str(ws_part).is_err()
+        || Uuid::parse_str(ckpt_part).is_err()
+        || at_part.parse::<i64>().is_err()
+        || !at_part.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+    {
+        return Err(PersistentWorkspaceBackendError::new(
+            "checkpoint archive filename components invalid",
+            false,
+        ));
+    }
+    Ok(name)
+}
+
+/// Resolve and confine a checkpoint archive file strictly inside `root`.
+/// Refuses symlinks, parent traversal, and non-matching archive filenames fail-closed.
+pub fn confine_checkpoint_path(
+    root: &Path,
+    archive: &str,
+) -> Result<PathBuf, PersistentWorkspaceBackendError> {
+    let valid_name = validate_checkpoint_archive_name(archive)?;
+    if root
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(PersistentWorkspaceBackendError::new(
+            "checkpoint directory must not contain parent traversal",
+            false,
+        ));
+    }
+    let meta = std::fs::symlink_metadata(root).map_err(|e| {
+        PersistentWorkspaceBackendError::new(format!("checkpoint root stat: {e}"), true)
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(PersistentWorkspaceBackendError::new(
+            "checkpoint root must be a regular directory",
+            false,
+        ));
+    }
+    let canonical_root = std::fs::canonicalize(root).map_err(|e| {
+        PersistentWorkspaceBackendError::new(format!("checkpoint root canonicalize: {e}"), true)
+    })?;
+    let candidate = canonical_root.join(valid_name);
+    if candidate.parent() != Some(canonical_root.as_path())
+        || !candidate.starts_with(&canonical_root)
+    {
+        return Err(PersistentWorkspaceBackendError::new(
+            "checkpoint path escapes confined directory",
+            false,
+        ));
+    }
+    Ok(candidate)
+}
+
 // Checkpoint producers pipe only archive bytes. Diagnostics must not block their exit.
 fn finish_checkpoint(
     child: &mut std::process::Child,
     path: &Path,
 ) -> Result<(String, u64), PersistentWorkspaceBackendError> {
     use PersistentWorkspaceBackendError as CaptureError;
-    let output = std::fs::File::create_new(path);
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(CaptureError::new(
+            "checkpoint output path contains parent traversal",
+            false,
+        ));
+    }
+    let Some(parent) = path.parent() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(CaptureError::new(
+            "checkpoint output path missing parent directory",
+            false,
+        ));
+    };
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(CaptureError::new(
+            "checkpoint output filename must be valid UTF-8",
+            false,
+        ));
+    };
+    let confined_path = match confine_checkpoint_path(parent, file_name) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+    };
+    let output = std::fs::File::create_new(&confined_path);
     let created = output.is_ok();
     let copied = output.and_then(|file| {
         let stdout = child.stdout.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
@@ -1428,7 +1560,7 @@ fn finish_checkpoint(
         _ => CaptureError::new("checkpoint tar exited non-zero", true),
     };
     if created {
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(&confined_path);
     }
     Err(failure)
 }
@@ -3441,5 +3573,46 @@ mod proxy_key_rotation_tests {
         )
         .expect_err("UID 0 must be refused fail-closed");
         assert!(root_err.contains("non-root"));
+    }
+
+    #[test]
+    fn m286_checkpoint_path_confinement_rejects_traversal_and_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("checkpoints");
+        std::fs::create_dir_all(&root).expect("create root");
+
+        let ws = Uuid::new_v4();
+        let ckpt = Uuid::new_v4();
+        let valid = workspace_checkpoint_archive(ws, 1_766_400_000, ckpt);
+        let confined = confine_checkpoint_path(&root, &valid).expect("valid archive name confined");
+        assert!(confined.starts_with(std::fs::canonicalize(&root).unwrap()));
+        assert_eq!(
+            confined.file_name().and_then(|n| n.to_str()),
+            Some(valid.as_str())
+        );
+
+        for evil in [
+            "../escape.tar.gz",
+            "sub/ws-11111111-1111-4111-8111-111111111111-1-22222222-2222-4222-8222-222222222222.tar.gz",
+            "ws-11111111-1111-4111-8111-111111111111-1-22222222-2222-4222-8222-222222222222.tar.gz/..",
+            "ws-not-a-uuid-1-also-bad.tar.gz",
+            "arbitrary.tar.gz",
+            "",
+        ] {
+            assert!(
+                confine_checkpoint_path(&root, evil).is_err(),
+                "must refuse invalid or traversal archive name: {evil}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("checkpoints-link");
+            std::os::unix::fs::symlink(&root, &link).expect("create symlink");
+            assert!(
+                confine_checkpoint_path(&link, &valid).is_err(),
+                "symlink checkpoint root must be refused fail-closed"
+            );
+        }
     }
 }

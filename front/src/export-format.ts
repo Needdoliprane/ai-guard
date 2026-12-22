@@ -34,6 +34,7 @@ export function sanitizeCsvCell(raw: string | null | undefined): string {
 export function sanitizeMarkdownCell(raw: string | null | undefined): string {
   return scrubText(raw)
     .replace(/\r?\n/g, " ")
+    .replace(/\\/g, "\\\\")
     .replace(/\|/g, "\\|")
     .replace(/`/g, "\\`")
     .replace(/</g, "&lt;")

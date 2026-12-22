@@ -105,7 +105,8 @@ enum Command {
     /// OPUS-031 Phase 2: Dedicated Web Egress CONNECT Mediator PEP for worker-v2-web pods.
     WebEgressMediator(agentsandbox::egress::web_mediator_cli::WebEgressMediatorArgs),
     /// Guided Gate G07 OAuth subscription qualification (Codex + Claude Code, zero-secret receipt).
-    QualifyG07Oauth(agentsandbox::qualify_g07_oauth::QualifyG07OauthArgs),
+    #[command(name = "qualify-g07-oauth")]
+    QualifyG07Subscription(agentsandbox::qualify_g07_oauth::QualifyG07SubscriptionArgs),
     /// Provision local TLS volumes explicitly, without starting model/gateway.
     ModelTls(agentsandbox::model_tls::ModelTlsArgs),
     #[command(name = "__model-tls-import", hide = true)]
@@ -1608,7 +1609,7 @@ async fn run(matches: clap::ArgMatches) -> Result<()> {
         Command::WebEgressMediator(args) => {
             agentsandbox::egress::web_mediator_cli::run_cli(args).await?;
         }
-        Command::QualifyG07Oauth(args) => {
+        Command::QualifyG07Subscription(args) => {
             agentsandbox::qualify_g07_oauth::run_cli(args)?;
         }
         Command::Healthcheck { url: urls, ca_file } => {

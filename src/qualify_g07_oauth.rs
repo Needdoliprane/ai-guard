@@ -25,7 +25,7 @@ pub const PINNED_CLAUDE_MODEL: &str = "claude-haiku-5-5";
 pub const DEFAULT_CODEX_MODEL: &str = "gpt-6-luna";
 
 #[derive(Args, Debug, Clone)]
-pub struct QualifyG07OauthArgs {
+pub struct QualifyG07SubscriptionArgs {
     /// Output path for the zero-secret JSON receipt (default: `docs/engineering/evidence/g07-oauth-qualification-YYYYMMDD.json`).
     #[arg(long)]
     pub output: Option<PathBuf>,
@@ -149,7 +149,7 @@ fn prompt_enter(message: &str) -> Result<()> {
     Ok(())
 }
 
-fn qualify_codex(args: &QualifyG07OauthArgs) -> Result<ProviderOauthResultV1> {
+fn qualify_codex(args: &QualifyG07SubscriptionArgs) -> Result<ProviderOauthResultV1> {
     let cli_version = probe_cli_version("codex");
     let Some(version) = cli_version else {
         return Ok(ProviderOauthResultV1 {
@@ -236,7 +236,7 @@ fn qualify_codex(args: &QualifyG07OauthArgs) -> Result<ProviderOauthResultV1> {
     })
 }
 
-fn qualify_claude(args: &QualifyG07OauthArgs) -> Result<ProviderOauthResultV1> {
+fn qualify_claude(args: &QualifyG07SubscriptionArgs) -> Result<ProviderOauthResultV1> {
     let cli_version = probe_cli_version("claude");
     let Some(version) = cli_version else {
         return Ok(ProviderOauthResultV1 {
@@ -269,9 +269,9 @@ fn qualify_claude(args: &QualifyG07OauthArgs) -> Result<ProviderOauthResultV1> {
         println!(
             "      Ensure you are signed in with your Claude subscription (`claude auth login`)."
         );
+        let safe_model = Redactor::new(vec![]).text(&args.claude_model);
         println!(
-            "      ANTHROPIC_API_KEY is stripped and model is pinned strictly to '{}'.",
-            args.claude_model
+            "      ANTHROPIC_API_KEY is stripped and model is pinned strictly to '{safe_model}'."
         );
         prompt_enter("      Press ENTER to run the bounded 1-turn Claude subscription check...")?;
     }
@@ -370,7 +370,7 @@ pub fn write_receipt(path: &Path, receipt: &G07OauthQualificationReceiptV1) -> R
 }
 
 /// CLI entrypoint for `agentsandbox qualify-g07-oauth`.
-pub fn run_cli(args: QualifyG07OauthArgs) -> Result<()> {
+pub fn run_cli(args: QualifyG07SubscriptionArgs) -> Result<()> {
     validate_models(&args.codex_model, &args.claude_model)?;
     let codex = qualify_codex(&args)?;
     let claude = qualify_claude(&args)?;
