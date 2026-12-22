@@ -322,12 +322,14 @@ pub(crate) fn gateway_warn_with(
     tenant_id: Option<&str>,
     data_workspace_id: Option<Uuid>,
 ) {
-    let mut extra = Vec::with_capacity(2);
+    let mut extra = Vec::with_capacity(3);
     if let Some(tenant) = tenant_id.filter(|t| !t.is_empty()) {
         extra.push(("tenant_id", json!(tenant)));
     }
     if let Some(dws) = data_workspace_id.filter(|id| !id.is_nil()) {
-        extra.push(("data_workspace_id", json!(dws.to_string())));
+        let dws_str = dws.to_string();
+        extra.push(("workspace_id", json!(dws_str)));
+        extra.push(("data_workspace_id", json!(dws_str)));
     }
     log_service_event(SERVICE_GATEWAY, "warn", message, &extra);
 }
@@ -343,12 +345,14 @@ pub(crate) fn gateway_error_with(
     tenant_id: Option<&str>,
     data_workspace_id: Option<Uuid>,
 ) {
-    let mut extra = Vec::with_capacity(2);
+    let mut extra = Vec::with_capacity(3);
     if let Some(tenant) = tenant_id.filter(|t| !t.is_empty()) {
         extra.push(("tenant_id", json!(tenant)));
     }
     if let Some(dws) = data_workspace_id.filter(|id| !id.is_nil()) {
-        extra.push(("data_workspace_id", json!(dws.to_string())));
+        let dws_str = dws.to_string();
+        extra.push(("workspace_id", json!(dws_str)));
+        extra.push(("data_workspace_id", json!(dws_str)));
     }
     log_service_event(SERVICE_GATEWAY, "error", message, &extra);
 }
@@ -471,7 +475,9 @@ pub async fn http_observability_middleware(
             .or(header_data_workspace_id.as_deref())
             && !dws.is_empty()
         {
-            map.insert("data_workspace_id".into(), json!(sanitize_log_text(dws)));
+            let safe_dws = sanitize_log_text(dws);
+            map.insert("workspace_id".into(), json!(safe_dws));
+            map.insert("data_workspace_id".into(), json!(safe_dws));
         }
         map.insert("actor_type".into(), json!(actor_type));
         map.insert("http_method".into(), json!(method));

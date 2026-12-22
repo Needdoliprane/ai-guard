@@ -30,6 +30,7 @@ import { tokenizeStructuredArgv } from "../persistent-sessions-model.ts";
 import type {
   PersistentSessionCheckpointReceiptV1,
   PersistentSessionExecResultV1,
+  PersistentSessionPageResponseV2,
   PersistentSessionRecordV1,
 } from "../persistent-sessions-model.ts";
 import {
@@ -168,8 +169,24 @@ export function SessionsView({
   const canWorkers = can(context, "workers_read");
   const persistentEnabled = capabilities?.features.persistent_sessions_enabled ?? false;
 
-  // Persistent Long Sessions state
+  // Persistent Long Sessions state (FIAB-046 keyset pagination)
   const [persistentSessions, setPersistentSessions] = useState<PersistentSessionRecordV1[]>([]);
+  const [psActiveItems, setPsActiveItems] = useState<PersistentSessionRecordV1[]>([]);
+  const [psHistoryItems, setPsHistoryItems] = useState<PersistentSessionRecordV1[]>([]);
+  const [psActiveNext, setPsActiveNext] = useState<string | null>(null);
+  const [psHistoryNext, setPsHistoryNext] = useState<string | null>(null);
+  const psHistoryStack = useRef<(string | null)[]>([null]);
+  const [psHistoryPageIndex, setPsHistoryPageIndex] = useState(1);
+  const [psPaginatedMode, setPsPaginatedMode] = useState(false);
+  const [psPagePending, setPsPagePending] = useState(false);
+  const [psPageError, setPsPageError] = useState<string | null>(null);
+  const psPageBusy = useRef(false);
+  const psPageGen = useRef(0);
+  const psPendingRetry = useRef<{
+    direction: "prev" | "next" | "active_more";
+    historyStack: (string | null)[];
+    activeCursor: string | null;
+  } | null>(null);
   const [psLoading, setPsLoading] = useState(persistentEnabled);
   const [psReadFailed, setPsReadFailed] = useState(false);
   const [psWizardOpen, setPsWizardOpen] = useState(false);
@@ -224,6 +241,11 @@ export function SessionsView({
   // Targets & Nominative Launch Journey state
   const [targets, setTargets] = useState<SessionLaunchTarget[]>([]);
   const [targetsLoading, setTargetsLoading] = useState(false);
+  const targetDepth = useRef(1);
+  const [targetsReadFailed, setTargetsReadFailed] = useState(false);
+  const targetBusy = useRef(false);
+  const [targetNext, setTargetNext] = useState<string | null>(null);
+  const [targetError, setTargetError] = useState<string | null>(null);
   const [selectedTargetId, setSelectedTargetId] = useState("");
   const [useConversation, setUseConversation] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
@@ -242,6 +264,11 @@ export function SessionsView({
   const [workers, setWorkers] = useState<HumanWorker[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(true);
   const [sessionsLoadError, setSessionsLoadError] = useState<string | null>(null);
+  const resourceHistory = useRef<(string | null)[]>([null]);
+  const resourceBusy = useRef(false);
+  const [resourcePage, setResourcePage] = useState<{ next: string | null; index: number } | null>(null);
+  const [resourceError, setResourceError] = useState<string | null>(null);
+  const [resourcePending, setResourcePending] = useState(false);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [loadedConversation, setConversation] = useState<SessionConversationViewV1 | null>(null);
   const conversation = loadedConversation?.session_id === selectedSessionId ? loadedConversation : null;
@@ -270,6 +297,15 @@ export function SessionsView({
   const hasLoadedOnceRef = useRef(false);
   useEffect(() => {
     hasLoadedOnceRef.current = false;
+    targetDepth.current = 1;
+    resourceHistory.current = [null];
+    psHistoryStack.current = [null];
+    psPendingRetry.current = null;
+    psPageGen.current += 1;
+    setPsHistoryPageIndex(1);
+    setPsActiveNext(null);
+    setPsHistoryNext(null);
+    setPsPageError(null);
   }, [context.id]);
 
   useEffect(() => {
@@ -294,6 +330,288 @@ export function SessionsView({
     [locale, targets],
   );
 
+  const readTargetWindow = useCallback(async (signal: AbortSignal) => {
+    const rows = new Map<string, SessionLaunchTarget>();
+    let cursor: string | null = null;
+    let pages = 0;
+    do {
+      signal.throwIfAborted();
+      const page = await api.sessionTargets(cursor, signal);
+      for (const row of page.items) rows.set(row.launch_target_id, row);
+      cursor = page.next_cursor ?? null;
+      pages++;
+    } while (cursor && pages < targetDepth.current);
+    return { items: [...rows.values()], next: cursor, pages };
+  }, [api]);
+
+  const loadMoreTargets = async () => {
+    const signal = abortRef.current?.signal;
+    if (!targetNext || !signal || signal.aborted || targetBusy.current) return;
+    targetBusy.current = true;
+    setTargetsLoading(true);
+    setTargetError(null);
+    try {
+      const page = await api.sessionTargets(targetNext, signal);
+      if (signal.aborted) return;
+      setTargets(previous => {
+        const rows = new Map(previous.map(row => [row.launch_target_id, row]));
+        for (const row of page.items) rows.set(row.launch_target_id, row);
+        return [...rows.values()];
+      });
+      targetDepth.current++;
+      setTargetNext(page.next_cursor);
+    } catch (reason) {
+      if (!signal.aborted && !(reason instanceof HumanSuperseded))
+        setTargetError((reason instanceof Error && reason.message.trim()) || t("unavailable"));
+    } finally {
+      if (!signal.aborted) {
+        targetBusy.current = false;
+        setTargetsLoading(false);
+      }
+    }
+  };
+
+  const showSessionPage = useCallback((page: { items: HumanResource[]; next_cursor: string | null }, history: (string | null)[]) => {
+    const rows = page.items.filter(row => row.resource.kind === "session");
+    resourceHistory.current = history;
+    setResourcePage({ next: page.next_cursor ?? null, index: history.length });
+    setSessions(rows);
+    setSelectedSessionId(prev => prev && rows.some(row => row.resource.resource_id === prev)
+      ? prev : rows[0]?.resource.resource_id ?? null);
+  }, []);
+
+  const navigateSessions = async (direction: "prev" | "next") => {
+    const signal = abortRef.current?.signal;
+    if (!signal || signal.aborted || resourceBusy.current || !resourcePage) return;
+    if (direction === "next" ? !resourcePage.next : resourcePage.index === 1) return;
+    const history = direction === "next"
+      ? [...resourceHistory.current, resourcePage.next]
+      : resourceHistory.current.slice(0, -1);
+    resourceBusy.current = true;
+    setResourcePending(true);
+    setResourceError(null);
+    try {
+      const result = await api.resources(history.at(-1) ?? null, signal, 50);
+      if (!signal.aborted) showSessionPage(result, history);
+    } catch (reason) {
+      if (!signal.aborted && !(reason instanceof HumanSuperseded))
+        setResourceError((reason instanceof Error && reason.message.trim()) || t("unavailable"));
+    } finally {
+      if (!signal.aborted) {
+        resourceBusy.current = false;
+        setResourcePending(false);
+      }
+    }
+  };
+
+  const mergePersistentPageRows = useCallback(
+    (activeRows: PersistentSessionRecordV1[], historyRows: PersistentSessionRecordV1[]) => {
+      const seen = new Set<string>();
+      const merged: PersistentSessionRecordV1[] = [];
+      for (const row of activeRows) {
+        if (!seen.has(row.session_id)) {
+          seen.add(row.session_id);
+          merged.push(row);
+        }
+      }
+      for (const row of historyRows) {
+        if (!seen.has(row.session_id)) {
+          seen.add(row.session_id);
+          merged.push(row);
+        }
+      }
+      return merged;
+    },
+    [],
+  );
+
+  const applyPersistentSessionRows = useCallback(
+    (
+      rows: PersistentSessionRecordV1[],
+      options: { paginated: boolean; preserveMissingSelection: boolean },
+    ) => {
+      setPsReadFailed(false);
+      setPersistentSessions(rows);
+      setPsDrafts((current) => {
+        if (!current.size) return current;
+        if (options.paginated) {
+          // FIAB-046: Only prune a draft when a session is explicitly observed terminal;
+          // never delete drafts belonging to sessions on another page.
+          const confirmedTerminal = new Set(
+            rows.filter((s) => !persistentSessionActive(s)).map((s) => s.session_id),
+          );
+          if (!confirmedTerminal.size) return current;
+          return new Map([...current].filter(([id]) => !confirmedTerminal.has(id)));
+        }
+        const active = new Set(rows.filter(persistentSessionActive).map((s) => s.session_id));
+        return new Map([...current].filter(([id]) => active.has(id)));
+      });
+      const refreshRecord = (record: PersistentSessionRecordV1 | null) =>
+        record ? rows.find((row) => row.session_id === record.session_id) ?? null : null;
+      setPsInspectRecord(refreshRecord);
+      setPsRevokeTarget((current) => {
+        const refreshed = refreshRecord(current);
+        return refreshed && persistentSessionActive(refreshed) ? refreshed : null;
+      });
+      if (rows.length < 2 && !options.paginated) setPsSearch("");
+      setPsSelectedId((prev) => {
+        if (prev && rows.some((s) => s.session_id === prev)) return prev;
+        if (prev && options.preserveMissingSelection) return prev;
+        return rows[0]?.session_id ?? null;
+      });
+    },
+    [],
+  );
+
+  const navigatePersistentHistory = async (direction: "prev" | "next" | "active_more") => {
+    const signal = abortRef.current?.signal;
+    if (
+      typeof api.persistentSessionPages !== "function" ||
+      !signal ||
+      signal.aborted ||
+      psPageBusy.current
+    ) {
+      return;
+    }
+    let nextStack = psHistoryStack.current;
+    let activeCursor: string | null = null;
+    if (direction === "next") {
+      if (!psHistoryNext) return;
+      nextStack = [...psHistoryStack.current, psHistoryNext];
+    } else if (direction === "prev") {
+      if (psHistoryStack.current.length <= 1) return;
+      nextStack = psHistoryStack.current.slice(0, -1);
+    } else if (direction === "active_more") {
+      if (!psActiveNext) return;
+      activeCursor = psActiveNext;
+    }
+
+    const gen = ++psPageGen.current;
+    psPageBusy.current = true;
+    setPsPagePending(true);
+    setPsPageError(null);
+    psPendingRetry.current = { direction, historyStack: nextStack, activeCursor };
+
+    try {
+      const page: PersistentSessionPageResponseV2 =
+        direction === "active_more"
+          ? await api.persistentSessionPages(
+              { activeCursor, activeLimit: 50, historyLimit: 0 },
+              signal,
+            )
+          : await api.persistentSessionPages(
+              {
+                activeLimit: 50,
+                historyCursor: nextStack.at(-1) ?? null,
+                historyLimit: 50,
+              },
+              signal,
+            );
+      if (signal.aborted || gen !== psPageGen.current) return;
+      psPendingRetry.current = null;
+      if (direction === "active_more") {
+        const appendedActive = mergePersistentPageRows(psActiveItems, page.active.items);
+        setPsActiveItems(appendedActive);
+        setPsActiveNext(page.active.next_cursor);
+        const merged = mergePersistentPageRows(appendedActive, psHistoryItems);
+        applyPersistentSessionRows(merged, { paginated: true, preserveMissingSelection: true });
+      } else {
+        psHistoryStack.current = nextStack;
+        setPsHistoryPageIndex(nextStack.length);
+        setPsActiveItems(page.active.items);
+        setPsHistoryItems(page.history.items);
+        setPsActiveNext(page.active.next_cursor);
+        setPsHistoryNext(page.history.next_cursor);
+        const merged = mergePersistentPageRows(page.active.items, page.history.items);
+        applyPersistentSessionRows(merged, { paginated: true, preserveMissingSelection: true });
+      }
+    } catch (reason) {
+      if (!signal.aborted && gen === psPageGen.current && !(reason instanceof HumanSuperseded)) {
+        // FIAB-046: Preserve visible items, selected session, and all drafts on transient page error.
+        setPsPageError(
+          (reason instanceof Error && reason.message.trim()) ||
+            (locale === "fr"
+              ? "Échec du chargement de cette page d’historique. Votre sélection et vos brouillons sont conservés."
+              : "Failed to load this history page. Your selection and drafts have been preserved."),
+        );
+      }
+    } finally {
+      if (!signal.aborted && gen === psPageGen.current) {
+        psPageBusy.current = false;
+        setPsPagePending(false);
+      }
+    }
+  };
+
+  const retryPersistentPage = async () => {
+    const pending = psPendingRetry.current;
+    if (!pending) {
+      await loadTargetsAndSessions();
+      return;
+    }
+    const signal = abortRef.current?.signal;
+    if (
+      typeof api.persistentSessionPages !== "function" ||
+      !signal ||
+      signal.aborted ||
+      psPageBusy.current
+    ) {
+      return;
+    }
+    const gen = ++psPageGen.current;
+    psPageBusy.current = true;
+    setPsPagePending(true);
+    setPsPageError(null);
+    try {
+      const page =
+        pending.direction === "active_more"
+          ? await api.persistentSessionPages(
+              { activeCursor: pending.activeCursor, activeLimit: 50, historyLimit: 0 },
+              signal,
+            )
+          : await api.persistentSessionPages(
+              {
+                activeLimit: 50,
+                historyCursor: pending.historyStack.at(-1) ?? null,
+                historyLimit: 50,
+              },
+              signal,
+            );
+      if (signal.aborted || gen !== psPageGen.current) return;
+      psPendingRetry.current = null;
+      if (pending.direction === "active_more") {
+        const appendedActive = mergePersistentPageRows(psActiveItems, page.active.items);
+        setPsActiveItems(appendedActive);
+        setPsActiveNext(page.active.next_cursor);
+        const merged = mergePersistentPageRows(appendedActive, psHistoryItems);
+        applyPersistentSessionRows(merged, { paginated: true, preserveMissingSelection: true });
+      } else {
+        psHistoryStack.current = pending.historyStack;
+        setPsHistoryPageIndex(pending.historyStack.length);
+        setPsActiveItems(page.active.items);
+        setPsHistoryItems(page.history.items);
+        setPsActiveNext(page.active.next_cursor);
+        setPsHistoryNext(page.history.next_cursor);
+        const merged = mergePersistentPageRows(page.active.items, page.history.items);
+        applyPersistentSessionRows(merged, { paginated: true, preserveMissingSelection: true });
+      }
+    } catch (reason) {
+      if (!signal.aborted && gen === psPageGen.current && !(reason instanceof HumanSuperseded)) {
+        setPsPageError(
+          (reason instanceof Error && reason.message.trim()) ||
+            (locale === "fr"
+              ? "Échec du chargement de cette page d’historique. Votre sélection et vos brouillons sont conservés."
+              : "Failed to load this history page. Your selection and drafts have been preserved."),
+        );
+      }
+    } finally {
+      if (!signal.aborted && gen === psPageGen.current) {
+        psPageBusy.current = false;
+        setPsPagePending(false);
+      }
+    }
+  };
+
   const loadTargetsAndSessions = useCallback(async () => {
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -301,18 +619,85 @@ export function SessionsView({
     if (!hasLoadedOnceRef.current) {
       setSessionsLoading(true);
       if (offers.prepare && context.mode === "personal") setTargetsLoading(true);
-      if (persistentEnabled) setPsLoading(true);
+    }
+    if (persistentEnabled) {
+      setPsLoading(true);
+      setPsReadFailed(false);
+      setPsPageError(null);
+      psPageBusy.current = false;
+      psPageGen.current += 1;
     }
 
     const workspacesEnabled = capabilities?.features.aifm_mode2_enabled !== false;
     setSessionsLoadError(null);
-    const [targetsRes, resourcesRes, workersRes, psRes, wsRes, ephRes] = await Promise.allSettled([
+    resourceBusy.current = true;
+    setResourcePending(true);
+    setResourceError(null);
+    targetBusy.current = true;
+    setTargetError(null);
+    const usePaginatedPs = persistentEnabled && typeof api.persistentSessionPages === "function";
+    const persistentRead = Promise.allSettled([
+      usePaginatedPs
+        ? api.persistentSessionPages(
+            {
+              activeLimit: 50,
+              historyCursor: psHistoryStack.current.at(-1) ?? null,
+              historyLimit: 50,
+            },
+            controller.signal,
+          )
+        : persistentEnabled
+          ? api.persistentSessions(controller.signal)
+          : Promise.resolve(null),
+    ]).then(([psRes]) => {
+      if (controller.signal.aborted) return;
+      if (psRes.status === "fulfilled" && psRes.value) {
+        setPsReadFailed(false);
+        if (usePaginatedPs) {
+          const page = psRes.value as PersistentSessionPageResponseV2;
+          setPsPaginatedMode(true);
+          setPsActiveItems(page.active.items);
+          setPsHistoryItems(page.history.items);
+          setPsActiveNext(page.active.next_cursor);
+          setPsHistoryNext(page.history.next_cursor);
+          setPsHistoryPageIndex(psHistoryStack.current.length);
+          const merged = mergePersistentPageRows(page.active.items, page.history.items);
+          applyPersistentSessionRows(merged, {
+            paginated: true,
+            preserveMissingSelection: psHistoryStack.current.length > 1,
+          });
+        } else {
+          const rows = psRes.value as PersistentSessionRecordV1[];
+          setPsPaginatedMode(false);
+          setPsActiveItems(rows.filter(persistentSessionActive));
+          setPsHistoryItems(rows.filter((s) => !persistentSessionActive(s)));
+          setPsActiveNext(null);
+          setPsHistoryNext(null);
+          applyPersistentSessionRows(rows, { paginated: false, preserveMissingSelection: false });
+        }
+      } else if (psRes.status === "rejected" && !(psRes.reason instanceof HumanSuperseded)) {
+        setPsReadFailed(true);
+        setPersistentSessions([]);
+        // Keep only the selection key (and confirmed history cursor & drafts) across a transient 5xx failure.
+        if (!(psRes.reason instanceof HumanApiError && psRes.reason.status >= 500)) {
+          setPsSelectedId(null);
+          psHistoryStack.current = [null];
+          setPsHistoryPageIndex(1);
+        }
+        setPsInspectRecord(null);
+        setPsRevokeTarget(null);
+        setPsLastExec(null);
+        setPsLastCheckpoint(null);
+      }
+      setPsLoading(false);
+    });
+
+    const [targetsRes, resourcesRes, workersRes, wsRes, ephRes] = await Promise.allSettled([
       offers.prepare && context.mode === "personal"
-        ? api.sessionTargets(null, controller.signal)
+        ? readTargetWindow(controller.signal)
         : Promise.resolve(null),
-      api.resources(null, controller.signal, 50),
+      api.resources(resourceHistory.current.at(-1) ?? null, controller.signal, 50),
       canWorkers ? api.workers(null, controller.signal, 50) : Promise.resolve(null),
-      persistentEnabled ? api.persistentSessions(controller.signal) : Promise.resolve(null),
       workspacesEnabled && typeof api.listPersistentWorkspaces === "function"
         ? api.listPersistentWorkspaces(controller.signal)
         : Promise.resolve([]),
@@ -326,23 +711,30 @@ export function SessionsView({
     if (controller.signal.aborted) return;
 
     let firstSessionErr: string | null = null;
+    targetBusy.current = false;
+    setTargetsReadFailed(targetsRes.status === "rejected");
     if (targetsRes.status === "fulfilled" && targetsRes.value) {
+      targetDepth.current = targetsRes.value.pages;
+      setTargetNext(targetsRes.value.next);
       setTargets(targetsRes.value.items);
     } else if (targetsRes.status === "rejected" && !(targetsRes.reason instanceof HumanSuperseded)) {
       setTargets([]);
-      firstSessionErr ??= targetsRes.reason instanceof Error ? targetsRes.reason.message : t("unavailable");
+      setTargetNext(null);
+      targetDepth.current = 1;
+      firstSessionErr ??= (targetsRes.reason instanceof Error && targetsRes.reason.message.trim()) || t("unavailable");
     }
+    resourceBusy.current = false;
+    setResourcePending(false);
     if (resourcesRes.status === "fulfilled" && resourcesRes.value) {
-      const onlySessions = resourcesRes.value.items.filter((r) => r.resource.kind === "session");
-      setSessions(onlySessions);
-      setSelectedSessionId((prev) =>
-        prev && onlySessions.some((s) => s.resource.resource_id === prev)
-          ? prev
-          : onlySessions[0]?.resource.resource_id ?? prev,
-      );
+      showSessionPage(resourcesRes.value, resourceHistory.current);
     } else if (resourcesRes.status === "rejected" && !(resourcesRes.reason instanceof HumanSuperseded)) {
       setSessions([]);
-      firstSessionErr ??= resourcesRes.reason instanceof Error ? resourcesRes.reason.message : t("unavailable");
+      setResourcePage(null);
+      // A server failure hides the rows but does not invalidate the last confirmed cursor.
+      if (!(resourcesRes.reason instanceof HumanApiError && resourcesRes.reason.status >= 500)) {
+        resourceHistory.current = [null];
+      }
+      firstSessionErr = (resourcesRes.reason instanceof Error && resourcesRes.reason.message.trim()) || t("unavailable");
     }
     if (workersRes.status === "fulfilled" && workersRes.value) {
       setWorkers(workersRes.value.items);
@@ -351,37 +743,6 @@ export function SessionsView({
       firstSessionErr ??= workersRes.reason instanceof Error ? workersRes.reason.message : t("unavailable");
     }
     setSessionsLoadError(firstSessionErr);
-    if (psRes.status === "fulfilled" && psRes.value) {
-      const rows = psRes.value;
-      setPsReadFailed(false);
-      setPersistentSessions(rows);
-      setPsDrafts((current) => {
-        if (!current.size) return current;
-        const active = new Set(rows.filter(persistentSessionActive).map((s) => s.session_id));
-        return new Map([...current].filter(([id]) => active.has(id)));
-      });
-      const refreshRecord = (record: PersistentSessionRecordV1 | null) =>
-        rows.find((row) => row.session_id === record?.session_id) ?? null;
-      setPsInspectRecord(refreshRecord);
-      setPsRevokeTarget((current) => {
-        const refreshed = refreshRecord(current);
-        return refreshed && persistentSessionActive(refreshed) ? refreshed : null;
-      });
-      if (rows.length < 2) setPsSearch("");
-      setPsSelectedId((prev) =>
-        prev && rows.some((s) => s.session_id === prev)
-          ? prev
-          : rows[0]?.session_id ?? null,
-      );
-    } else if (psRes.status === "rejected" && !(psRes.reason instanceof HumanSuperseded)) {
-      setPsReadFailed(true);
-      setPersistentSessions([]);
-      setPsSelectedId(null);
-      setPsInspectRecord(null);
-      setPsRevokeTarget(null);
-      setPsLastExec(null);
-      setPsLastCheckpoint(null);
-    }
     if (wsRes.status === "fulfilled" && wsRes.value) {
       const wsRows = wsRes.value;
       setUnleashWorkspaces(wsRows);
@@ -407,8 +768,8 @@ export function SessionsView({
     hasLoadedOnceRef.current = true;
     setTargetsLoading(false);
     setSessionsLoading(false);
-    setPsLoading(false);
-  }, [api, canWorkers, capabilities?.features.aifm_mode2_enabled, context.mode, offers.prepare, persistentEnabled, t]);
+    await persistentRead;
+  }, [api, applyPersistentSessionRows, canWorkers, capabilities?.features.aifm_mode2_enabled, context.mode, mergePersistentPageRows, offers.prepare, persistentEnabled, readTargetWindow, showSessionPage, t]);
 
   useEffect(() => {
     void loadTargetsAndSessions();
@@ -477,10 +838,17 @@ export function SessionsView({
         wsKillReason || "dashboard_kill_switch",
         wsKillRemoveVolume,
       );
+      const volumeRetainedNote =
+        wsKillRemoveVolume && !resp.volume_removed
+          ? locale === "fr"
+            ? " Volume conservé par la politique de stockage (purge non attestée)."
+            : " Volume retained by storage policy (erasure not attested)."
+          : "";
       toast.success(
-        locale === "fr"
+        (locale === "fr"
           ? `Arrêt d’urgence activé sur « ${target.label} » (${resp.ui_sessions_revoked} session(s) UI révoquée(s)).`
-          : `Emergency stop activated on "${target.label}" (${resp.ui_sessions_revoked} UI session(s) revoked).`,
+          : `Emergency stop activated on "${target.label}" (${resp.ui_sessions_revoked} UI session(s) revoked).`) +
+          volumeRetainedNote,
       );
       setWsKillTarget(null);
       setWsKillReason("");
@@ -716,6 +1084,7 @@ export function SessionsView({
       const receipt = launchJourney.receipt;
       if (phase !== "launched" || !receipt) throw new Error(launchFailureText());
       setLaunchReceipt(receipt);
+      resourceHistory.current = [null];
       setSelectedSessionId(receipt.session_id);
       toast.success(locale === "fr" ? "Session lancée et auditée." : "Session launched and audited.");
       await loadTargetsAndSessions();
@@ -1221,6 +1590,69 @@ export function SessionsView({
                   </div>
                 ) : null}
 
+                {psPageError ? (
+                  <div
+                    role="alert"
+                    data-testid="ps-page-error"
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--rose-border)] bg-[var(--rose-bg)]/50 px-4 py-3 text-xs text-[var(--rose-ink)]"
+                  >
+                    <span>{psPageError}</span>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      loading={psPagePending}
+                      data-testid="ps-page-retry-btn"
+                      onClick={() => void retryPersistentPage()}
+                    >
+                      {locale === "fr" ? "Réessayer cette page" : "Retry this page"}
+                    </Button>
+                  </div>
+                ) : null}
+
+                {psPaginatedMode && (psHistoryPageIndex > 1 || psHistoryNext !== null || psActiveNext !== null) ? (
+                  <div
+                    data-testid="ps-pagination-bar"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/40 px-3 py-2 text-xs text-[var(--ink-secondary)]"
+                  >
+                    <span data-testid="ps-page-scope" className="tabular-nums">
+                      {locale === "fr"
+                        ? `Page d’historique ${psHistoryPageIndex} · ${psActiveItems.length} active(s), ${psHistoryItems.length} archivée(s)`
+                        : `History page ${psHistoryPageIndex} · ${psActiveItems.length} active, ${psHistoryItems.length} archived`}
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {psActiveNext !== null ? (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={psPagePending}
+                          data-testid="ps-active-more-btn"
+                          onClick={() => void navigatePersistentHistory("active_more")}
+                        >
+                          {locale === "fr" ? "Plus d’actives" : "More active"}
+                        </Button>
+                      ) : null}
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={psPagePending || psHistoryPageIndex <= 1}
+                        data-testid="ps-history-prev-btn"
+                        onClick={() => void navigatePersistentHistory("prev")}
+                      >
+                        {locale === "fr" ? "Page précédente" : "Previous page"}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={psPagePending || psHistoryNext === null}
+                        data-testid="ps-history-next-btn"
+                        onClick={() => void navigatePersistentHistory("next")}
+                      >
+                        {locale === "fr" ? "Page suivante" : "Next page"}
+                      </Button>
+                    </div>
+                  </div>
+                ) : null}
+
                 {filteredPersistentSessions.map(({ ps, idx }) => {
                   const busy = psBusyId !== null;
                   const active = persistentSessionActive(ps);
@@ -1439,7 +1871,7 @@ export function SessionsView({
           so admins see Ephemeral Sandboxes & Persistent Workspaces cleanly above the fold. */}
       {(() => {
         const collapsePersonalDeck =
-          context.mode === "administration" && !offers.prepare && sessions.length === 0;
+          context.mode === "administration" && !offers.prepare && sessions.length === 0 && resourcePage?.index === 1 && !resourcePage.next;
         const deckBody = (
           <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
         {/* Left Column: Create New Nominative Session */}
@@ -1500,6 +1932,9 @@ export function SessionsView({
                   placeholder={
                     targetsLoading
                       ? t("loading")
+                      : targetsReadFailed ? t("unavailable")
+                      : targets.length === 0 && targetNext
+                        ? locale === "fr" ? "Aucune cible sur cette page" : "No targets on this page"
                       : targets.length === 0
                         ? locale === "fr"
                           ? "Aucune cible disponible"
@@ -1510,6 +1945,13 @@ export function SessionsView({
                   options={targetOptions}
                   dataTestId="session-target-combobox"
                 />
+                {targetError && <p role="alert" data-testid="session-targets-error">{targetError}</p>}
+                {targetNext && (
+                  <Button data-testid="session-targets-more" size="sm" loading={targetsLoading}
+                    disabled={launchBusy || prepareReceipt !== null} onClick={() => void loadMoreTargets()}>
+                    {locale === "fr" ? "Charger la suite des cibles" : "Load more targets"}
+                  </Button>
+                )}
                 {context.mode === "administration" && targets.length === 0 ? (
                   <p className="text-xs text-[var(--ink-muted)] leading-relaxed">
                     {locale === "fr"
@@ -1692,8 +2134,22 @@ export function SessionsView({
           />
 
           <div className="px-5 pb-5 space-y-5 flex-1">
+            {resourceError && <p role="alert" data-testid="sessions-resources-error">{resourceError}</p>}
+            {resourcePage && (resourcePage.next || resourcePage.index > 1) ? (
+              <nav className="flex items-center gap-2" aria-label={locale === "fr" ? "Pages de ressources" : "Resource pages"}>
+                {resourcePage.index > 1 && <Button data-testid="sessions-resources-prev" loading={resourcePending} onClick={() => void navigateSessions("prev")}>
+                  {locale === "fr" ? "Précédente" : "Previous"}
+                </Button>}
+                <span>Page {resourcePage.index}</span>
+                {resourcePage.next && <Button data-testid="sessions-resources-next" loading={resourcePending} onClick={() => void navigateSessions("next")}>
+                  {locale === "fr" ? "Suivante" : "Next"}
+                </Button>}
+              </nav>
+            ) : null}
             {sessionsLoading ? (
               <p className="text-xs text-[var(--ink-muted)]">{t("loading")}</p>
+            ) : !resourcePage ? null : sessions.length === 0 && (resourcePage.next || resourcePage.index > 1) ? (
+              <p>{locale === "fr" ? "Aucune session sur cette page." : "No sessions on this page."}</p>
             ) : sessions.length === 0 ? (
               <div className="space-y-4" data-testid="sessions-empty-guide">
                 <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/60 p-4 space-y-3">

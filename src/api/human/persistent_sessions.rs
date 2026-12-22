@@ -18,14 +18,18 @@ use super::*;
 use crate::persistent_session::{
     AuditWriteStatusV1, AuthenticatedPersistentCallerV1, HttpCreatePersistentSessionRequestV1,
     HttpExecPersistentSessionRequestV1, HttpRevokePersistentSessionRequestV1,
-    HttpStopPersistentSessionRequestV1, PersistentSessionError, PersistentSessionHttpService,
-    PersistentSessionRecordV1,
+    HttpStopPersistentSessionRequestV1, PERSISTENT_SESSIONS_DEFAULT_PAGE_ITEMS,
+    PERSISTENT_SESSIONS_MAX_PAGE_BYTES, PERSISTENT_SESSIONS_MAX_PAGE_ITEMS,
+    PERSISTENT_SESSIONS_MIN_PAGE_BYTES, PersistentSessionError, PersistentSessionHttpService,
+    PersistentSessionPageKeyV2, PersistentSessionPageRequestV2, PersistentSessionRecordV1,
+    pack_persistent_session_page_v2,
 };
 use axum::http::HeaderName;
 use chrono::Utc;
 use uuid::Uuid;
 
 pub(crate) const PERSISTENT_SESSIONS_ROUTE: &str = "/human/persistent-sessions";
+pub(crate) const PERSISTENT_SESSIONS_PAGES_ROUTE: &str = "/human/persistent-sessions/pages";
 pub(crate) const PERSISTENT_SESSION_ITEM_ROUTE: &str = "/human/persistent-sessions/{session_id}";
 pub(crate) const PERSISTENT_SESSION_EXEC_ROUTE: &str =
     "/human/persistent-sessions/{session_id}/exec";
@@ -76,6 +80,7 @@ pub(in crate::api) fn is_persistent_session_template(template: &str) -> bool {
         template.strip_prefix(super::super::API_PREFIX),
         Some(
             PERSISTENT_SESSIONS_ROUTE
+                | PERSISTENT_SESSIONS_PAGES_ROUTE
                 | PERSISTENT_SESSION_ITEM_ROUTE
                 | PERSISTENT_SESSION_EXEC_ROUTE
                 | PERSISTENT_SESSION_CHECKPOINT_ROUTE
@@ -114,6 +119,7 @@ pub(in crate::api) fn routes() -> Router<GatewayState> {
                     PERSISTENT_SESSION_BODY_MAX_BYTES,
                 )),
         )
+        .route(PERSISTENT_SESSIONS_PAGES_ROUTE, get(list_sessions_pages))
         .route(PERSISTENT_SESSION_ITEM_ROUTE, get(session_status))
         .route(
             PERSISTENT_SESSION_EXEC_ROUTE,
@@ -442,6 +448,186 @@ async fn list_sessions(
     };
     ensure_redacted_response(&redactor, &response)?;
     Ok(Json(response))
+}
+
+#[derive(Default)]
+struct PersistentSessionPageQuery {
+    active_cursor: Option<String>,
+    history_cursor: Option<String>,
+    active_limit: Option<usize>,
+    history_limit: Option<usize>,
+    max_bytes: Option<usize>,
+}
+
+fn parse_persistent_session_page_query(
+    raw_query: Option<&str>,
+) -> ApiResult<PersistentSessionPageQuery> {
+    let mut parsed = PersistentSessionPageQuery::default();
+    let Some(raw) = raw_query else {
+        return Ok(parsed);
+    };
+    if raw.is_empty() {
+        return Ok(parsed);
+    }
+    let pairs: Vec<(String, String)> =
+        serde_urlencoded::from_str(raw).map_err(|_| invalid_persistent_session_request())?;
+    let mut seen = std::collections::BTreeSet::new();
+    for (key, value) in pairs {
+        if !seen.insert(key.clone()) {
+            return Err(invalid_persistent_session_request());
+        }
+        match key.as_str() {
+            "active_cursor" => {
+                if value.is_empty() || value.len() != human_state::CURSOR_HEX_BYTES {
+                    return Err(state_failure(human_state::StateFailure::InvalidCursor));
+                }
+                parsed.active_cursor = Some(value);
+            }
+            "history_cursor" => {
+                if value.is_empty() || value.len() != human_state::CURSOR_HEX_BYTES {
+                    return Err(state_failure(human_state::StateFailure::InvalidCursor));
+                }
+                parsed.history_cursor = Some(value);
+            }
+            "active_limit" => {
+                let n = value
+                    .parse::<usize>()
+                    .map_err(|_| invalid_persistent_session_request())?;
+                if n > PERSISTENT_SESSIONS_MAX_PAGE_ITEMS {
+                    return Err(invalid_persistent_session_request());
+                }
+                parsed.active_limit = Some(n);
+            }
+            "history_limit" => {
+                let n = value
+                    .parse::<usize>()
+                    .map_err(|_| invalid_persistent_session_request())?;
+                if n > PERSISTENT_SESSIONS_MAX_PAGE_ITEMS {
+                    return Err(invalid_persistent_session_request());
+                }
+                parsed.history_limit = Some(n);
+            }
+            "max_bytes" => {
+                let n = value
+                    .parse::<usize>()
+                    .map_err(|_| invalid_persistent_session_request())?;
+                if !(PERSISTENT_SESSIONS_MIN_PAGE_BYTES..=PERSISTENT_SESSIONS_MAX_PAGE_BYTES)
+                    .contains(&n)
+                {
+                    return Err(invalid_persistent_session_request());
+                }
+                parsed.max_bytes = Some(n);
+            }
+            _ => return Err(invalid_persistent_session_request()),
+        }
+    }
+    Ok(parsed)
+}
+
+async fn list_sessions_pages(
+    proof: VerifiedHuman,
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    request_uri: axum::http::Uri,
+) -> ApiResult<Response> {
+    let service = require_service(&state)?;
+    let (context, caller, redactor) =
+        resolve_caller(&state, &proof, &headers, RequiredCapability::Read, false).await?;
+    let query = parse_persistent_session_page_query(request_uri.query())?;
+    let active_limit = query
+        .active_limit
+        .unwrap_or(PERSISTENT_SESSIONS_DEFAULT_PAGE_ITEMS);
+    let history_limit = query
+        .history_limit
+        .unwrap_or(PERSISTENT_SESSIONS_DEFAULT_PAGE_ITEMS);
+    let max_bytes = query
+        .max_bytes
+        .unwrap_or(PERSISTENT_SESSIONS_MAX_PAGE_BYTES);
+    if active_limit == 0 && history_limit == 0 {
+        return Err(invalid_persistent_session_request());
+    }
+
+    let tenant_id_aad = caller.tenant_id.clone();
+    let scope_tag = if caller.can_revoke_tenant_sessions {
+        "tenant".to_owned()
+    } else {
+        format!("owner:{}", caller.principal_id)
+    };
+    let active_aad = (tenant_id_aad.as_str(), scope_tag.as_str(), "active");
+    let history_aad = (tenant_id_aad.as_str(), scope_tag.as_str(), "history");
+
+    let active_cursor_state = context
+        .start_persistent_sessions(&active_aad, query.active_cursor.as_deref())
+        .map_err(state_failure)?;
+    let history_cursor_state = context
+        .start_persistent_sessions(&history_aad, query.history_cursor.as_deref())
+        .map_err(state_failure)?;
+
+    let decode_key = |st: &human_state::PersistentSessionCursorStateV1| -> ApiResult<Option<PersistentSessionPageKeyV2>> {
+        match (st.after_created_at_ms, st.after_session_id.as_deref()) {
+            (None, None) => Ok(None),
+            (Some(ts), Some(raw_id)) => {
+                let sid = valid_persistent_session_id(raw_id)
+                    .ok_or_else(|| state_failure(human_state::StateFailure::InvalidCursor))?;
+                Ok(Some(PersistentSessionPageKeyV2 {
+                    created_at_ms: ts,
+                    session_id: sid,
+                }))
+            }
+            _ => Err(state_failure(human_state::StateFailure::InvalidCursor)),
+        }
+    };
+
+    let page_req = PersistentSessionPageRequestV2 {
+        owner_filter: None,
+        active_after: decode_key(&active_cursor_state)?,
+        active_limit,
+        history_after: decode_key(&history_cursor_state)?,
+        history_limit,
+    };
+
+    let snapshot = tokio::task::spawn_blocking(move || service.list_page(&caller, page_req))
+        .await
+        .map_err(|_| store_failure(anyhow::anyhow!("persistent session page task failed")))?
+        .map_err(|err| map_service_error(&redactor, err))?;
+
+    let seal_active = |key: PersistentSessionPageKeyV2,
+                       approx_bytes: usize|
+     -> Result<String, PersistentSessionError> {
+        let mut next = context
+            .advance_persistent_sessions(active_cursor_state.clone(), approx_bytes)
+            .map_err(|_| PersistentSessionError::InvalidConfig("cursor budget exceeded".into()))?;
+        next.after_created_at_ms = Some(key.created_at_ms);
+        next.after_session_id = Some(key.session_id.to_string());
+        context
+            .seal_persistent_sessions(&active_aad, &next)
+            .map_err(|_| PersistentSessionError::Store("seal active cursor failed".into()))
+    };
+    let seal_history = |key: PersistentSessionPageKeyV2,
+                        approx_bytes: usize|
+     -> Result<String, PersistentSessionError> {
+        let mut next = context
+            .advance_persistent_sessions(history_cursor_state.clone(), approx_bytes)
+            .map_err(|_| PersistentSessionError::InvalidConfig("cursor budget exceeded".into()))?;
+        next.after_created_at_ms = Some(key.created_at_ms);
+        next.after_session_id = Some(key.session_id.to_string());
+        context
+            .seal_persistent_sessions(&history_aad, &next)
+            .map_err(|_| PersistentSessionError::Store("seal history cursor failed".into()))
+    };
+
+    let (response, encoded_bytes) = pack_persistent_session_page_v2(
+        snapshot,
+        max_bytes,
+        human_state::CURSOR_HEX_BYTES,
+        seal_active,
+        seal_history,
+    )
+    .map_err(|err| map_service_error(&redactor, err))?;
+
+    verify_still_active(&state, &proof, &headers, &context, false).await?;
+    ensure_redacted_response(&redactor, &response)?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], encoded_bytes).into_response())
 }
 
 async fn session_status(

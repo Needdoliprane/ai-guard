@@ -318,6 +318,7 @@ pub(crate) fn context_hash(
             "agent": input.agent_id, "mission": input.mission_id, "role": input.role_id,
             "role_version": input.role_version.map(|v| v.to_string()), "skill": input.skill_id,
             "skill_version": input.skill_version.map(|v| v.to_string()),
+            "data_workspace": input.data_workspace_id,
         },
         "isolation": {
             "mode": input.isolation_mode, "process_confinement": input.require_process_confinement,
@@ -384,6 +385,42 @@ mod tests {
             ..rules
         };
         assert_ne!(context_hash(&input, &updated, &policy).unwrap(), original);
+    }
+
+    #[test]
+    fn approval_context_binds_data_workspace_id_against_cross_workspace_replay() {
+        let ws_a = uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
+        let ws_b = uuid::Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+        let body = json!({
+            "schema_version": CONTRACT_V1_1, "request_id": "req", "authorization_evaluation_id": "eval",
+            "action_id": "action", "action_kind": "local_write", "verb": "fs.write_file",
+            "subject": {
+                "kind":"invocation","principal_id":"sample","canonical_key":"principal:sample",
+                "cause_ref":"mission:sample","data_workspace_id": ws_a
+            },
+            "target_scope": "project:one", "resources":["path:/workspace/one"], "resource_count":1,
+            "policy_digest": "rule", "intent_digest":"intent","action_deadline_ms":1000,
+            "isolation_requirements":{"mode":"strict","require_process_confinement":true,"required_capabilities":[]},
+        });
+        let req: GuardEvaluateRequestV1_1 = serde_json::from_value(body).unwrap();
+        let input_a = NormalizedEvaluateInput::from_v1_1(&req, &Redactor::new(vec![])).unwrap();
+        let mut input_b = input_a.clone();
+        input_b.data_workspace_id = Some(ws_b);
+        let mut input_none = input_a.clone();
+        input_none.data_workspace_id = None;
+        let rules = GuardV1PolicyRules::default();
+        let policy = LivePolicyHandle::static_from(Policy::default(), None).load_full();
+        let hash_a = context_hash(&input_a, &rules, &policy).unwrap();
+        let hash_b = context_hash(&input_b, &rules, &policy).unwrap();
+        let hash_none = context_hash(&input_none, &rules, &policy).unwrap();
+        assert_ne!(
+            hash_a, hash_b,
+            "Phase 2 under data_workspace B must never match Phase 1 context hash for A"
+        );
+        assert_ne!(
+            hash_a, hash_none,
+            "Dropping data_workspace_id in Phase 2 must never match Phase 1 context hash"
+        );
     }
 
     #[test]

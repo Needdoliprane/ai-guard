@@ -239,6 +239,8 @@ pub(super) struct BudgetReplay {
     admissions: BTreeMap<Uuid, Hold>,
     // Admitted sessions whose close has not started yet.
     closes: BTreeMap<Uuid, Hold>,
+    // Unscoped also funds the authority facts every owned startup appends.
+    funds_authority: bool,
 }
 
 /// The session whose close this intention starts, when it is one.
@@ -561,6 +563,30 @@ impl BudgetReplay {
         let used = self.spent.entry(CapacityOwner::Unscoped).or_default();
         used.0 = plus(used.0, 1)?;
         used.1 = plus(used.1, bytes)?;
+        self.funds_authority = true;
+        Ok(())
+    }
+
+    /// Once unscoped funds startup authority facts, a verified attempt without
+    /// membership must fit, with everything spent and promised, in its first
+    /// half: no account can exhaust the half every later startup needs.
+    fn check_attempt_half(
+        &self,
+        owner: &CapacityOwner,
+        entry: &format::Entry,
+        bytes: u64,
+    ) -> Result<()> {
+        if *owner != CapacityOwner::Unscoped || !self.funds_authority {
+            return Ok(());
+        }
+        let capacity = self.capacity(owner)?;
+        let used = self.spent.get(owner).copied().unwrap_or_default();
+        let (records, reserved) = self.reservation_after(owner, entry)?;
+        ensure!(
+            plus(plus(used.0, 1)?, records)? <= capacity.max_records / 2
+                && plus(plus(used.1, bytes)?, reserved)? <= capacity.max_serialized_bytes / 2,
+            AuthenticationAuditFailureV1::Capacity
+        );
         Ok(())
     }
 
@@ -598,7 +624,10 @@ impl BudgetReplay {
                 redactor,
             )?
             .len() as u64;
-            match self.check_charge(&owner, entry, bytes) {
+            match self
+                .check_charge(&owner, entry, bytes)
+                .and_then(|()| self.check_attempt_half(&owner, entry, bytes))
+            {
                 Ok(()) => return Ok(owner),
                 Err(error)
                     if error.downcast_ref::<AuthenticationAuditFailureV1>()

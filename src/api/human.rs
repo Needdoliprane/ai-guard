@@ -805,7 +805,7 @@ const EGRESS_POLICY_INSPECT_ROUTE: &str = "/egress/policies/inspect";
 const EGRESS_POLICY_REPLACE_ROUTE: &str = "/egress/policies/replace";
 const EGRESS_POLICY_REVOKE_ROUTE: &str = "/egress/policies/revoke";
 
-pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 55] = [
+pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 56] = [
     (axum::http::Method::GET, IDENTITY_ROUTE),
     (axum::http::Method::GET, RESOURCES_ROUTE),
     (axum::http::Method::GET, EVENTS_ROUTE),
@@ -852,6 +852,10 @@ pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 55] = [
     (
         axum::http::Method::GET,
         persistent_sessions::PERSISTENT_SESSIONS_ROUTE,
+    ),
+    (
+        axum::http::Method::GET,
+        persistent_sessions::PERSISTENT_SESSIONS_PAGES_ROUTE,
     ),
     (
         axum::http::Method::POST,

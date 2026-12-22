@@ -93,7 +93,17 @@ test("workspace action receipts must match the workspace, terminal state and vol
     await assert.rejects(client.killPersistentWorkspace(id, "finished"), HumanContractError);
     receipt.workspace_id = id;
     await assert.rejects(client.killPersistentWorkspace(id, "finished", true), HumanContractError);
-    receipt.volume_removed = true;
+    receipt = {
+      schema_version: SAMPLE_WS.schema_version, workspace_id: id, state: "KILLED",
+      volume_removed: false, volume_erasure_status: "retained_or_purge_pending", ui_sessions_revoked: 1,
+    };
+    const retained = await client.killPersistentWorkspace(id, "finished", true);
+    assert.equal(retained.volume_removed, false);
+    assert.equal(retained.volume_erasure_status, "retained_or_purge_pending");
+    receipt = {
+      schema_version: SAMPLE_WS.schema_version, workspace_id: id, state: "KILLED",
+      volume_removed: true, ui_sessions_revoked: 1,
+    };
     await assert.rejects(client.killPersistentWorkspace(id, "finished", false), HumanContractError);
     assert.equal((await client.killPersistentWorkspace(id, "finished", true)).volume_removed, true);
     receipt.state = "RUNNING";

@@ -1068,8 +1068,10 @@ export function formatDurationSeconds(seconds: number, locale: Locale): string {
   const min = Math.floor((s % 3600) / 60);
   const rem = s % 60;
   if (hours > 0) {
-    if (min > 0) return locale === "fr" ? `${hours} h ${min} min` : `${hours}h ${min}m`;
-    return locale === "fr" ? `${hours} h` : `${hours}h`;
+    const parts = [locale === "fr" ? `${hours} h` : `${hours}h`];
+    if (min > 0) parts.push(locale === "fr" ? `${min} min` : `${min}m`);
+    if (rem > 0) parts.push(locale === "fr" ? `${rem} s` : `${rem}s`);
+    return parts.join(" ");
   }
   if (min > 0) return locale === "fr" ? `${min} min ${rem} s` : `${min}m ${rem}s`;
   return locale === "fr" ? `${rem} s` : `${rem}s`;

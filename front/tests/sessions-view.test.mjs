@@ -21,7 +21,7 @@ const running = session_id => ({
   image_ref: "test", exec_count: 0, checkpoint_count: 0,
 });
 
-async function dashboard(overrides) {
+async function dashboard(overrides, locale = "fr") {
   const slots = [], effects = [];
   let cursor, tree;
   function useState(initial) {
@@ -43,7 +43,7 @@ async function dashboard(overrides) {
       return effect;
     }, deps),
   };
-  const view = {}, i18n = { locale: "fr", t: key => key };
+  const view = {}, i18n = { locale, t: key => key };
   load(view, name => {
     if (name === "react") return hooks;
     if (name.endsWith(".tsx")) return { useI18n: () => i18n, useToast: () => ({ success() {}, error() {} }) };
@@ -55,7 +55,7 @@ async function dashboard(overrides) {
   };
   const allowed = ["granted", "own_and_shared", "available"];
   const operations = catalogue({ session_message_send: allowed, session_launch_prepare: allowed, session_launch: allowed });
-  api.sessionTargets = async () => ({ items: [{ launch_target_id: uuid, revision: "5", display_name: "Test" }] });
+  api.sessionTargets ??= async () => ({ items: [{ launch_target_id: uuid, revision: "5", display_name: "Test" }] });
   function render() {
     cursor = 0;
     const capabilities = { features: { persistent_sessions_enabled: Boolean(api.persistentSessions) } };
@@ -505,3 +505,247 @@ test("persistent workspace row exposes safe UI proxy link when RUNNING and struc
   assert.equal(drawer.summary.primaryRefId, uuid);
   assert.ok(drawer.techEntries.some(e => e.value === "b".repeat(64)));
 });
+
+function persistentReadState(ui) {
+  const states = [];
+  function walk(node) {
+    if (!node?.props) return;
+    if (node.props.role === "status") states.push(node.props.children);
+    if (["Aucune session isolée active", "No active isolated sessions"].includes(node.props.title)) states.push("empty");
+    if (node.props["data-testid"] === "ps-load-error" && node.props.role === "alert") states.push("error");
+    if (node.props["data-testid"] === "persistent-session-card") states.push("row");
+    for (const child of [node.props.children].flat(2)) walk(child);
+  }
+  walk({ props: ui.get("persistent-sessions-section") });
+  return states;
+}
+
+for (const [locale, pending] of [
+  ["fr", "Chargement des sessions isolées…"], ["en", "Loading isolated sessions…"],
+]) {
+  test(`persistent loading shows one status through failure, retry and an empty result in ${locale}`, async () => {
+    const first = Promise.withResolvers(), second = Promise.withResolvers();
+    let calls = 0;
+    const ui = await dashboard({ persistentSessions: () => (++calls === 1 ? first : second).promise }, locale);
+    assert.deepEqual(persistentReadState(ui), [pending]);
+    first.reject(new Error("Service unavailable"));
+    await ui.settle();
+    assert.deepEqual(persistentReadState(ui), ["error"]);
+    ui.get("ps-load-error").children.find(child => child.props.onClick).props.onClick();
+    await ui.settle();
+    assert.deepEqual(persistentReadState(ui), [pending]);
+    second.resolve([]);
+    await ui.settle();
+    assert.deepEqual(persistentReadState(ui), ["empty"]);
+    assert.equal(calls, 2);
+  });
+}
+
+for (const outcome of ["row", "error", "empty"]) {
+  test(`persistent result publishes ${outcome} before unrelated resources settle`, async () => {
+    const slow = Promise.withResolvers();
+    const ui = await dashboard({
+      resources: () => slow.promise,
+      persistentSessions: async () => {
+        if (outcome === "error") throw new Error("temporary outage");
+        return outcome === "row" ? [running(uuid)] : [];
+      },
+    });
+    const early = persistentReadState(ui);
+    slow.resolve({ items: [] });
+    await ui.settle();
+    assert.deepEqual(early, [outcome]);
+    assert.deepEqual(persistentReadState(ui), [outcome]);
+  });
+}
+
+test("persistent selection and draft survive a temporary list failure and reorder", async () => {
+  const third = "33333333-3333-4333-8333-333333333333";
+  let reads = 0;
+  const ui = await dashboard({
+    persistentSessions: async () => {
+      reads++;
+      if (reads === 2) throw new HumanApiError(503, "unavailable", "Unavailable");
+      if (reads === 3) return [running(third), running(uuid), running(secondUuid)];
+      return [running(uuid), running(secondUuid)];
+    },
+  });
+  const edit = value => { ui.get("ps-exec-input").onChange({ target: { value } }); ui.render(); };
+  edit("draft A");
+  ui.get("Session isolée #2").onClick();
+  ui.render();
+  edit("draft B");
+  const section = ui.get("persistent-sessions-section");
+  section.children.find(child => child.props.action).props.action.props.onClick();
+  await ui.settle();
+  assert.deepEqual(persistentReadState(ui), ["error"]);
+  assert.equal(ui.get("ps-exec-input"), undefined);
+  ui.get("ps-load-error").children.find(child => child.props.onClick).props.onClick();
+  await ui.settle();
+  assert.equal(ui.get("ps-exec-input").value, "draft B");
+  ui.get("Session isolée #2").onClick();
+  ui.render();
+  assert.equal(ui.get("ps-exec-input").value, "draft A");
+  assert.equal(reads, 3);
+});
+
+test("session resources follow a page with only projects and return to it after retry", async () => {
+  const calls = [];
+  const projects = Array.from({ length: 50 }, (_, i) =>
+    ({ ...resource(uuid), resource: { kind: "project", resource_id: "project-" + i } }));
+  const ui = await dashboard({
+    resources: async (cursor, signal, limit) => {
+      calls.push([cursor, limit]);
+      if (calls.length === 2) throw new Error("outage");
+      if (cursor === "page-b") return { items: [resource(uuid)], has_more: false, next_cursor: null };
+      return { items: projects, has_more: true, next_cursor: "page-b" };
+    },
+  });
+  assert.equal(Boolean(ui.get("sessions-empty-guide")), false, "an incomplete list has no empty verdict");
+  const next = ui.get("sessions-resources-next").onClick;
+  next();
+  next();
+  await ui.settle();
+  assert.equal(ui.get("sessions-resources-error").role, "alert");
+  ui.get("sessions-resources-next").onClick();
+  await ui.settle();
+  assert.ok(ui.get(uuid));
+  assert.equal(ui.get("sessions-resources-error"), undefined);
+  assert.equal(ui.get("sessions-resources-next"), undefined);
+  ui.get("sessions-resources-prev").onClick();
+  await ui.settle();
+  assert.equal(ui.get(uuid), undefined);
+  assert.ok(ui.get("sessions-resources-next"));
+  assert.deepEqual(calls, [[null, 50], ["page-b", 50], ["page-b", 50], [null, 50]]);
+});
+
+test("session resources do not report an empty list when the first read fails", async () => {
+  let failed = true;
+  const ui = await dashboard({ resources: async () => {
+    if (failed) throw new Error("");
+    return { items: [], has_more: false, next_cursor: null };
+  } });
+  assert.equal(Boolean(ui.get("sessions-empty-guide")), false, "failure and emptiness are exclusive");
+  const alert = ui.get("sessions-load-error");
+  assert.equal(alert.role, "alert");
+  failed = false;
+  alert.children.find(child => child.props?.onClick).props.onClick();
+  await ui.settle();
+  assert.ok(ui.get("sessions-empty-guide"));
+  assert.equal(ui.get("sessions-load-error"), undefined);
+});
+
+test("target picker continues past an empty page and refreshes the selected revision", async () => {
+  const calls = [];
+  const a = "a".repeat(1082), b = "b".repeat(1082);
+  const target = { launch_target_id: uuid, display_name: "Atelier", revision: "5" };
+  const ui = await dashboard({
+    sessionTargets: async cursor => {
+      calls.push(cursor);
+      if (cursor === a) return { items: [target], next_cursor: b, has_more: true };
+      if (cursor === b) return { items: [
+        { ...target, revision: "9007199254740993" }, { ...target, launch_target_id: secondUuid },
+      ], next_cursor: null, has_more: false };
+      return { items: [], next_cursor: a, has_more: true };
+    },
+  });
+  const picker = () => ui.get("session-target-combobox");
+  const more = () => ui.get("session-targets-more");
+  assert.notEqual(picker().placeholder, "Aucune cible disponible");
+  assert.ok(more());
+  const activate = more().onClick;
+  activate();
+  activate();
+  await ui.settle();
+  assert.equal(picker().options.length, 1);
+  picker().onChange(uuid);
+  ui.render();
+  more().onClick();
+  await ui.settle();
+  assert.equal(more(), undefined);
+  assert.deepEqual(calls, [null, a, b]);
+  assert.deepEqual(picker().options.map(x => x.value), [uuid, secondUuid]);
+  assert.equal(picker().value, uuid);
+  assert.match(picker().options[0].hint, /9007199254740993/);
+});
+
+test("target picker retains the last page and cursor after a failed continuation", async () => {
+  const calls = [];
+  const cursor = "c".repeat(1082);
+  const first = { launch_target_id: uuid, revision: "7", display_name: "First" };
+  const ui = await dashboard({
+    sessionTargets: async next => {
+      calls.push(next);
+      if (!next) return { items: [first], next_cursor: cursor, has_more: true };
+      if (calls.length === 2) throw new Error("unavailable");
+      return { items: [{ ...first, launch_target_id: secondUuid }], next_cursor: null, has_more: false };
+    },
+  });
+  const more = () => ui.get("session-targets-more");
+  assert.ok(more(), "a page with a continuation must expose the next read");
+  more().onClick();
+  await ui.settle();
+  assert.equal(ui.get("session-targets-error").role, "alert");
+  assert.equal(ui.get("session-target-combobox").options.length, 1);
+  more().onClick();
+  await ui.settle();
+  assert.equal(ui.get("session-targets-error"), undefined);
+  assert.equal(ui.get("session-target-combobox").options.length, 2);
+  assert.deepEqual(calls, [null, cursor, cursor]);
+});
+
+test("target picker distinguishes an unavailable first read from an exhausted catalogue", async () => {
+  let failed = true;
+  const ui = await dashboard({
+    sessionTargets: async () => {
+      if (failed) throw new Error("");
+      return { items: [], has_more: false, next_cursor: null };
+    },
+  });
+  const picker = () => ui.get("session-target-combobox");
+  assert.notEqual(picker().placeholder, "Aucune cible disponible");
+  const alert = ui.get("sessions-load-error");
+  assert.equal(alert.role, "alert");
+  failed = false;
+  alert.children.find(child => child.props?.onClick).props.onClick();
+  await ui.settle();
+  assert.equal(picker().placeholder, "Aucune cible disponible");
+  assert.equal(ui.get("sessions-load-error"), undefined);
+});
+
+for (const locale of ["fr", "en"]) {
+  test(`session resources retry the confirmed page and selected draft after a 503 in ${locale}`, async () => {
+    const calls = [];
+    const other = "33333333-3333-4333-8333-333333333333";
+    const ui = await dashboard({
+      persistentSessions: async () => [],
+      resources: async cursor => {
+        calls.push(cursor);
+        if (calls.length === 3) throw new HumanApiError(503, "unavailable", "Unavailable");
+        return cursor
+          ? { items: [resource(other), resource(secondUuid)], has_more: false, next_cursor: null }
+          : { items: [resource(uuid)], has_more: true, next_cursor: "page-b" };
+      },
+    }, locale);
+    const settle = async () => { await ui.settle(); await ui.settle(); };
+    ui.get("sessions-resources-next").onClick();
+    await settle();
+    ui.get(secondUuid).onClick();
+    await settle();
+    ui.get("session-instruction-input").onChange({ target: { value: "draft B" } });
+    ui.render();
+    ui.get("persistent-sessions-section").children.find(c => c.props.action).props.action.props.onClick();
+    await settle();
+    assert.equal(ui.get("session-instruction-input"), undefined);
+    ui.get("sessions-load-error").children.find(c => c.props?.onClick).props.onClick();
+    await settle();
+    assert.deepEqual(calls, [null, "page-b", "page-b", "page-b"]);
+    assert.ok(ui.get(secondUuid));
+    assert.equal(ui.get("session-instruction-input").value, "draft B");
+    ui.get("sessions-resources-prev").onClick();
+    await settle();
+    assert.ok(ui.get(uuid));
+    assert.equal(ui.get("session-instruction-input").value, "");
+    assert.equal(calls.at(-1), null);
+  });
+}

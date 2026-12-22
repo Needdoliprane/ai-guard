@@ -992,7 +992,10 @@ Pod de session (`kubernetes-session-v3`), après Ready :
 Un `stop` avant `start` reçoit `refused` avec `stopped`. Pod d'export
 (`kubernetes-workspace-export-v3`) : `start` (ou `stop`) du broker, puis les
 trames ARCHIVE du worker et `archive_end`, qui porte le nombre d'octets et le
-SHA-256 du tar écrit, ou `refused`. Dans les deux modes, rien n'est envoyé
+SHA-256 du tar écrit, ou `refused`. Le broker ne publie cet arbre écrit par le
+worker qu'à travers la politique d'export locale (noms réservés omis, arbres en
+forme de dépôt Git refusés, fichiers `0644`, publication atomique dans un
+répertoire neuf). Dans les deux modes, rien n'est envoyé
 après Ready avant que le broker parle. Le bracket du broker reste donc celui
 de la section 11 : un octet reçu après Ready et avant l'identité deux est
 refusé.

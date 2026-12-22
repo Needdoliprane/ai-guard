@@ -13,6 +13,10 @@
 //! - **No legacy adoption**: a legacy fused `<state_dir>/persistent_sessions.sqlite` file
 //!   is refused fail-closed.
 
+use super::pagination::{
+    PERSISTENT_SESSIONS_MAX_PAGE_ITEMS, PersistentSessionPageKeyV2, PersistentSessionPageRequestV2,
+    PersistentSessionPagesSnapshotV2, PersistentSessionSegmentSliceV2,
+};
 use super::{
     PersistentContainerHardeningV1, PersistentEgressModeV1, PersistentSessionAuditEventV1,
     PersistentSessionCheckpointV1, PersistentSessionError, PersistentSessionQuotaV1,
@@ -251,6 +255,20 @@ impl PersistentSessionStore {
         tenant_store.list_sessions()
     }
 
+    /// Keyset-paginated consistent single-transaction read of `active` and `history` segments
+    /// ordered by `(created_at_ms DESC, session_id DESC)` with zero `OFFSET` (`FIAB-046`).
+    pub fn list_sessions_page_for_tenant(
+        &self,
+        tenant_id: &str,
+        req: &PersistentSessionPageRequestV2,
+    ) -> Result<PersistentSessionPagesSnapshotV2, PersistentSessionError> {
+        req.validate()?;
+        let Some(tenant_store) = self.open_existing_tenant(tenant_id)? else {
+            return Ok(PersistentSessionPagesSnapshotV2::default());
+        };
+        tenant_store.list_sessions_page(req)
+    }
+
     pub fn list_active_for_tenant(
         &self,
         tenant_id: &str,
@@ -367,6 +385,27 @@ impl PersistentSessionStore {
         actor_id: &str,
         now_ms: i64,
     ) -> Result<(), PersistentSessionError> {
+        self.record_termination(
+            tenant_id,
+            session_id,
+            terminal_state,
+            reason,
+            actor_id,
+            now_ms,
+        )
+        .map(|_| ())
+    }
+
+    /// True only when this transaction committed the transition.
+    pub(super) fn record_termination(
+        &self,
+        tenant_id: &str,
+        session_id: Uuid,
+        terminal_state: PersistentSessionStateV1,
+        reason: &str,
+        actor_id: &str,
+        now_ms: i64,
+    ) -> Result<bool, PersistentSessionError> {
         let tenant_store = self
             .open_existing_tenant(tenant_id)?
             .ok_or(PersistentSessionError::NotFound(session_id))?;
@@ -700,7 +739,8 @@ impl TenantPersistentSessionStore {
                         container_name, workspace_volume, state, hardening_json, egress_json,
                         created_at_ms, last_activity_at_ms, expires_at_ms, idle_timeout_secs,
                         exec_count, checkpoint_count, termination_reason, terminated_at_ms
-                 FROM persistent_sessions WHERE tenant_id = ?1 ORDER BY created_at_ms DESC",
+                 FROM persistent_sessions WHERE tenant_id = ?1
+                 ORDER BY created_at_ms DESC, session_id DESC",
             )
             .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
         let rows = stmt
@@ -711,6 +751,47 @@ impl TenantPersistentSessionStore {
             out.push(item.map_err(|e| PersistentSessionError::Store(e.to_string()))??);
         }
         Ok(out)
+    }
+
+    fn list_sessions_page(
+        &self,
+        req: &PersistentSessionPageRequestV2,
+    ) -> Result<PersistentSessionPagesSnapshotV2, PersistentSessionError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| PersistentSessionError::Store("lock poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|e| PersistentSessionError::Store(format!("begin page read tx: {e}")))?;
+
+        let active = if req.active_limit > 0 {
+            query_sqlite_segment(
+                &tx,
+                &self.tenant_id,
+                true,
+                req.owner_filter.as_deref(),
+                req.active_after,
+                req.active_limit.min(PERSISTENT_SESSIONS_MAX_PAGE_ITEMS),
+            )?
+        } else {
+            PersistentSessionSegmentSliceV2::default()
+        };
+
+        let history = if req.history_limit > 0 {
+            query_sqlite_segment(
+                &tx,
+                &self.tenant_id,
+                false,
+                req.owner_filter.as_deref(),
+                req.history_after,
+                req.history_limit.min(PERSISTENT_SESSIONS_MAX_PAGE_ITEMS),
+            )?
+        } else {
+            PersistentSessionSegmentSliceV2::default()
+        };
+
+        Ok(PersistentSessionPagesSnapshotV2 { active, history })
     }
 
     fn list_active(&self) -> Result<Vec<PersistentSessionRecordV1>, PersistentSessionError> {
@@ -991,7 +1072,7 @@ impl TenantPersistentSessionStore {
         reason: &str,
         actor_id: &str,
         now_ms: i64,
-    ) -> Result<(), PersistentSessionError> {
+    ) -> Result<bool, PersistentSessionError> {
         let mut conn = self
             .conn
             .lock()
@@ -999,11 +1080,13 @@ impl TenantPersistentSessionStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
-        // A late runtime probe must preserve a stop already committed by another caller.
-        if terminal_state == PersistentSessionStateV1::Stopped
-            && !self.current_state(&tx, session_id)?.is_active()
+        // An overlapping stop or reaper may already have finalized this session.
+        if matches!(
+            terminal_state,
+            PersistentSessionStateV1::Stopped | PersistentSessionStateV1::Expired
+        ) && !self.current_state(&tx, session_id)?.is_active()
         {
-            return Ok(());
+            return Ok(false);
         }
         let safe_reason: String = reason.chars().take(256).collect();
         tx.execute(
@@ -1030,7 +1113,7 @@ impl TenantPersistentSessionStore {
         )?;
         tx.commit()
             .map_err(|e| PersistentSessionError::Store(e.to_string()))?;
-        Ok(())
+        Ok(true)
     }
 
     fn append_audit(
@@ -1391,6 +1474,10 @@ fn init_schema(conn: &Connection) -> Result<(), PersistentSessionError> {
         );
         CREATE INDEX IF NOT EXISTS idx_ps_tenant_state
             ON persistent_sessions(tenant_id, state);
+        CREATE INDEX IF NOT EXISTS idx_ps_tenant_created_id
+            ON persistent_sessions(tenant_id, created_at_ms DESC, session_id DESC);
+        CREATE INDEX IF NOT EXISTS idx_ps_tenant_state_created_id
+            ON persistent_sessions(tenant_id, state, created_at_ms DESC, session_id DESC);
         CREATE TABLE IF NOT EXISTS persistent_session_checkpoints (
             checkpoint_id TEXT PRIMARY KEY NOT NULL,
             session_id TEXT NOT NULL REFERENCES persistent_sessions(session_id),
@@ -1723,6 +1810,57 @@ fn compute_audit_hash(
     hasher.update(b"\0");
     hasher.update(ts.to_be_bytes());
     hex::encode(hasher.finalize())
+}
+
+fn query_sqlite_segment(
+    tx: &rusqlite::Transaction<'_>,
+    tenant_id: &str,
+    active_segment: bool,
+    owner_filter: Option<&str>,
+    after: Option<PersistentSessionPageKeyV2>,
+    limit: usize,
+) -> Result<PersistentSessionSegmentSliceV2, PersistentSessionError> {
+    let state_clause = if active_segment {
+        "state IN ('running', 'detached')"
+    } else {
+        "state NOT IN ('running', 'detached')"
+    };
+    let fetch_limit = (limit + 1) as i64;
+    let after_ts = after.map(|k| k.created_at_ms);
+    let after_sid = after.map(|k| k.session_id.to_string());
+    let sql = format!(
+        "SELECT session_id, tenant_id, owner_principal_id, mission_id, image_ref,
+                container_name, workspace_volume, state, hardening_json, egress_json,
+                created_at_ms, last_activity_at_ms, expires_at_ms, idle_timeout_secs,
+                exec_count, checkpoint_count, termination_reason, terminated_at_ms
+         FROM persistent_sessions
+         WHERE tenant_id = ?1
+           AND {state_clause}
+           AND (?2 IS NULL OR owner_principal_id = ?2)
+           AND (?3 IS NULL OR created_at_ms < ?3 OR (created_at_ms = ?3 AND session_id < ?4))
+         ORDER BY created_at_ms DESC, session_id DESC
+         LIMIT ?5"
+    );
+    let mut stmt = tx
+        .prepare(&sql)
+        .map_err(|e| PersistentSessionError::Store(format!("prepare page segment: {e}")))?;
+    let rows = stmt
+        .query_map(
+            params![tenant_id, owner_filter, after_ts, after_sid, fetch_limit],
+            row_to_record,
+        )
+        .map_err(|e| PersistentSessionError::Store(format!("query page segment: {e}")))?;
+    let mut items = Vec::with_capacity(limit);
+    let mut has_more = false;
+    for row in rows {
+        let rec = row.map_err(|e| PersistentSessionError::Store(e.to_string()))??;
+        if items.len() == limit {
+            has_more = true;
+            break;
+        }
+        items.push(rec);
+    }
+    Ok(PersistentSessionSegmentSliceV2 { items, has_more })
 }
 
 fn row_to_record(

@@ -29,4 +29,4 @@ Only the latest published release is considered for fixes. ai-guard has not been
 
 ## Verifying release artifacts
 
-Release archives are published with `SHA256SUMS`, a CycloneDX SBOM and a `BUILD-INFO` file in each archive that records its tag, commit and workflow run. **Nothing is cryptographically signed**: checksums detect corruption, not a compromised release page. The verification procedure is in [the installation guide](docs/setup/release/install.md).
+Release archives are published with `SHA256SUMS`, `SHA256SUMS.txt`, a CycloneDX SBOM, a `BUILD-INFO` file in each archive that records its tag, commit and workflow run, SLSA v1 build provenance attestations (`actions/attest-build-provenance`), and Cosign (`v3.1.7`) OCI image signatures on the promoted `ai-guard-control` digests (`ghcr.io` and `docker.io/dolicorp`). The verification procedure is in [the installation guide](docs/setup/release/install.md).

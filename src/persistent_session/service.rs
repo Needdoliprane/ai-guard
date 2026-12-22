@@ -8,8 +8,9 @@
 use super::{
     PersistentContainerHardeningV1, PersistentEgressModeV1, PersistentSessionCheckpointV1,
     PersistentSessionCreateRequestV1, PersistentSessionError, PersistentSessionExecResultV1,
-    PersistentSessionManager, PersistentSessionRecordV1, PersistentSessionRevocationOutcomeV1,
-    default_idle_timeout_secs, default_ttl_secs,
+    PersistentSessionManager, PersistentSessionPageRequestV2, PersistentSessionPagesSnapshotV2,
+    PersistentSessionRecordV1, PersistentSessionRevocationOutcomeV1, default_idle_timeout_secs,
+    default_ttl_secs,
 };
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -214,6 +215,21 @@ impl PersistentSessionHttpService {
                 .filter(|s| s.owner_principal_id == caller.principal_id)
                 .collect())
         }
+    }
+
+    /// Keyset-paginated consistent snapshot read authorized strictly for `caller` (`FIAB-046`).
+    pub fn list_page(
+        &self,
+        caller: &AuthenticatedPersistentCallerV1,
+        mut req: PersistentSessionPageRequestV2,
+    ) -> Result<PersistentSessionPagesSnapshotV2, PersistentSessionError> {
+        req.owner_filter = if caller.can_revoke_tenant_sessions {
+            None
+        } else {
+            Some(caller.principal_id.clone())
+        };
+        self.manager
+            .list_tenant_sessions_page(&caller.tenant_id, &req)
     }
 
     pub fn stop(

@@ -49,3 +49,41 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: ai-guard-persistent-workspaces-manager
+---
+# CLD-077 + CLD-087: Least-privilege read-only access for StorageClass gate (get storageclasses)
+# and exact bound PersistentVolume verification (get persistentvolumes, never cluster-wide list).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ai-guard-workspace-storageclass-read
+  labels:
+    app.kubernetes.io/name: ai-guard
+    app.kubernetes.io/component: persistent-unleash-workspace
+rules:
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["get"]
+---
+# One object for both stacks: each overlay renders it identically, so applying either never
+# rebinds the other stack's gateway.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ai-guard-workspace-storageclass-read
+  labels:
+    app.kubernetes.io/name: ai-guard
+    app.kubernetes.io/component: persistent-unleash-workspace
+subjects:
+  - kind: ServiceAccount
+    name: ai-guard-gateway
+    namespace: ai-guard
+  - kind: ServiceAccount
+    name: ai-guard-gateway
+    namespace: ai-guard-airgap
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ai-guard-workspace-storageclass-read

@@ -62,6 +62,12 @@ rules:
     resourceNames: ["kube-system", "ai-guard-airgap"]
     resources: ["namespaces"]
     verbs: ["get"]
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["storageclasses"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

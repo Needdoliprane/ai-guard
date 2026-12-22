@@ -243,6 +243,12 @@ impl AifmAuthenticator {
             .map(|entry| entry.identity.credential_id.as_str())
     }
 
+    pub fn credential_roles(&self) -> impl Iterator<Item = (&str, AifmMachineRole)> {
+        self.entries
+            .iter()
+            .map(|entry| (entry.identity.credential_id.as_str(), entry.identity.role))
+    }
+
     pub fn extend_redactor(&self, base: &Redactor) -> Redactor {
         base.with_secrets(
             self.tokens_for_redaction
