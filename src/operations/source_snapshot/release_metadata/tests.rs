@@ -1029,16 +1029,27 @@ fn recipes_reader_extracts_base_images_and_marks_shell_lines_unknown() {
         3,
         "three external references at this base"
     );
-    assert_eq!(internal, 1, "one internal stage at this base");
     assert!(unknown.is_empty());
-    let declared_stages: usize = facts
+    let declared_stages: Vec<_> = facts
         .recipes
         .iter()
         .filter_map(|recipe| recipe.base_images.value())
         .flatten()
-        .filter(|image| image.value().is_some_and(|image| image.internal_stage))
-        .count();
-    assert_eq!(declared_stages, internal);
+        .filter_map(Known::value)
+        .filter(|image| image.internal_stage)
+        .map(|image| (image.reference.as_str(), image.alias.as_deref()))
+        .collect();
+    assert_eq!(declared_stages.len(), internal);
+    assert_eq!(
+        declared_stages,
+        [
+            ("rust-toolchain", Some("provider-build")),
+            ("node-base", Some("npm-tar")),
+            ("node-base", Some("worker-node")),
+            ("worker-node", Some("provider-npm")),
+            ("worker-node", None),
+        ]
+    );
     assert!(facts.recipes.iter().all(|recipe| {
         recipe.base_images.value().is_some_and(|images| {
             images.iter().all(|image| {
