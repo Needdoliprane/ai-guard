@@ -2247,3 +2247,235 @@ fn ovpt_release_v1_workflow_enforces_github_hosted_sha_pinning_scout_sbom_slsa_a
         );
     }
 }
+
+#[test]
+fn publish_oci_control_uses_docker_container_driver_and_containerd_toctou_parity_and_release_build_timeout()
+ {
+    let pub_wf = workflow("publish-oci-control.yaml");
+
+    // 1. M293: Buildx must unconditionally use `driver: docker-container` so
+    // `push=true,push-by-digest=true,name-canonical=true` (CDX-GUARD-015) works on
+    // self-hosted `nas-release-public` runners (Docker 29 + containerd-snapshotter)
+    // as well as GitHub-hosted fallback runners.
+    let buildx_step = pub_wf
+        .split("\n      - name: ")
+        .find(|step| step.starts_with("Set up Docker Buildx\n"))
+        .expect("Set up Docker Buildx step");
+    assert!(
+        buildx_step.contains("driver: docker-container"),
+        "Set up Docker Buildx must unconditionally set `driver: docker-container`"
+    );
+    assert!(
+        !buildx_step.contains("|| 'docker'"),
+        "Set up Docker Buildx must not fall back to the `docker` driver (breaks push-by-digest)"
+    );
+    assert!(
+        !pub_wf.contains("|| 'docker'"),
+        "publish-oci-control.yaml must not contain legacy `|| 'docker'` driver fallback"
+    );
+
+    // 2. Preserve CLD-066 isolated release pool routing and CDX-GUARD-015 digest push.
+    assert!(
+        pub_wf.contains("runs-on: ${{ vars.CI_RELEASE_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RELEASE_RUNS_ON) || 'ubuntu-24.04' }}"),
+        "publish-oci-control.yaml must preserve CLD-066 CI_RELEASE_RUNS_ON routing"
+    );
+    assert!(
+        pub_wf.contains("outputs: type=image,name=${{ steps.meta.outputs.image_repo }},push=true,push-by-digest=true,name-canonical=true"),
+        "publish-oci-control.yaml must preserve CDX-GUARD-015 push-by-digest output"
+    );
+
+    // 3. Containerd-snapshotter anti-TOCTOU parity guard alongside classic graphdriver fallback.
+    let verify_step = pub_wf
+        .split("\n      - name: ")
+        .find(|step| {
+            step.starts_with(
+                "Verify candidate attestations, SLSA provenance & config parity before tagging GHCR",
+            )
+        })
+        .expect("verify_ghcr step");
+    for required in [
+        "scanned_image_id=$(docker image inspect --format '{{.Id}}' \"${LOCAL_SCAN_IMAGE}\")",
+        "scanned_descriptor_mt=$(docker image inspect --format '{{if .Descriptor}}{{.Descriptor.MediaType}}{{end}}' \"${LOCAL_SCAN_IMAGE}\")",
+        "if [[ -n \"$scanned_descriptor_mt\" ]]; then",
+        "if [[ \"$amd64_manifest_digest\" != \"$scanned_image_id\" ]]; then",
+        "scanned_config_digest=$(docker save \"${LOCAL_SCAN_IMAGE}\" | tar -xOf - manifest.json | jq -er '.[0].Config' | sed 's|^blobs/sha256/|sha256:|; s|\\.json$||')",
+        "\"$pushed_config_digest\" != \"$scanned_config_digest\"",
+        "elif [[ \"$pushed_config_digest\" != \"$scanned_image_id\" ]]; then",
+    ] {
+        assert!(
+            verify_step.contains(required),
+            "publish-oci-control.yaml verify_ghcr step missing containerd anti-TOCTOU guard: {required}"
+        );
+    }
+
+    // 4. Behavioral verification of the exact anti-TOCTOU parity bash snippet extracted from the workflow.
+    let block_start = verify_step
+        .find("if [[ -n \"$scanned_descriptor_mt\" ]]; then")
+        .expect("containerd parity branch start");
+    let block_end = verify_step[block_start..]
+        .find("# CDX-GUARD-015: Promote the verified candidate digest")
+        .map(|rel| block_start + rel)
+        .expect("containerd parity branch end");
+    let parity_snippet = &verify_step[block_start..block_end];
+
+    let scratch = tempfile::tempdir().unwrap();
+    let bin_dir = scratch.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let docker_shim = bin_dir.join("docker");
+    fs::write(
+        &docker_shim,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "save" ]]; then
+  if [[ "${FORBID_DOCKER_SAVE:-0}" == "1" ]]; then
+    echo "docker save should not have been called" >&2
+    exit 99
+  fi
+  td=$(mktemp -d "${TMPDIR:-/tmp}/fake-docker-save.XXXXXX")
+  trap 'rm -rf "$td"' EXIT
+  printf '[{"Config":"%s"}]' "${FAKE_SAVE_CONFIG:?}" >"$td/manifest.json"
+  COPYFILE_DISABLE=1 tar -C "$td" -cf - manifest.json
+  exit 0
+fi
+echo "unexpected docker invocation: $*" >&2
+exit 98
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&docker_shim, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let hex_a = "a".repeat(64);
+    let hex_b = "b".repeat(64);
+    let hex_c = "c".repeat(64);
+    let digest_a = format!("sha256:{hex_a}");
+    let digest_b = format!("sha256:{hex_b}");
+    let digest_c = format!("sha256:{hex_c}");
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string())
+    );
+
+    let cases = [
+        (
+            "containerd_manifest_digest_match",
+            "application/vnd.oci.image.manifest.v1+json",
+            digest_a.as_str(),
+            digest_a.as_str(),
+            digest_b.as_str(),
+            "",
+            "1",
+            true,
+        ),
+        (
+            "containerd_index_wrapper_config_match_blobs_prefix",
+            "application/vnd.oci.image.index.v1+json",
+            digest_c.as_str(),
+            digest_a.as_str(),
+            digest_b.as_str(),
+            &format!("blobs/sha256/{hex_b}"),
+            "0",
+            true,
+        ),
+        (
+            "containerd_manifest_v2_config_match_json_suffix",
+            "application/vnd.docker.distribution.manifest.v2+json",
+            digest_c.as_str(),
+            digest_a.as_str(),
+            digest_b.as_str(),
+            &format!("blobs/sha256/{hex_b}.json"),
+            "0",
+            true,
+        ),
+        (
+            "containerd_config_mismatch_fails_closed",
+            "application/vnd.oci.image.manifest.v1+json",
+            digest_c.as_str(),
+            digest_a.as_str(),
+            digest_b.as_str(),
+            &format!("blobs/sha256/{hex_a}"),
+            "0",
+            false,
+        ),
+        (
+            "containerd_malformed_config_fails_closed",
+            "application/vnd.oci.image.manifest.v1+json",
+            digest_c.as_str(),
+            digest_a.as_str(),
+            digest_b.as_str(),
+            "not-a-valid-digest",
+            "0",
+            false,
+        ),
+        (
+            "graphdriver_config_match",
+            "",
+            digest_b.as_str(),
+            digest_a.as_str(),
+            digest_b.as_str(),
+            "",
+            "1",
+            true,
+        ),
+        (
+            "graphdriver_config_mismatch_fails_closed",
+            "",
+            digest_a.as_str(),
+            digest_a.as_str(),
+            digest_b.as_str(),
+            "",
+            "1",
+            false,
+        ),
+    ];
+
+    for (
+        name,
+        descriptor_mt,
+        scanned_id,
+        amd64_digest,
+        pushed_cfg,
+        save_cfg,
+        forbid_save,
+        expect_ok,
+    ) in cases
+    {
+        let script = format!("set -euo pipefail\n{parity_snippet}\n");
+        let output = Command::new("/bin/bash")
+            .arg("-c")
+            .arg(&script)
+            .env_clear()
+            .envs([
+                ("PATH", path_env.as_str()),
+                ("LC_ALL", "C"),
+                ("LOCAL_SCAN_IMAGE", "ai-guard-control-scan:1-1"),
+                ("scanned_descriptor_mt", descriptor_mt),
+                ("scanned_image_id", scanned_id),
+                ("amd64_manifest_digest", amd64_digest),
+                ("pushed_config_digest", pushed_cfg),
+                ("FAKE_SAVE_CONFIG", save_cfg),
+                ("FORBID_DOCKER_SAVE", forbid_save),
+            ])
+            .env("TMPDIR", scratch.path())
+            .output()
+            .expect("run anti-TOCTOU parity bash snippet");
+        assert_eq!(
+            output.status.success(),
+            expect_ok,
+            "anti-TOCTOU parity case {name} failed (status={:?}, stderr={})",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // 5. M293 reliability: release.yaml `build` job must allow 90 minutes so `macos-15-intel`
+    // does not hit the 60-minute wall-clock timeout during `platforms=all` release trains.
+    let release_wf = workflow("release.yaml");
+    let build_job = job(&release_wf, "build");
+    assert!(
+        build_job
+            .iter()
+            .any(|line| line.trim() == "timeout-minutes: 90"),
+        "release.yaml `build` job must set `timeout-minutes: 90`"
+    );
+}

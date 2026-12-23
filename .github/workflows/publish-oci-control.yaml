@@ -83,7 +83,7 @@ jobs:
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     environment: oci-publish
     # CLD-066 / M276: route privileged OCI publish strictly to the isolated `CI_RELEASE_RUNS_ON`
-    # pool (`nas-release-public`, BuildKit + containerd image store supporting `push-by-digest=true`,
+    # pool (`nas-release-public`, Buildx `docker-container` driver supporting `push-by-digest=true`,
     # anti-fork guard, fallback `ubuntu-24.04`), never to the shared CI pool.
     runs-on: ${{ vars.CI_RELEASE_RUNS_ON && !github.event.pull_request.head.repo.fork && fromJSON(vars.CI_RELEASE_RUNS_ON) || 'ubuntu-24.04' }}
     timeout-minutes: 45
@@ -213,7 +213,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
-          driver: ${{ runner.environment == 'github-hosted' && 'docker-container' || 'docker' }}
+          driver: docker-container
 
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -372,6 +372,7 @@ jobs:
           set -euo pipefail
           test -n "${INDEX_DIGEST}"
           scanned_image_id=$(docker image inspect --format '{{.Id}}' "${LOCAL_SCAN_IMAGE}")
+          scanned_descriptor_mt=$(docker image inspect --format '{{if .Descriptor}}{{.Descriptor.MediaType}}{{end}}' "${LOCAL_SCAN_IMAGE}")
           repo_digest="${IMAGE_REPO}@${INDEX_DIGEST}"
           expected_builder="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}"
           expected_source="https://github.com/${GITHUB_REPOSITORY}"
@@ -444,7 +445,21 @@ jobs:
             | if . >= 1 then . else error("SPDX SBOM contains zero packages") end
           ')
           pushed_config_digest=$(docker buildx imagetools inspect --raw "${IMAGE_REPO}@${amd64_manifest_digest}" | jq -er '.config.digest')
-          if [[ "$pushed_config_digest" != "$scanned_image_id" ]]; then
+          if [[ -n "$scanned_descriptor_mt" ]]; then
+            # Docker Engine with containerd image store reports the OCI manifest/index digest in `.Id`
+            # rather than the config JSON digest. Accept exact manifest digest parity, or fall back
+            # fail-closed to comparing the config digest extracted from the locally scanned image.
+            if [[ "$amd64_manifest_digest" != "$scanned_image_id" ]]; then
+              scanned_config_digest=$(docker save "${LOCAL_SCAN_IMAGE}" | tar -xOf - manifest.json | jq -er '.[0].Config' | sed 's|^blobs/sha256/|sha256:|; s|\.json$||')
+              if [[ "$scanned_config_digest" =~ ^[0-9a-f]{64}$ ]]; then
+                scanned_config_digest="sha256:${scanned_config_digest}"
+              fi
+              if [[ ! "$scanned_config_digest" =~ ^sha256:[0-9a-f]{64}$ || "$pushed_config_digest" != "$scanned_config_digest" ]]; then
+                echo "ERROR: pushed linux/amd64 config digest ($pushed_config_digest) differs from CVE-scanned local image config ($scanned_config_digest; descriptor=${scanned_descriptor_mt}, id=${scanned_image_id})" >&2
+                exit 1
+              fi
+            fi
+          elif [[ "$pushed_config_digest" != "$scanned_image_id" ]]; then
             echo "ERROR: pushed linux/amd64 config digest ($pushed_config_digest) differs from CVE-scanned local image ($scanned_image_id)" >&2
             exit 1
           fi
