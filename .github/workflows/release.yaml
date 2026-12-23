@@ -547,7 +547,7 @@ jobs:
   build:
     needs: [verify, tag]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       contents: read
     strategy:
