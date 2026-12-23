@@ -60,7 +60,7 @@ COPY images/unleash-guard-runner /src/unleash-guard-runner
 WORKDIR /src/unleash-guard-runner
 RUN cargo build --jobs "$CARGO_BUILD_JOBS" --release --locked
 
-FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 ARG UNLEASH_GIT_REPO="https://github.com/ovpt-production/unleash.git"
 ARG UNLEASH_GIT_REF="307c3350a534b8fe42641b2a8519748ac5aa90e2"
 
@@ -70,8 +70,11 @@ LABEL ai-guard.image.recipe="images/unleash-worker.Dockerfile" \
       org.opencontainers.image.source="${UNLEASH_GIT_REPO}" \
       org.opencontainers.image.revision="${UNLEASH_GIT_REF}"
 
-RUN apt-get update \
-    && apt-get install --yes --no-install-recommends ca-certificates libgcc-s1 tar gzip coreutils \
+ARG CVE_BASE_REFRESH=0
+RUN DEBIAN_FRONTEND=noninteractive apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade --yes \
+    && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends ca-certificates libgcc-s1 tar gzip coreutils \
+    && apt-get clean \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 agent \
     && useradd --uid 1000 --gid 1000 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin agent \
