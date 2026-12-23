@@ -2023,36 +2023,87 @@ def remediate_and_rescan(
 # ---------------------------------------------------------------------------
 # Report, SARIF & Markdown rendering
 # ---------------------------------------------------------------------------
-def build_sarif(findings: list[Finding]) -> dict[str, Any]:
+def build_sarif(findings: list[Finding], *, actionable_only: bool = True) -> dict[str, Any]:
+    """Render CVE-Watch findings to SARIF v2.1.0 for GitHub Code Scanning.
+
+    When ``actionable_only=True`` (default), only actionable CRITICAL/HIGH findings
+    with a non-empty ``fixed_version`` and category in
+    ``{fixable_critical, fixable_high, manual_major, manual_binary}`` are exported.
+    Distinct severities for the same ``vuln_id`` receive separate rule IDs
+    (``<vuln_id>-<severity>``) to prevent severity bleed, and multi-image /
+    multi-scanner duplicates sharing the same SARIF location are aggregated into
+    a single result.
+    """
+    selected: list[tuple[Finding, str, str]] = []
+    for f in findings:
+        cat = f.category or classify_finding(f)
+        sev = normalize_severity(f.severity)
+        if actionable_only:
+            if sev not in ("CRITICAL", "HIGH"):
+                continue
+            if not (f.fixed_version or "").strip():
+                continue
+            if cat not in ("fixable_critical", "fixable_high", "manual_major", "manual_binary"):
+                continue
+        selected.append((f, sev, cat))
+
+    sevs_by_vuln: dict[str, set[str]] = {}
+    for f, sev, _ in selected:
+        sevs_by_vuln.setdefault(f.vuln_id, set()).add(sev)
+
+    grouped: dict[tuple[str, str, str, str, str, str], list[tuple[Finding, str, str]]] = {}
+    for f, sev, cat in selected:
+        rule_id = f"{f.vuln_id}-{sev.lower()}" if len(sevs_by_vuln.get(f.vuln_id, set())) > 1 else f.vuln_id
+        uri = f.target if "/" in f.target or "." in f.target else ".github/cve-watch.json"
+        key = (rule_id, sev, f.package, f.installed_version, f.fixed_version, uri)
+        grouped.setdefault(key, []).append((f, sev, cat))
+
     rules: dict[str, dict[str, Any]] = {}
     results: list[dict[str, Any]] = []
-    for f in findings:
-        level = "error" if f.severity in ("CRITICAL", "HIGH") else "warning" if f.severity == "MEDIUM" else "note"
-        if f.vuln_id not in rules:
-            rules[f.vuln_id] = {
-                "id": f.vuln_id,
-                "name": f.vuln_id,
-                "shortDescription": {"text": f.title or f"{f.vuln_id} ({f.package})"},
-                "fullDescription": {"text": f"{f.vuln_id} in {f.package} ({f.ecosystem}) — {f.title}"},
-                "helpUri": f.url or "https://nvd.nist.gov/",
+    for (rule_id, sev, pkg, installed_ver, fixed_ver, uri), items in grouped.items():
+        first_f = items[0][0]
+        title = next((it[0].title for it in items if it[0].title), "")
+        url = next((it[0].url for it in items if it[0].url), "")
+        ecosystems = sorted({it[0].ecosystem for it in items if it[0].ecosystem})
+        level = "error" if sev in ("CRITICAL", "HIGH") else "warning" if sev == "MEDIUM" else "note"
+        sec_sev = "9.0" if sev == "CRITICAL" else "7.5" if sev == "HIGH" else "5.0" if sev == "MEDIUM" else "2.0"
+
+        if rule_id not in rules:
+            eco_label = "/".join(ecosystems) if ecosystems else first_f.ecosystem
+            rules[rule_id] = {
+                "id": rule_id,
+                "name": first_f.vuln_id,
+                "shortDescription": {"text": title or f"{first_f.vuln_id} ({pkg})"},
+                "fullDescription": {"text": f"{first_f.vuln_id} in {pkg} ({eco_label}) — {title}"},
+                "helpUri": url or "https://nvd.nist.gov/",
                 "properties": {
-                    "tags": ["security", "cve-watch", f.ecosystem],
-                    "security-severity": "9.0" if f.severity == "CRITICAL" else "7.5" if f.severity == "HIGH" else "5.0" if f.severity == "MEDIUM" else "2.0",
+                    "tags": ["security", "cve-watch", *ecosystems],
+                    "security-severity": sec_sev,
                 },
             }
-        uri = f.target if "/" in f.target or "." in f.target else ".github/cve-watch.json"
+
+        cats = sorted({it[2] for it in items if it[2]})
+        targets = sorted({it[0].target for it in items if it[0].target})
+        scanners = sorted({s for it in items for s in it[0].scanner.split("+") if s})
+        cat_str = "+".join(cats)
+        target_str = ", ".join(targets) if targets else uri
+        scanner_str = "+".join(scanners)
         results.append(
             {
-                "ruleId": f.vuln_id,
+                "ruleId": rule_id,
                 "level": level,
                 "message": {
-                    "text": f"[{f.severity}] {f.package} {f.installed_version} -> {f.fixed_version or 'unfixed'} ({f.category}, via {f.scanner})"
+                    "text": (
+                        f"[{sev}] {pkg} {installed_ver} -> {fixed_ver or 'unfixed'} "
+                        f"({cat_str}, targets: {target_str}, via {scanner_str})"
+                    )
                 },
                 "locations": [
                     {"physicalLocation": {"artifactLocation": {"uri": uri}}}
                 ],
             }
         )
+
     return {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",

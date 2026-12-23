@@ -268,7 +268,7 @@ class TestParsersAndClassification(unittest.TestCase):
         self.assertEqual(hashed[0].category, "manual_major")
 
     def test_binary_finding_and_sarif_export(self) -> None:
-        f = cw.Finding(
+        f_med = cw.Finding(
             vuln_id="BIN-DRIFT-TRIVY",
             scanner="pinned-binaries",
             ecosystem="binary",
@@ -278,11 +278,183 @@ class TestParsersAndClassification(unittest.TestCase):
             fixed_version="0.77.0",
             severity="MEDIUM",
         )
-        res = cw.deduplicate_findings([f])
-        self.assertEqual(res[0].category, "manual_binary")
-        sarif = cw.build_sarif(res)
-        self.assertEqual(sarif["version"], "2.1.0")
-        self.assertEqual(len(sarif["runs"][0]["results"]), 1)
+        f_high = cw.Finding(
+            vuln_id="BIN-DRIFT-COSIGN",
+            scanner="pinned-binaries",
+            ecosystem="binary",
+            target=".github/workflows/release.yaml",
+            package="cosign",
+            installed_version="v2.4.0",
+            fixed_version="v3.1.7",
+            severity="HIGH",
+        )
+        f_high_unfixed = cw.Finding(
+            vuln_id="BIN-UNFIXED-TOOL",
+            scanner="pinned-binaries",
+            ecosystem="binary",
+            target=".github/scripts/cve_watch.py",
+            package="tool-x",
+            installed_version="1.0.0",
+            fixed_version="",
+            severity="HIGH",
+        )
+        res = cw.deduplicate_findings([f_med, f_high, f_high_unfixed])
+        self.assertEqual([r.category for r in res], ["manual_binary", "manual_binary", "manual_binary"])
+
+        sarif_default = cw.build_sarif(res)
+        self.assertEqual(sarif_default["version"], "2.1.0")
+        default_results = sarif_default["runs"][0]["results"]
+        self.assertEqual(len(default_results), 1)
+        self.assertEqual(default_results[0]["ruleId"], "BIN-DRIFT-COSIGN")
+        self.assertEqual(
+            sarif_default["runs"][0]["tool"]["driver"]["rules"][0]["properties"]["security-severity"],
+            "7.5",
+        )
+
+        sarif_all = cw.build_sarif(res, actionable_only=False)
+        self.assertEqual(len(sarif_all["runs"][0]["results"]), 3)
+        self.assertEqual(
+            {r["ruleId"] for r in sarif_all["runs"][0]["results"]},
+            {"BIN-DRIFT-COSIGN", "BIN-DRIFT-TRIVY", "BIN-UNFIXED-TOOL"},
+        )
+
+    def test_build_sarif_filters_unfixed_and_medium_low_prevents_severity_bleed_and_deduplicates(self) -> None:
+        # 1. unfixable_critical + medium_low -> 0 SARIF result (empty valid SARIF v2.1.0)
+        unfixed_crit = cw.Finding(
+            vuln_id="CVE-2026-151128",
+            scanner="docker-scout",
+            ecosystem="os",
+            target="ai-guard-control",
+            package="perl-base",
+            installed_version=">0",
+            fixed_version="",
+            severity="CRITICAL",
+        )
+        unfixed_med = cw.Finding(
+            vuln_id="CVE-2026-151128",
+            scanner="trivy-image",
+            ecosystem="os",
+            target="ai-guard-control",
+            package="perl-base",
+            installed_version="5.40.1-6+deb13u1",
+            fixed_version="",
+            severity="MEDIUM",
+        )
+        unfixed_high = cw.Finding(
+            vuln_id="CVE-2026-76642",
+            scanner="trivy-image",
+            ecosystem="os",
+            target="ai-guard-control",
+            package="bsdutils",
+            installed_version="1:2.41.5-0+deb13u1",
+            fixed_version="",
+            severity="HIGH",
+        )
+        noise = cw.deduplicate_findings([unfixed_crit, unfixed_med, unfixed_high])
+        sarif_empty = cw.build_sarif(noise)
+        self.assertEqual(sarif_empty["version"], "2.1.0")
+        self.assertEqual(sarif_empty["runs"][0]["tool"]["driver"]["rules"], [])
+        self.assertEqual(sarif_empty["runs"][0]["results"], [])
+
+        # 2. fixable_critical + fixable_high + manual_major -> included with exact security-severity
+        fix_crit = cw.Finding(
+            vuln_id="CVE-2026-9001",
+            scanner="trivy-image",
+            ecosystem="os",
+            target="img-one",
+            package="openssl",
+            installed_version="3.5.0",
+            fixed_version="3.5.1",
+            severity="CRITICAL",
+        )
+        fix_high = cw.Finding(
+            vuln_id="CVE-2026-9002",
+            scanner="cargo-audit",
+            ecosystem="rust",
+            target="Cargo.lock",
+            package="ring",
+            installed_version="0.17.10",
+            fixed_version="0.17.12",
+            severity="HIGH",
+        )
+        man_major = cw.Finding(
+            vuln_id="CVE-2026-9003",
+            scanner="cargo-audit",
+            ecosystem="rust",
+            target="dam-api",
+            package="libsqlite3-sys",
+            installed_version="0.30.1",
+            fixed_version="0.39.0",
+            severity="HIGH",
+            manual_only=True,
+        )
+        # Note: deliberately test unclassified finding (empty category) to prove classify_finding auto-runs
+        sarif_act = cw.build_sarif([fix_crit, fix_high, man_major])
+        rules_by_id = {r["id"]: r for r in sarif_act["runs"][0]["tool"]["driver"]["rules"]}
+        self.assertEqual(set(rules_by_id.keys()), {"CVE-2026-9001", "CVE-2026-9002", "CVE-2026-9003"})
+        self.assertEqual(rules_by_id["CVE-2026-9001"]["properties"]["security-severity"], "9.0")
+        self.assertEqual(rules_by_id["CVE-2026-9002"]["properties"]["security-severity"], "7.5")
+        self.assertEqual(rules_by_id["CVE-2026-9003"]["properties"]["security-severity"], "7.5")
+
+        # 3. Same CVE seen in CRITICAL and HIGH -> 2 distinct ruleIds (-critical 9.0, -high 7.5), zero bleed
+        bleed_crit = cw.Finding(
+            vuln_id="CVE-2026-8888",
+            scanner="docker-scout",
+            ecosystem="os",
+            target="img-a",
+            package="libfoo",
+            installed_version="1.0",
+            fixed_version="1.1",
+            severity="CRITICAL",
+        )
+        bleed_high = cw.Finding(
+            vuln_id="CVE-2026-8888",
+            scanner="trivy-image",
+            ecosystem="os",
+            target="img-b",
+            package="libbar",
+            installed_version="1.0",
+            fixed_version="1.1",
+            severity="HIGH",
+        )
+        bleed_all = cw.deduplicate_findings([bleed_crit, bleed_high])
+        sarif_bleed = cw.build_sarif(bleed_all)
+        bleed_rules = {r["id"]: r for r in sarif_bleed["runs"][0]["tool"]["driver"]["rules"]}
+        self.assertEqual(set(bleed_rules.keys()), {"CVE-2026-8888-critical", "CVE-2026-8888-high"})
+        self.assertEqual(bleed_rules["CVE-2026-8888-critical"]["properties"]["security-severity"], "9.0")
+        self.assertEqual(bleed_rules["CVE-2026-8888-high"]["properties"]["security-severity"], "7.5")
+        bleed_res_ids = {r["ruleId"] for r in sarif_bleed["runs"][0]["results"]}
+        self.assertEqual(bleed_res_ids, {"CVE-2026-8888-critical", "CVE-2026-8888-high"})
+
+        # 4. Same (CVE, package, installed, fixed) across 3 images -> 1 SARIF result aggregating all 3 targets
+        dup_images = cw.deduplicate_findings([
+            cw.Finding("CVE-2026-7777", "trivy-image", "library", "img-c", "libsqlite3-sys", "0.30.1", "0.39.0", "HIGH", manual_only=True),
+            cw.Finding("CVE-2026-7777", "docker-scout", "library", "img-a", "libsqlite3-sys", "0.30.1", "0.39.0", "HIGH", manual_only=True),
+            cw.Finding("CVE-2026-7777", "trivy-image", "library", "img-b", "libsqlite3-sys", "0.30.1", "0.39.0", "HIGH", manual_only=True),
+        ])
+        sarif_dup = cw.build_sarif(dup_images)
+        dup_results = sarif_dup["runs"][0]["results"]
+        self.assertEqual(len(dup_results), 1)
+        self.assertEqual(dup_results[0]["ruleId"], "CVE-2026-7777")
+        self.assertEqual(
+            dup_results[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            ".github/cve-watch.json",
+        )
+        msg = dup_results[0]["message"]["text"]
+        self.assertIn("targets: img-a, img-b, img-c", msg)
+        self.assertIn("via docker-scout+trivy-image", msg)
+
+        # 5. count_by_category & full findings report remain 100% exhaustive
+        combined = cw.deduplicate_findings([unfixed_crit, unfixed_med, unfixed_high, fix_crit, fix_high, man_major])
+        counts = cw.count_by_category(combined)
+        self.assertEqual(counts["unfixable_critical"], 1)
+        self.assertEqual(counts["unfixable_high"], 1)
+        self.assertEqual(counts["medium_low"], 1)
+        self.assertEqual(counts["fixable_critical"], 1)
+        self.assertEqual(counts["fixable_high"], 1)
+        self.assertEqual(counts["manual_major"], 1)
+        sarif_combined = cw.build_sarif(combined)
+        self.assertEqual(len(sarif_combined["runs"][0]["results"]), 3)
 
 
 class TestDockerfileAndGitHelpers(unittest.TestCase):
@@ -325,17 +497,17 @@ class TestDockerfileAndGitHelpers(unittest.TestCase):
             subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
             (repo / "f.txt").write_text("v1\n")
             subprocess.run(["git", "add", "."], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "chore(test): initial fixture"], cwd=repo, check=True)
             subprocess.run(["git", "checkout", "-q", "-b", "sec/cve-watch"], cwd=repo, check=True)
             (repo / "f.txt").write_text("v2\n")
-            subprocess.run(["git", "commit", "-q", "-am", "fix"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-am", "fix(test): apply v2 update"], cwd=repo, check=True)
             subprocess.run(["git", "checkout", "-q", "main"], cwd=repo, check=True)
             subprocess.run(["git", "checkout", "-q", "-b", "candidate"], cwd=repo, check=True)
             (repo / "f.txt").write_text("v2\n")
-            subprocess.run(["git", "commit", "-q", "-am", "same fix"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-am", "fix(test): apply identical v2 update"], cwd=repo, check=True)
             self.assertTrue(cw.is_diff_identical_to_branch(repo, "HEAD", "sec/cve-watch"))
             (repo / "f.txt").write_text("v3\n")
-            subprocess.run(["git", "commit", "-q", "-am", "different"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-am", "fix(test): apply distinct v3 update"], cwd=repo, check=True)
             self.assertFalse(cw.is_diff_identical_to_branch(repo, "HEAD", "sec/cve-watch"))
 
     def test_select_best_tag_skips_attestations(self) -> None:
@@ -414,7 +586,7 @@ class TestDockerfileAndGitHelpers(unittest.TestCase):
             subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
             (repo / "req.txt").write_text("demo==1.0.0\n")
             subprocess.run(["git", "add", "."], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "chore(test): initial fixture"], cwd=repo, check=True)
 
             cfg = {"images": [], "rust": [], "node": [], "python": [{"path": "req.txt"}], "pinned_binaries": []}
             finding = cw.Finding("CVE-2026-9999", "pip-audit", "python", "req.txt", "demo", "1.0.0", "1.0.1", "HIGH")

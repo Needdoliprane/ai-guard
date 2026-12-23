@@ -1,5 +1,5 @@
 # Base images are pinned by multi-platform index digest, verified with
-# `docker buildx imagetools inspect` on 2026-12-10 (node 24-trixie-slim,
+# Docker Hub OCI index resolution on 2026-12-23 (node 24-trixie-slim,
 # rust 1.99.1-trixie, debian trixie-slim). Update tag and digest together,
 # never the digest alone.
 FROM docker.io/library/rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS rust-toolchain
@@ -23,7 +23,7 @@ RUN cargo build --release --locked --bin ai-guard-provider --bin ai-guard-relay 
 
 # Install optional npm provider CLIs in an isolated stage without lifecycle
 # scripts and without any trusted worker helpers or managed hook templates.
-FROM docker.io/library/node:24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7 AS provider-npm
+FROM docker.io/library/node:24-trixie-slim@sha256:fc3d17e5f2086c620cceb5410af6a7b1e44e6e3079865fbd991101784c896fe6 AS provider-npm
 ARG CODEX_VERSION=""
 ARG CLAUDE_CODE_VERSION=""
 ARG CLAUDE_ACTIVITY_PROFILE=""
@@ -45,7 +45,10 @@ RUN mkdir -p /opt/ai-guard-providers/bin /opt/ai-guard-providers/lib \
     fi \
     && npm cache clean --force
 
-FROM docker.io/library/node:24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7
+# Runtime uses debian:trixie-slim with only the Node.js 24 binary copied from
+# `provider-npm`, omitting bundled global npm/yarn (which ship vulnerable
+# tar@7.5.22 / promzard@3.0.1 unrelated to worker execution).
+FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 ARG CODEX_VERSION=""
 ARG CLAUDE_CODE_VERSION=""
 # Managed Claude Code hook profile, computed by `agentsandbox build` from
@@ -58,13 +61,15 @@ LABEL ai-guard.image.recipe="images/worker.Dockerfile" \
 ARG CVE_BASE_REFRESH=0
 RUN DEBIAN_FRONTEND=noninteractive apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get upgrade --yes \
-    && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends bash git python3 python3-pip python3-venv curl ca-certificates build-essential pkg-config tar coreutils findutils \
+    && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends bash git python3 python3-pip python3-venv curl ca-certificates build-essential pkg-config tar coreutils findutils libstdc++6 libgcc-s1 libatomic1 \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* \
-    && usermod --login agent --home /home/agent node \
-    && groupmod --new-name agent node \
+    && groupadd --gid 1000 agent \
+    && useradd --uid 1000 --gid 1000 --create-home --home-dir /home/agent --shell /bin/bash agent \
     && mkdir -p /workspace /home/agent \
     && chown 1000:1000 /workspace /home/agent
+COPY --from=provider-npm --chown=0:0 --chmod=0555 /usr/local/bin/node /usr/local/bin/node
+RUN /usr/local/bin/node --version
 COPY --from=rust-toolchain /usr/local/cargo/ /usr/local/cargo/
 COPY --from=rust-toolchain /usr/local/rustup/ /usr/local/rustup/
 # Optional providers are staged in `provider-npm` and linked only to their own
