@@ -29,8 +29,10 @@ test("Pass 5 [03] — Egress Policy Full 3-Step CRUD, Bulk/Clear, Search, Expand
 
     await page.getByTestId("nav-egress").click();
     await expect(page.getByTestId("egress-view")).toBeVisible({ timeout: 20_000 });
+    await page.waitForLoadState("networkidle").catch(() => {});
+    await s.pause(500);
 
-    // Ensure clean starting state via direct API check (never silent UI skip)
+    // Mint API bearers after browser navigation settles (avoids artificial OIDC write-epoch GateBusy 503 during in-flight UI fetches)
     const apiA = await mintApiBearerStrict(profile, adminA);
     const apiB = await mintApiBearerStrict(profile, adminB);
     s.secrets.add(apiA.bearer);
@@ -43,7 +45,11 @@ test("Pass 5 [03] — Egress Policy Full 3-Step CRUD, Bulk/Clear, Search, Expand
     await expect(page.getByTestId("egress-wizard-step-1")).toBeVisible({ timeout: 10_000 });
     await page.getByTestId("egress-wizard-bulk-toggle").click();
     await expect(page.getByTestId("egress-wizard-bulk-panel")).toBeVisible();
-    await page.getByTestId("egress-wizard-bulk-input").fill("pypi.org:443\ndocs.rs:443\nregistry.npmjs.org:443");
+    await page
+      .getByTestId("egress-wizard-bulk-input")
+      .fill(
+        "pypi.org:443\ndocs.rs:443\nregistry.npmjs.org:443\ncrates.io:443\napi.github.com:443\ndownload.pytorch.org:443\nhuggingface.co:443",
+      );
     await page.getByTestId("egress-wizard-bulk-apply").click();
 
     await expect(page.getByTestId("egress-wizard-dest-filter")).toBeVisible({ timeout: 5_000 });
@@ -184,7 +190,11 @@ test("Pass 5 [03] — Egress Policy Full 3-Step CRUD, Bulk/Clear, Search, Expand
       headers: { Authorization: `Bearer ${apiA.bearer}`, "X-AiGuard-Context": ctxA },
     });
     expect(polAfterRev.status).toBe(200);
-    expect(polAfterRev.body).not.toContain("crates.io");
+    const polAfterRevDoc = JSON.parse(polAfterRev.body) as { items?: Array<{ status?: string }> };
+    const activePoliciesAfterRev = (polAfterRevDoc.items ?? []).filter(
+      (p) => p.status !== "revoked" && p.status !== "revoke_requested",
+    );
+    expect(activePoliciesAfterRev).toHaveLength(0);
 
     s.recordButtonProof({
       button_id: "egress.policy_menu_inspect_duplicate_export_revoke",

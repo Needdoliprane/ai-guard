@@ -20,6 +20,7 @@ function runDamGuardPortLiveProbe(
     wsAlpha: string;
     wsBeta: string;
     phase1EvalId?: string;
+    phase1ActionId?: string;
     approvalId?: string;
     approvalDigest?: string;
   },
@@ -77,13 +78,13 @@ def call(method, path, contract="unleash.guard.v1.1", mapping=None, payload=None
             body = {"raw": raw}
         return e.code, dict(e.headers.items()), body
 
-def make_eval(action_kind, verb, resources, ws_id, ws_slug, eval_id=None, approval_res=None, deadline_offset=180000):
+def make_eval(action_kind, verb, resources, ws_id, ws_slug, eval_id=None, action_id=None, approval_res=None, deadline_offset=180000):
     now_ms = int(time.time() * 1000)
     return {
         "schema_version": "unleash.guard.v1.1",
         "request_id": f"dam-live-{uuid.uuid4()}",
         "authorization_evaluation_id": eval_id or f"dam:live:{uuid.uuid4()}",
-        "action_id": f"dam-act-{uuid.uuid4()}",
+        "action_id": action_id or f"dam-act-{uuid.uuid4()}",
         "action_kind": action_kind,
         "verb": verb,
         "subject": {
@@ -147,12 +148,13 @@ if phase == "seed_and_int_t12":
     assert st_rv == 200 and r_rv.get("decision") == "require_approval", f"require_approval failed: {st_rv} {r_rv}"
     c_params = r_rv["constraints"][0]["parameters"]
     out["phase1_eval_id"] = r_rv["evaluation_id"]
+    out["phase1_action_id"] = p_rev["action_id"]
     out["approval_id"] = c_params["approval_request_id"]
     out["approval_digest"] = c_params["approval_digest"]
     out["phase1_audit_ref"] = r_rv["audit_ref"]
 
     # INT-T12: Premature Phase 2 BEFORE human approval MUST fail closed (APPROVAL_PENDING_LOCAL_HUMAN)
-    p_prem = make_eval("connector_write", "dam.export.external", ["connector:partner-s3"], ws_alpha, "ws-alpha", approval_res={
+    p_prem = make_eval("connector_write", "dam.export.external", ["connector:partner-s3"], ws_alpha, "ws-alpha", action_id=p_rev["action_id"], approval_res={
         "approval_id": out["approval_id"],
         "previous_evaluation_id": out["phase1_eval_id"],
         "decision": "approved",
@@ -173,7 +175,7 @@ if phase == "seed_and_int_t12":
     out["cld068_burst_statuses"] = burst_statuses
 else:
     # Phase 2 AFTER local human approval in AI-Guard UI -> MUST return ALLOW!
-    p2 = make_eval("connector_write", "dam.export.external", ["connector:partner-s3"], ws_alpha, "ws-alpha", approval_res={
+    p2 = make_eval("connector_write", "dam.export.external", ["connector:partner-s3"], ws_alpha, "ws-alpha", action_id="${params.phase1ActionId ?? ""}", approval_res={
         "approval_id": "${params.approvalId ?? ""}",
         "previous_evaluation_id": "${params.phase1EvalId ?? ""}",
         "decision": "approved",
@@ -240,6 +242,10 @@ print("RESULT_JSON:" + json.dumps(out))
             allowPrivilegeEscalation: false,
             capabilities: { drop: ["ALL"] },
             readOnlyRootFilesystem: true,
+          },
+          resources: {
+            requests: { cpu: "50m", memory: "64Mi" },
+            limits: { cpu: "200m", memory: "256Mi" },
           },
           volumeMounts: [{ name: "dam-bridge", mountPath: "/certs", readOnly: true }],
         },
@@ -322,6 +328,7 @@ test("Pass 5 [04] — Live DAM GuardPort v1.1 (INT-T12/T22) + ApprovalsView Doub
     // 1. LIVE Lot 1 DAM GuardPort v1.1 seed + INT-T12 negative checks + CLD-068 burst!
     const seedResult = runDamGuardPortLiveProbe(profile, "seed_and_int_t12", { wsAlpha, wsBeta });
     const phase1EvalId = String(seedResult.phase1_eval_id);
+    const phase1ActionId = String(seedResult.phase1_action_id);
     const approvalId = String(seedResult.approval_id);
     const approvalDigest = String(seedResult.approval_digest);
     expect(seedResult.int_t12_downgrade_blocked_400).toBe(true);
@@ -388,22 +395,25 @@ test("Pass 5 [04] — Live DAM GuardPort v1.1 (INT-T12/T22) + ApprovalsView Doub
     );
     expect(approverUsersForbidden.status).toBe(403);
 
-    // 4. VIOLENT STRESS: Rapid double-click burst on approval-approve-btn + simultaneous competing API deny!
-    await page.getByTestId("approval-reason-input").first().fill("M183 Pass 5 validated DAM partner export");
+    // 4. VIOLENT STRESS: Open approval confirm dialog -> fill reason -> rapid double-click burst on confirm + simultaneous competing API deny!
     const apiA = await mintApiBearerStrict(profile, adminA);
     s.secrets.add(apiA.bearer);
     const ctxA = apiA.contexts.find((c) => c.mode === "administration")!.id;
 
-    // Click approve twice rapidly while firing a competing deny call slightly behind to verify atomic single-winner!
-    const approveBtn = page.getByTestId("approval-approve-btn").first();
+    await page.getByTestId("approval-approve-btn").first().click();
+    await expect(page.getByTestId("approval-confirm-dialog")).toBeVisible({ timeout: 10_000 });
+    await page.getByTestId("approval-reason-input").fill("M183 Pass 5 validated DAM partner export");
+
+    // Click confirm twice rapidly to verify atomic double-click re-entry lock in UI!
+    const confirmApproveBtn = page.getByTestId("approval-confirm-dialog-confirm");
     const decideResponsePromise = page.waitForResponse(
       (r) => r.request().method() === "POST" && r.url().includes("/api/v1/human/approvals/") && r.url().endsWith("/decide"),
     );
-    await approveBtn.click();
-    // Second rapid click (double-click re-entry lock in UI must prevent duplicate submit!)
-    await approveBtn.click({ force: true }).catch(() => {});
+    await confirmApproveBtn.click();
+    await confirmApproveBtn.click({ force: true }).catch(() => {});
     const uiDecideRes = await decideResponsePromise;
     expect(uiDecideRes.status()).toBe(200);
+    await expect(page.getByTestId("approval-confirm-dialog")).toBeHidden({ timeout: 15_000 });
     const decideReqId = uiDecideRes.headers()["x-request-id"] ?? "";
 
     // Competing operator attempting to flip the already-approved evaluation to deny MUST fail closed (409)!
@@ -440,6 +450,7 @@ test("Pass 5 [04] — Live DAM GuardPort v1.1 (INT-T12/T22) + ApprovalsView Doub
       wsAlpha,
       wsBeta,
       phase1EvalId,
+      phase1ActionId,
       approvalId,
       approvalDigest,
     });

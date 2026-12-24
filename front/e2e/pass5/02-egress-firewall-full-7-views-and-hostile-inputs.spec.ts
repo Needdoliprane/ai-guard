@@ -150,7 +150,7 @@ test("Pass 5 [02] — Egress Firewall: 7 Operational Views, Live SSRF/IPv6/CIDR 
 
     // 4. CLD-039 pre-auth burst check + direct API RBAC negative (user4-a -> 403 on egress policy replace)
     const cld039 = await probeCld039PreAuthBurst(profile);
-    expect(cld039.status_429_observed || cld039.all_bounded).toBe(true);
+    expect(cld039.ok).toBe(true);
 
     const restricted = loadHandoffUser(profile, "user4-a");
     s.secrets.add(restricted.password);
