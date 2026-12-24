@@ -25,6 +25,8 @@ test("Pass 5 [06] — Journal Audit, FIAB-046 201+ Unicode Pagination, Signed Ch
     const { page } = s;
     const adminA = loadHandoffUser(profile, "admin-entreprise-a");
     s.secrets.add(adminA.password);
+    await page.waitForLoadState("networkidle").catch(() => {});
+    await s.pause(600);
     const apiA = await mintApiBearerStrict(profile, adminA);
     s.secrets.add(apiA.bearer);
     const ctxA = apiA.contexts.find((c) => c.mode === "administration")!.id;

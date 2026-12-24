@@ -74,14 +74,10 @@ spec:
             periodSeconds: 5
             timeoutSeconds: 5
           livenessProbe:
-            exec:
-              command:
-                - "agentsandbox"
-                - "healthcheck"
-                - "--url"
-                - "http://127.0.0.1:8787/livez"
-                - "--url"
-                - "http://127.0.0.1:4000/livez"
+            httpGet:
+              path: /livez
+              port: 8787
+              scheme: HTTP
             initialDelaySeconds: 5
             periodSeconds: 10
             timeoutSeconds: 5

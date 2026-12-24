@@ -2867,6 +2867,10 @@ fn dashboard_router_with_bounds(
                 human_sources::HUMAN_APPROVAL_DECIDE_PATH,
                 post(dashboard_proxy),
             )
+            .route(
+                human_sources::HUMAN_EGRESS_ATTEMPT_KEEP_DENIED_PATH,
+                post(dashboard_proxy),
+            )
             .route(EGRESS_POLICY_INSPECT_PATH, post(dashboard_proxy))
             .route(EGRESS_POLICY_REPLACE_PATH, post(dashboard_proxy))
             .route(EGRESS_POLICY_REVOKE_PATH, post(dashboard_proxy))
@@ -2890,6 +2894,10 @@ fn dashboard_router_with_bounds(
                 post(dashboard_proxy),
             )
             .route(HUMAN_PERSISTENT_WORKSPACE_KILL_ROUTE, post(dashboard_proxy))
+            .route(
+                HUMAN_PERSISTENT_WORKSPACE_UI_TICKET_ROUTE,
+                post(dashboard_proxy),
+            )
             .route(
                 HUMAN_DATA_WORKSPACE_KILL_SWITCH_ROUTE,
                 post(dashboard_proxy),
@@ -3333,6 +3341,8 @@ const HUMAN_PERSISTENT_WORKSPACE_PAUSE_ROUTE: &str =
     "/api/v1/human/persistent-workspaces/{workspace_id}/pause";
 const HUMAN_PERSISTENT_WORKSPACE_KILL_ROUTE: &str =
     "/api/v1/human/persistent-workspaces/{workspace_id}/kill";
+const HUMAN_PERSISTENT_WORKSPACE_UI_TICKET_ROUTE: &str =
+    "/api/v1/human/persistent-workspaces/{workspace_id}/ui-ticket";
 const HUMAN_DATA_WORKSPACE_KILL_SWITCH_ROUTE: &str =
     "/api/v1/human/data-workspaces/{data_workspace_id}/kill-switch";
 
@@ -3463,6 +3473,10 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
             .strip_prefix("/api/v1/human/approvals/")
             .and_then(|tail| tail.strip_suffix("/decide"))
             .is_some_and(human::guard_telemetry::valid_approval_id_path_segment)
+            || path
+                .strip_prefix("/api/v1/human/egress/attempts/")
+                .and_then(|tail| tail.strip_suffix("/keep-denied"))
+                .is_some_and(human::guard_telemetry::valid_approval_id_path_segment)
         {
             if request.uri().query().is_some() {
                 return Err(human::guard_telemetry::invalid_approval_decide_request());
@@ -3485,7 +3499,7 @@ async fn dashboard_proxy(State(s): State<DashboardState>, request: Request) -> A
                 .and_then(|tail| tail.split_once('/'))
                 .is_some_and(|(id, action)| {
                     uuid::Uuid::parse_str(id).is_ok_and(|u| !u.is_nil() && u.to_string() == id)
-                        && matches!(action, "pause" | "kill")
+                        && matches!(action, "pause" | "kill" | "ui-ticket")
                 })
             || path
                 .strip_prefix("/api/v1/human/data-workspaces/")

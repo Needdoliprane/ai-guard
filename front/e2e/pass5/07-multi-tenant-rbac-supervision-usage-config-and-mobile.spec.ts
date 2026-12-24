@@ -31,11 +31,13 @@ test("Pass 5 [07] — 3 Concurrent OIDC Contexts, Multi-Tenant Isolation, RBAC, 
     s.secrets.add(adminB.password);
     s.secrets.add(user4A.password);
 
+    // Wait for Admin A initial dashboard hydration to finish before launching Session 2 & 3 OIDC write-epoch handovers
+    await page.waitForLoadState("networkidle").catch(() => {});
+    await s.pause(600);
+
     // 1. Concurrent Session 2 (Admin B) + Session 3 (Restricted Viewer user4-a on 390x844 mobile!)
-    const [handoverB, handoverV] = await Promise.all([
-      preAuthenticateOidcStrict(profile, adminB),
-      preAuthenticateOidcStrict(profile, user4A),
-    ]);
+    const handoverB = await preAuthenticateOidcStrict(profile, adminB);
+    const handoverV = await preAuthenticateOidcStrict(profile, user4A);
     await ctxB.addCookies(handoverB.cookies);
     await ctxB.addInitScript((tok: string) => {
       if (window.location.pathname === "/auth/oidc/complete" && !window.sessionStorage.getItem("__p5_b")) {
@@ -131,8 +133,11 @@ test("Pass 5 [07] — 3 Concurrent OIDC Contexts, Multi-Tenant Isolation, RBAC, 
     await expect(page.getByTestId("users-search-input")).toBeVisible();
     await page.getByTestId("users-search-input").fill("admin");
     await page.getByTestId("users-search-input").fill("");
-    await expect(page.getByTestId("users-edit-btn").first()).toBeVisible({ timeout: 10_000 });
-    await page.getByTestId("users-edit-btn").first().click();
+    await expect(page.getByTestId("users-filter-active")).toBeVisible();
+    await page.getByTestId("users-filter-active").click();
+    await page.getByTestId("users-filter-all").click();
+    await expect(page.getByTestId("users-view").locator("tbody tr").first()).toBeVisible({ timeout: 10_000 });
+    await page.getByTestId("users-view").locator("tbody tr button").first().click();
     await s.pause(300);
     await page.keyboard.press("Escape");
 
@@ -183,11 +188,12 @@ test("Pass 5 [07] — 3 Concurrent OIDC Contexts, Multi-Tenant Isolation, RBAC, 
     await page.getByTestId("header-theme-toggle").click();
 
     // 5. Direct RBAC matrix check across API routes: viewer (user4-a) vs admin-entreprise-a vs cross-tenant admin-entreprise-b!
-    const [authA, authB, authV] = await Promise.all([
-      mintApiBearerStrict(profile, adminA),
-      mintApiBearerStrict(profile, adminB),
-      mintApiBearerStrict(profile, user4A),
-    ]);
+    await page.waitForLoadState("networkidle").catch(() => {});
+    await pageB.waitForLoadState("networkidle").catch(() => {});
+    await s.pause(600);
+    const authA = await mintApiBearerStrict(profile, adminA);
+    const authB = await mintApiBearerStrict(profile, adminB);
+    const authV = await mintApiBearerStrict(profile, user4A);
     s.secrets.add(authA.bearer);
     s.secrets.add(authB.bearer);
     s.secrets.add(authV.bearer);

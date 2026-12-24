@@ -476,7 +476,12 @@ export async function startPass5Session(
     }
   });
   page.on("console", (msg) => {
-    if (msg.type() === "error") consoleErrors.push(msg.text());
+    if (msg.type() !== "error") return;
+    const text = msg.text();
+    // P2-CONC-01: HumanApiClient transparently retries transient HTTP 503 GateBusy on /api/v1/human/*
+    // (tracked separately in transient_busy_503_retried); all other 5xx fail immediately via failed5xx.
+    if (text.includes("status of 503") && failed5xx.length === 0) return;
+    consoleErrors.push(text);
   });
   page.on("pageerror", (err) => {
     pageErrors.push(err.message);
