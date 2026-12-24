@@ -114,6 +114,13 @@ export function loadPass5Profile(): Pass5Profile {
       localViewerPassword: process.env.OVPT_LOCAL_VIEWER_PASSWORD || "",
     };
   }
+  if (campaign && !process.env.OVPT_TARGET_ENV && !process.env.OVPT_TARGET_PROFILE) {
+    const [derivedEnv, derivedProfile] = campaign.split("-");
+    if ((derivedEnv === "dev" || derivedEnv === "qa") && (derivedProfile === "cloud" || derivedProfile === "airgap")) {
+      process.env.OVPT_TARGET_ENV = derivedEnv;
+      process.env.OVPT_TARGET_PROFILE = derivedProfile;
+    }
+  }
   const base = loadActiveProfile();
   return {
     ...base,
