@@ -528,7 +528,7 @@ test("Pass 5 [05] — Lot 1bis Dynamic Pop: Burst 5 Ephemeral + Surgical Kill + 
     await expect(page.getByTestId("persistent-unleash-workspaces-card")).toBeVisible({ timeout: 20_000 });
     await expect(page.getByTestId(`pw-row-${createdPwId}`)).toBeVisible({ timeout: 15_000 });
 
-    // AUD-P5-AIGUARD-015: Authenticated human ui-ticket issuance returns 201 with single-use ticket (no bare 401 link!).
+    // AUD-P5-AIGUARD-015: Authenticated human ui-ticket issuance returns 200 with single-use ticket (no bare 401 link!).
     const apiA = await mintApiBearerStrict(profile, adminA);
     s.secrets.add(apiA.bearer);
     const ctxA = apiA.contexts.find((c) => c.mode === "administration")!.id;
@@ -545,10 +545,11 @@ test("Pass 5 [05] — Lot 1bis Dynamic Pop: Burst 5 Ephemeral + Surgical Kill + 
         body: "{}",
       },
     );
-    expect(uiTicketResp.status).toBe(201);
-    const uiTicketBody = JSON.parse(uiTicketResp.body) as { ticket?: string; exchange_url?: string };
+    expect(uiTicketResp.status).toBe(200);
+    const uiTicketBody = JSON.parse(uiTicketResp.body) as { ticket?: string; exchange_path?: string };
     expect(typeof uiTicketBody.ticket).toBe("string");
     expect((uiTicketBody.ticket ?? "").length).toBeGreaterThan(16);
+    expect(typeof uiTicketBody.exchange_path).toBe("string");
     if (uiTicketBody.ticket) s.secrets.add(uiTicketBody.ticket);
 
     // Real Pod Restart Survival: Pause (destroys Pod, keeps PVC) -> Resume (new Pod on same PVC) -> Task #2 reads exact Task #1 state!
