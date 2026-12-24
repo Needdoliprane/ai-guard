@@ -18,7 +18,7 @@
     "checked_at_ms"
   ],
   "properties": {
-    "schema_version": { "const": "unleash.guard.v1" },
+    "schema_version": { "enum": ["unleash.guard.v1", "unleash.guard.v1.1"] },
     "policy_version": { "type": "string", "pattern": "^[0-9]+$", "minLength": 1, "maxLength": 512 },
     "policy_revision": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
     "policy_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },

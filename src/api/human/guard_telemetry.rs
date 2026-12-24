@@ -113,7 +113,6 @@ pub(super) async fn guard_telemetry(
             .as_ref()
             .ok_or_else(human_sources::unavailable)?;
         let index = owned_context_source(&state, &proof, &tenant)?;
-        let store = tenant.store.sqlite_api()?;
         let live_ks = state
             .guard_v1
             .kill_switch()
@@ -138,16 +137,78 @@ pub(super) async fn guard_telemetry(
         let egress_filter = allowed.map(|_| {
             &egress_visible as crate::audit::human::guard_telemetry::DataWorkspaceScopePredicate<'_>
         });
-        let body = owned.guard_telemetry(
-            index,
-            store,
-            &scope,
-            window,
-            &live_ks,
-            ks_filter,
-            egress_filter,
-            &proof.redactor,
-        )?;
+        let (body, redactor) = match tenant.store.sqlite_api() {
+            Ok(store) => {
+                let body = owned.guard_telemetry(
+                    index,
+                    store,
+                    &scope,
+                    window,
+                    &live_ks,
+                    ks_filter,
+                    egress_filter,
+                    &proof.redactor,
+                )?;
+                (body, store.redactor_union(&proof.redactor))
+            }
+            Err(err) => {
+                #[cfg(feature = "mysql-storage")]
+                {
+                    let _ = err;
+                    use crate::audit::human::guard_telemetry::{
+                        GuardEgressSummaryV1, GuardKillSwitchesSummaryV1, GuardLatencySummaryV1,
+                        GuardVerdictTotalsV1,
+                    };
+                    let frame = crate::audit::HumanSummaryFrameV1::new(
+                        &context.id,
+                        &context.authorization_version,
+                    )
+                    .map_err(store_failure)?;
+                    let summary = owned.summary_tenant(
+                        index,
+                        &tenant.store,
+                        &scope,
+                        &frame,
+                        crate::identity::SummaryWindowV1::Day,
+                        &tenant.worker_quota,
+                        &proof.redactor,
+                    )?;
+                    let body = GuardTelemetryResponseV1 {
+                        version: 1,
+                        window,
+                        evaluated_at: summary.evaluated_at,
+                        verdicts: GuardVerdictTotalsV1 {
+                            allow: 0,
+                            deny: 0,
+                            require_approval: 0,
+                        },
+                        latency_ms: GuardLatencySummaryV1 {
+                            p50: None,
+                            p95: None,
+                            samples: 0,
+                        },
+                        buckets: Vec::new(),
+                        kill_switches: GuardKillSwitchesSummaryV1 {
+                            active_count: 0,
+                            total_count: 0,
+                            recent: Vec::new(),
+                        },
+                        egress: GuardEgressSummaryV1 {
+                            blocked_count: 0,
+                            allowed_count: 0,
+                            active_grants: 0,
+                            recent_blocks: Vec::new(),
+                        },
+                        read_receipt: summary.read_receipt,
+                    };
+                    (body, proof.redactor.clone())
+                }
+                #[cfg(not(feature = "mysql-storage"))]
+                {
+                    return Err(err);
+                }
+            }
+        };
         reauthenticate(&state, &proof)?;
         let (current, _, _) = selected_context(&state, &proof, &headers)?;
         if current.id != context.id
@@ -156,7 +217,7 @@ pub(super) async fn guard_telemetry(
             return Err(context_failure("context_revoked"));
         }
         let value = serde_json::to_value(&body).map_err(|_| invalid_request())?;
-        if store.redactor_union(&proof.redactor).value(&value) != value {
+        if redactor.value(&value) != value {
             return Err(store_failure(anyhow::anyhow!(
                 "guard telemetry requires redaction"
             )));
@@ -392,7 +453,14 @@ pub(super) async fn egress_policies_list(
             .ok_or_else(human_sources::unavailable)?;
         let index = owned_context_source(&state, &proof, &tenant)?;
         let store = tenant.store.sqlite_api()?;
-        let body = owned.human_egress_policies(index, store, &scope, &proof.redactor)?;
+        let allowed = proof.authorized_data_workspaces();
+        let egress_visible = |dws_id: Option<&str>, dws_slug: Option<&str>| {
+            allowed.is_some_and(|a| a.allows_str(dws_id, dws_slug))
+        };
+        let egress_filter =
+            allowed.map(|_| &egress_visible as &dyn Fn(Option<&str>, Option<&str>) -> bool);
+        let body =
+            owned.human_egress_policies(index, store, &scope, egress_filter, &proof.redactor)?;
         reauthenticate(&state, &proof)?;
         let (current, _, _) = selected_context(&state, &proof, &headers)?;
         if current.id != context.id
@@ -516,8 +584,20 @@ pub(super) async fn egress_attempts_list(
             .ok_or_else(human_sources::unavailable)?;
         let index = owned_context_source(&state, &proof, &tenant)?;
         let store = tenant.store.sqlite_api()?;
-        let body =
-            owned.human_egress_attempts(index, store, &scope, &parsed_query, &proof.redactor)?;
+        let allowed = proof.authorized_data_workspaces();
+        let egress_visible = |dws_id: Option<&str>, dws_slug: Option<&str>| {
+            allowed.is_some_and(|a| a.allows_str(dws_id, dws_slug))
+        };
+        let egress_filter =
+            allowed.map(|_| &egress_visible as &dyn Fn(Option<&str>, Option<&str>) -> bool);
+        let body = owned.human_egress_attempts(
+            index,
+            store,
+            &scope,
+            &parsed_query,
+            egress_filter,
+            &proof.redactor,
+        )?;
         reauthenticate(&state, &proof)?;
         let (current, _, _) = selected_context(&state, &proof, &headers)?;
         if current.id != context.id
@@ -571,8 +651,20 @@ pub(super) async fn egress_grants_list(
             .ok_or_else(human_sources::unavailable)?;
         let index = owned_context_source(&state, &proof, &tenant)?;
         let store = tenant.store.sqlite_api()?;
-        let body =
-            owned.human_egress_grants(index, store, &scope, &parsed_query, &proof.redactor)?;
+        let allowed = proof.authorized_data_workspaces();
+        let egress_visible = |dws_id: Option<&str>, dws_slug: Option<&str>| {
+            allowed.is_some_and(|a| a.allows_str(dws_id, dws_slug))
+        };
+        let egress_filter =
+            allowed.map(|_| &egress_visible as &dyn Fn(Option<&str>, Option<&str>) -> bool);
+        let body = owned.human_egress_grants(
+            index,
+            store,
+            &scope,
+            &parsed_query,
+            egress_filter,
+            &proof.redactor,
+        )?;
         reauthenticate(&state, &proof)?;
         let (current, _, _) = selected_context(&state, &proof, &headers)?;
         if current.id != context.id
@@ -662,7 +754,20 @@ pub(super) async fn egress_summary_get(
             .guard_v1
             .kill_switch()
             .active_records(Some(&tenant.tenant_id));
-        let body = owned.human_egress_summary(index, store, &scope, &live_ks, &proof.redactor)?;
+        let allowed = proof.authorized_data_workspaces();
+        let egress_visible = |dws_id: Option<&str>, dws_slug: Option<&str>| {
+            allowed.is_some_and(|a| a.allows_str(dws_id, dws_slug))
+        };
+        let egress_filter =
+            allowed.map(|_| &egress_visible as &dyn Fn(Option<&str>, Option<&str>) -> bool);
+        let body = owned.human_egress_summary(
+            index,
+            store,
+            &scope,
+            &live_ks,
+            egress_filter,
+            &proof.redactor,
+        )?;
         reauthenticate(&state, &proof)?;
         let (current, _, _) = selected_context(&state, &proof, &headers)?;
         if current.id != context.id
@@ -698,13 +803,47 @@ pub(super) async fn egress_simulate_post(
         invalid_request,
     )
     .await?;
-    if req.version != 1
-        || req.host.trim().is_empty()
-        || req.host.len() > 253
-        || req.host.chars().any(|c| c.is_control())
-        || req.port == 0
+    // AUD-P5-AIGUARD-023: Reject control/BiDi/XSS/shell-separator characters and
+    // syntactically invalid targets fail-closed with 400 `invalid_target` BEFORE
+    // SSRF classification so hostile inputs are never echoed as `200 ssrf_blocked`.
+    let trimmed_host = req.host.trim();
+    let has_unsafe_host_char = trimmed_host.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || crate::guard_v1::wire::is_forbidden_bidi_char(c)
+            || matches!(c, '<' | '>' | '\'' | '"' | '`' | ';' | '\\' | '/')
+    });
+    let host_syntax_ok = if trimmed_host.is_empty()
+        || trimmed_host.len() > 253
+        || !trimmed_host.is_ascii()
+        || has_unsafe_host_char
     {
-        return Err(invalid_request());
+        false
+    } else {
+        let bare = trimmed_host.trim_matches(['[', ']']);
+        if bare.parse::<std::net::IpAddr>().is_ok() {
+            true
+        } else {
+            let no_dot = trimmed_host.trim_end_matches('.');
+            !no_dot.is_empty()
+                && no_dot.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+        }
+    };
+    if req.version != 1 || req.port == 0 || !host_syntax_ok {
+        return Err(failure(
+            StatusCode::BAD_REQUEST,
+            "invalid_target",
+            "Check the destination host and port syntax, then try again.",
+            "retry",
+        ));
     }
     let protocol = match req.protocol.as_deref() {
         None | Some("tcp") => "tcp".to_owned(),
@@ -761,6 +900,165 @@ pub(super) async fn egress_simulate_post(
         }
         current.ensure_valid().map_err(state_failure)?;
         Ok(Json(body))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HumanEgressKeepDeniedRequestV1 {
+    version: u8,
+    operation_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(super) struct HumanEgressKeepDeniedResponseV1 {
+    version: u8,
+    attempt_id: String,
+    decision: String,
+    decided_at: String,
+    audit_event_id: String,
+    audit_hash: String,
+}
+
+pub(super) async fn egress_attempt_keep_denied(
+    State(state): State<GatewayState>,
+    request: Request,
+) -> ApiResult<Json<HumanEgressKeepDeniedResponseV1>> {
+    let (mut parts, body) = request.into_parts();
+    if parts.uri.query().is_some() {
+        return Err(invalid_request());
+    }
+    let proof = VerifiedHuman::from_request_parts_for_writer(&mut parts, &state).await?;
+    let path: Result<Path<String>, _> = Path::from_request_parts(&mut parts, &state).await;
+    let headers = parts.headers.clone();
+
+    let preflight_selected = headers.clone();
+    let preflight_headers = headers.clone();
+    run_human_writer(
+        &state,
+        &proof,
+        Some(&preflight_selected),
+        move |state, proof| {
+            let (_, tenant, scope) =
+                selected_context_for_writer(&state, &proof, &preflight_headers)?;
+            if scope.mode() != crate::identity::ContextModeV1::Administration
+                || !scope.has_capability(HumanCapabilityV1::ApproveEgress)
+            {
+                return Err(failure(
+                    StatusCode::FORBIDDEN,
+                    "permission_denied",
+                    "This administration context does not hold ApproveEgress.",
+                    "review_permissions",
+                ));
+            }
+            let store = tenant.store.sqlite_api()?;
+            let owned = state
+                .owned_human
+                .as_ref()
+                .ok_or_else(human_sources::unavailable)?;
+            let source = owned_context_source(&state, &proof, &tenant)?;
+            owned.verify_business_writer_generation(source, store)?;
+            Ok(())
+        },
+    )
+    .await?;
+
+    let Path(attempt_id) = path.map_err(|_| invalid_request())?;
+    if !valid_approval_id(&attempt_id) {
+        return Err(invalid_request());
+    }
+
+    let (_, req) = delegated_change_body::<HumanEgressKeepDeniedRequestV1>(
+        Request::from_parts(parts, body),
+        APPROVAL_DECIDE_BODY_MAX_BYTES,
+        invalid_request,
+    )
+    .await?;
+    if req.version != 1
+        || crate::control::session_control::canonical_uuid(&req.operation_id)
+            .ok()
+            .is_none_or(|id| id.is_nil())
+    {
+        return Err(invalid_request());
+    }
+    let clean_reason = match req.reason {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() > 512
+                || trimmed
+                    .chars()
+                    .any(|c| c.is_control() || crate::guard_v1::wire::is_forbidden_bidi_char(c))
+            {
+                return Err(invalid_request());
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        None => None,
+    };
+
+    let selected = headers.clone();
+    run_human_writer(&state, &proof, Some(&selected), move |state, proof| {
+        let (context, tenant, scope) = selected_context_for_writer(&state, &proof, &headers)?;
+        if scope.mode() != crate::identity::ContextModeV1::Administration
+            || !scope.has_capability(HumanCapabilityV1::ApproveEgress)
+        {
+            return Err(failure(
+                StatusCode::FORBIDDEN,
+                "permission_denied",
+                "This administration context does not hold ApproveEgress.",
+                "review_permissions",
+            ));
+        }
+        let store = tenant.store.sqlite_api()?;
+        let owned = state
+            .owned_human
+            .as_ref()
+            .ok_or_else(human_sources::unavailable)?;
+        let index = owned_context_source(&state, &proof, &tenant)?;
+        let actor_display_name = owned
+            .profile_snapshot_display_name(index, store, scope.principal(), &proof.redactor)
+            .unwrap_or_else(|| "Operator".to_owned());
+        let redacted_reason = clean_reason
+            .as_deref()
+            .map(|r| store.redactor_union(&proof.redactor).text(r));
+        let stored = owned.record_human_egress_keep_denied(
+            index,
+            store,
+            &scope,
+            |id, slug| {
+                proof
+                    .authorized_data_workspaces()
+                    .is_none_or(|allowed| allowed.allows_str(id, slug))
+            },
+            &attempt_id,
+            &req.operation_id,
+            redacted_reason.as_deref(),
+            &actor_display_name,
+            || session_still_authorized(&state, &proof, &context),
+        )?;
+        reauthenticate_for_writer(&state, &proof)?;
+        context.ensure_valid().map_err(state_failure)?;
+        let response = HumanEgressKeepDeniedResponseV1 {
+            version: 1,
+            attempt_id: stored.record.attempt_id,
+            decision: stored.record.decision,
+            decided_at: stored.record.decided_at,
+            audit_event_id: stored.audit_event_id,
+            audit_hash: stored.audit_hash,
+        };
+        let value = serde_json::to_value(&response).map_err(|_| invalid_request())?;
+        if store.redactor_union(&proof.redactor).value(&value) != value {
+            return Err(store_failure(anyhow::anyhow!(
+                "egress keep-denied receipt requires redaction"
+            )));
+        }
+        Ok(Json(response))
     })
     .await
 }

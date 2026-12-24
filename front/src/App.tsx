@@ -167,9 +167,15 @@ function WorkspaceApp() {
 
   const navigateView = useCallback((next: ViewId, pushHistory = true) => {
     setViewState(next);
-    if (pushHistory && typeof window !== "undefined") {
+    if (typeof window !== "undefined") {
       try {
-        window.history.pushState({ view: next }, "", `#view=${next}`);
+        const langMatch = /(?:^#|&)lang=(fr|en)(?:&|$)/.exec(window.location.hash ?? "");
+        const hash = langMatch?.[1] ? `#view=${next}&lang=${langMatch[1]}` : `#view=${next}`;
+        if (pushHistory) {
+          window.history.pushState({ view: next }, "", hash);
+        } else {
+          window.history.replaceState({ view: next }, "", hash);
+        }
       } catch {
         // Ignore history restrictions in sandboxed environments
       }
@@ -184,7 +190,7 @@ function WorkspaceApp() {
         setViewState(candidate as ViewId);
         return;
       }
-      const match = /^#view=([a-z]+)$/.exec(window.location.hash);
+      const match = /(?:^#|&)view=([a-z]+)(?:&|$)/.exec(window.location.hash);
       if (match?.[1] && VALID_VIEWS.has(match[1] as ViewId)) {
         setViewState(match[1] as ViewId);
       }
@@ -1115,6 +1121,7 @@ function WorkspaceApp() {
           />
         ) : view === "overview" ? (
           <OverviewView
+            key={JSON.stringify([context.id, context.authorization_version])}
             api={api}
             context={context}
             refreshSignal={refreshSignal}
@@ -1138,6 +1145,7 @@ function WorkspaceApp() {
           />
         ) : view === "approvals" ? (
           <ApprovalsView
+            key={JSON.stringify([context.id, context.authorization_version])}
             api={api}
             refreshSignal={refreshSignal}
             onCountChange={setPendingApprovals}
@@ -1169,7 +1177,7 @@ function WorkspaceApp() {
           />
         ) : view === "supervision" ? (
           <SupervisionView
-            key={context.id}
+            key={JSON.stringify([context.id, context.authorization_version])}
             initialSearch={fleetFilter?.id === context.id ? fleetFilter.term : ""}
             onSearchChange={(term) => setFleetFilter({ id: context.id, term })}
             initialTarget={attentionTarget}
@@ -1180,9 +1188,15 @@ function WorkspaceApp() {
             onNavigate={(v) => navigateView(v as ViewId)}
           />
         ) : view === "journal" ? (
-          <JournalView api={api} context={context} refreshSignal={refreshSignal} />
+          <JournalView
+            key={JSON.stringify([context.id, context.authorization_version])}
+            api={api}
+            context={context}
+            refreshSignal={refreshSignal}
+          />
         ) : view === "memberships" ? (
           <UsersView
+            key={JSON.stringify([context.id, context.authorization_version])}
             api={api}
             context={context}
             refreshSignal={refreshSignal}
@@ -1190,6 +1204,7 @@ function WorkspaceApp() {
           />
         ) : view === "usage" ? (
           <UsageView
+            key={JSON.stringify([context.id, context.authorization_version])}
             api={api}
             context={context}
             refreshSignal={refreshSignal}
@@ -1197,7 +1212,12 @@ function WorkspaceApp() {
             onNavigationChange={setUsageNavigation}
           />
         ) : view === "configuration" ? (
-          <ConfigurationView api={api} capabilities={runtimeCaps} refreshSignal={refreshSignal} />
+          <ConfigurationView
+            key={JSON.stringify([context.id, context.authorization_version])}
+            api={api}
+            capabilities={runtimeCaps}
+            refreshSignal={refreshSignal}
+          />
         ) : null}
       </main>
 

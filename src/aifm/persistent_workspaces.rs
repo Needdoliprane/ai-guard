@@ -1598,6 +1598,30 @@ fn finish_checkpoint(
     Err(failure)
 }
 
+/// AUD-P5-AIGUARD-003: Structured report of orphaned Kubernetes persistent-workspace
+/// resources (`aig-pw-*` Pods, PVCs, NetworkPolicies, and HMAC Secrets) discovered
+/// during startup or periodic reconciliation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct K8sOrphanResourcesReport {
+    pub orphan_pods: Vec<String>,
+    pub orphan_pvcs: Vec<String>,
+    pub orphan_network_policies: Vec<String>,
+    pub orphan_secrets: Vec<String>,
+    pub cleaned_network_policies: Vec<String>,
+    pub cleaned_secrets: Vec<String>,
+}
+
+impl K8sOrphanResourcesReport {
+    pub fn has_findings(&self) -> bool {
+        !self.orphan_pods.is_empty()
+            || !self.orphan_pvcs.is_empty()
+            || !self.orphan_network_policies.is_empty()
+            || !self.orphan_secrets.is_empty()
+            || !self.cleaned_network_policies.is_empty()
+            || !self.cleaned_secrets.is_empty()
+    }
+}
+
 /// Runtime driver abstraction supporting Docker (local/Compose), Kubernetes (DEV/QA),
 /// and deterministic in-process integration harnesses.
 pub trait PersistentWorkspaceBackend: Send + Sync {
@@ -1629,6 +1653,17 @@ pub trait PersistentWorkspaceBackend: Send + Sync {
         record: &PersistentWorkspaceRecordV1,
         remove_volume: bool,
     ) -> Result<bool, PersistentWorkspaceBackendError>;
+
+    /// AUD-P5-AIGUARD-003: Scan the runtime namespace for orphaned workspace resources
+    /// (`aig-pw-*`) not backed by any active workspace in `known_active_workspace_ids`.
+    /// Dangling NetworkPolicies and HMAC Secrets with no active Pod are safely cleaned up;
+    /// orphaned PVCs and Pods are reported without destructive data loss.
+    fn scan_and_reconcile_orphans(
+        &self,
+        _known_active_workspace_ids: &std::collections::HashSet<Uuid>,
+    ) -> Result<K8sOrphanResourcesReport, PersistentWorkspaceBackendError> {
+        Ok(K8sOrphanResourcesReport::default())
+    }
 }
 
 /// Real Docker CLI backend for hardened persistent Unleash UI containers.
@@ -2729,19 +2764,190 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
             self.namespace, record.volume_name
         );
         self.run_async(async {
-            let _ = self
+            // AUD-P5-AIGUARD-011: Attempt best-effort cleanup of EVERY K8s resource
+            // (Pod, NetworkPolicy, Secret, and optional PVC) without short-circuiting
+            // on the first failure so NetworkPolicy/Secret never leak when delete_pod fails.
+            let mut failures: Vec<String> = Vec::new();
+            if let Err(err) = self
                 .delete_ignore_not_found(&pod_item, "pod", Some(0))
-                .await?;
-            let _ = self
-                .delete_ignore_not_found(&np_item, "networkpolicy", None)
-                .await?;
-            let _ = self
-                .delete_ignore_not_found(&sec_item, "secret", None)
-                .await?;
-            if !remove_volume {
-                return Ok(false);
+                .await
+            {
+                failures.push(format!("pod: {err}"));
             }
-            self.erase_volume(&pvc_item, &record.volume_name).await
+            if let Err(err) = self
+                .delete_ignore_not_found(&np_item, "networkpolicy", None)
+                .await
+            {
+                failures.push(format!("networkpolicy: {err}"));
+            }
+            if let Err(err) = self
+                .delete_ignore_not_found(&sec_item, "secret", None)
+                .await
+            {
+                failures.push(format!("secret: {err}"));
+            }
+            let erased = if remove_volume {
+                match self.erase_volume(&pvc_item, &record.volume_name).await {
+                    Ok(v) => v,
+                    Err(err) => {
+                        failures.push(format!("pvc: {err}"));
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            if !failures.is_empty() {
+                return Err(PersistentWorkspaceBackendError::new(
+                    format!(
+                        "kubernetes persistent workspace cleanup errors: {}",
+                        failures.join("; ")
+                    ),
+                    true,
+                ));
+            }
+            Ok(erased)
+        })
+    }
+
+    fn scan_and_reconcile_orphans(
+        &self,
+        known_active_workspace_ids: &std::collections::HashSet<Uuid>,
+    ) -> Result<K8sOrphanResourcesReport, PersistentWorkspaceBackendError> {
+        const SELECTOR: &str =
+            "labelSelector=ai-guard.ovpt.io%2Fcomponent%3Dpersistent-unleash-workspace";
+        let pods_url = format!("/api/v1/namespaces/{}/pods?{SELECTOR}", self.namespace);
+        let pvcs_url = format!(
+            "/api/v1/namespaces/{}/persistentvolumeclaims?{SELECTOR}",
+            self.namespace
+        );
+        let netpols_url = format!(
+            "/apis/networking.k8s.io/v1/namespaces/{}/networkpolicies?{SELECTOR}",
+            self.namespace
+        );
+        let secrets_url = format!("/api/v1/namespaces/{}/secrets?{SELECTOR}", self.namespace);
+        let namespace = self.namespace.clone();
+        self.run_async(async move {
+            let mut report = K8sOrphanResourcesReport::default();
+            let mut live_pod_ws_ids: std::collections::HashSet<Uuid> =
+                std::collections::HashSet::new();
+
+            let extract_ws_id = |item: &Value| -> Option<Uuid> {
+                item["metadata"]["labels"]["ai-guard.ovpt.io/workspace-id"]
+                    .as_str()
+                    .and_then(|raw| Uuid::parse_str(raw).ok())
+            };
+
+            if let Ok((200, body)) = self
+                .transport
+                .get_json(&pods_url, MissionRequestPurpose::Observation)
+                .await
+                && let Some(items) = body["items"].as_array()
+            {
+                for item in items {
+                    let Some(name) = item["metadata"]["name"].as_str() else {
+                        continue;
+                    };
+                    if !name.starts_with("aig-pw-") {
+                        continue;
+                    }
+                    let ws_id = extract_ws_id(item);
+                    if let Some(id) = ws_id {
+                        live_pod_ws_ids.insert(id);
+                    }
+                    if ws_id.is_none_or(|id| !known_active_workspace_ids.contains(&id)) {
+                        report.orphan_pods.push(name.to_owned());
+                    }
+                }
+            }
+
+            if let Ok((200, body)) = self
+                .transport
+                .get_json(&pvcs_url, MissionRequestPurpose::Observation)
+                .await
+                && let Some(items) = body["items"].as_array()
+            {
+                for item in items {
+                    let Some(name) = item["metadata"]["name"].as_str() else {
+                        continue;
+                    };
+                    if !name.starts_with("aig-pw-") {
+                        continue;
+                    }
+                    let ws_id = extract_ws_id(item);
+                    if ws_id.is_none_or(|id| !known_active_workspace_ids.contains(&id)) {
+                        report.orphan_pvcs.push(name.to_owned());
+                    }
+                }
+            }
+
+            if let Ok((200, body)) = self
+                .transport
+                .get_json(&netpols_url, MissionRequestPurpose::Observation)
+                .await
+                && let Some(items) = body["items"].as_array()
+            {
+                for item in items {
+                    let Some(name) = item["metadata"]["name"].as_str() else {
+                        continue;
+                    };
+                    if !(name.starts_with("aig-pw-") && name.ends_with("-netpol")) {
+                        continue;
+                    }
+                    let ws_id = extract_ws_id(item);
+                    if ws_id.is_none_or(|id| !known_active_workspace_ids.contains(&id)) {
+                        report.orphan_network_policies.push(name.to_owned());
+                        let has_live_pod = ws_id.is_some_and(|id| live_pod_ws_ids.contains(&id));
+                        if !has_live_pod {
+                            let path = format!(
+                                "/apis/networking.k8s.io/v1/namespaces/{namespace}/networkpolicies/{name}"
+                            );
+                            if self
+                                .delete_ignore_not_found(&path, "networkpolicy", None)
+                                .await
+                                .is_ok()
+                            {
+                                report.cleaned_network_policies.push(name.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Ok((200, body)) = self
+                .transport
+                .get_json(&secrets_url, MissionRequestPurpose::Observation)
+                .await
+                && let Some(items) = body["items"].as_array()
+            {
+                for item in items {
+                    let Some(name) = item["metadata"]["name"].as_str() else {
+                        continue;
+                    };
+                    if !(name.starts_with("aig-pw-") && name.ends_with("-hmac")) {
+                        continue;
+                    }
+                    let ws_id = extract_ws_id(item);
+                    if ws_id.is_none_or(|id| !known_active_workspace_ids.contains(&id)) {
+                        report.orphan_secrets.push(name.to_owned());
+                        let has_live_pod = ws_id.is_some_and(|id| live_pod_ws_ids.contains(&id));
+                        if !has_live_pod {
+                            let path = format!(
+                                "/api/v1/namespaces/{namespace}/secrets/{name}"
+                            );
+                            if self
+                                .delete_ignore_not_found(&path, "secret", None)
+                                .await
+                                .is_ok()
+                            {
+                                report.cleaned_secrets.push(name.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+
+            Ok(report)
         })
     }
 }

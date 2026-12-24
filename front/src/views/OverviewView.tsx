@@ -724,7 +724,12 @@ export function OverviewView({
                     {partialSummary.oldest_counted_at ? (
                       <p>
                         {locale === "fr" ? "Plus ancienne réception comptée " : "Oldest counted receipt "}
-                        <time dateTime={partialSummary.oldest_counted_at}>{partialSummary.oldest_counted_at}</time>
+                        <time dateTime={partialSummary.oldest_counted_at}>
+                          {new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", {
+                            dateStyle: "medium",
+                            timeStyle: "short",
+                          }).format(new Date(partialSummary.oldest_counted_at))}
+                        </time>
                       </p>
                     ) : null}
                     <ul>
@@ -752,7 +757,12 @@ export function OverviewView({
           {!telemetry?.buckets.length && trends?.read_receipt ? (
             <div className="flex flex-wrap items-center gap-2 px-5 pb-3 text-xs">
               <span>{locale === "fr" ? "Tendances évaluées le " : "Trends evaluated at "}</span>
-              <time dateTime={trends.evaluated_at}>{trends.evaluated_at}</time>
+              <time dateTime={trends.evaluated_at}>
+                {new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", {
+                  dateStyle: "medium",
+                  timeStyle: "short",
+                }).format(new Date(trends.evaluated_at))}
+              </time>
               <TechDetailsButton
                 label={locale === "fr" ? "Reçu des tendances" : "Trends receipt"}
                 entries={[

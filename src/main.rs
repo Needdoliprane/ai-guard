@@ -1095,6 +1095,20 @@ async fn serve_prepared_owned_human_gateway(
             .with_worker_quotas(quotas)?
             .with_kubernetes_held_create_policies(held)?,
     )?;
+    // AUD-P5-AIGUARD-010 & AUD-P5-AIGUARD-024: Background maintenance loop for
+    // (a) retrying unconfirmed AIFM kill-switch K8s Job deletions,
+    // (b) reaping TTL-expired and idle_sleep persistent workspaces, and
+    // (c) hot-draining GuardPort revocation catch-up debt without cold restarts.
+    let maintenance_state = state.clone();
+    let maintenance_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // First tick fires immediately to reconcile any residual state on startup.
+        loop {
+            interval.tick().await;
+            maintenance_state.run_background_maintenance_tick().await;
+        }
+    });
     let control = args
         .control_listen
         .map(|address| (address, api::gateway_control_router(state.clone())));
@@ -1151,6 +1165,7 @@ async fn serve_prepared_owned_human_gateway(
             },
         )
         .await;
+    maintenance_task.abort();
     if let Some(watcher) = persistent_sessions_watcher {
         watcher.abort();
     }

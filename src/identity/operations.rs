@@ -217,7 +217,7 @@ fn permission(
         O::EventsExport if has(C::Export) && metadata_scope.is_some() => granted(S::OwnAndShared),
         O::EventsReadContent | O::EventsExport | O::SessionMessagesRead => refused(P::NotGranted),
         O::SummaryRead => {
-            if administration && context.iter().any(|c| c.is_administration()) {
+            if administration && context.iter().any(|c| c.opens_administration_context()) {
                 granted(S::Tenant)
             } else if !administration && has(C::ReadMetadata) {
                 granted(S::OwnAndShared)

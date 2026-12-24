@@ -411,6 +411,11 @@ pub struct AifmConfigV1 {
     /// installation (`0..=64`, no duplicates, no nil UUID; primary `tenant_id` may appear once).
     #[serde(default)]
     pub allowed_tenant_ids: Vec<Uuid>,
+    /// Optional explicit mapping from human/GuardPort tenant slugs (e.g. `"entreprise-a"`,
+    /// `"ai-guard-ovtp"`) to served canonical AIFM tenant UUIDs (`0..=64`). Every target UUID
+    /// MUST belong to `tenant_id` or `allowed_tenant_ids` (fail-closed; never expands scope).
+    #[serde(default)]
+    pub human_tenant_aliases: std::collections::BTreeMap<String, Uuid>,
     pub installation_id: Uuid,
     pub state_dir: PathBuf,
     /// CLD-094: bytes of checkpoint archives `state_dir` may hold, captures in flight included
@@ -479,6 +484,11 @@ impl AifmConfigV1 {
             "AIFM config requires non-nil tenant_id and installation_id"
         );
         validate_allowed_tenant_ids(self.tenant_id, &self.allowed_tenant_ids)?;
+        validate_human_tenant_aliases(
+            self.tenant_id,
+            &self.allowed_tenant_ids,
+            &self.human_tenant_aliases,
+        )?;
         ensure!(
             (1..=1000).contains(&self.max_active_missions),
             "max_active_missions must be between 1 and 1000"
@@ -631,6 +641,27 @@ fn validate_allowed_tenant_ids(
         }
     }
     Ok(extra)
+}
+
+fn validate_human_tenant_aliases(
+    primary_tenant_id: Uuid,
+    allowed_tenant_ids: &[Uuid],
+    aliases: &std::collections::BTreeMap<String, Uuid>,
+) -> Result<()> {
+    ensure!(
+        aliases.len() <= MAX_ALLOWED_TENANT_IDS,
+        "human_tenant_aliases supports at most {MAX_ALLOWED_TENANT_IDS} entries"
+    );
+    for (slug, &target_uuid) in aliases {
+        crate::tenancy::validate_tenant_id(slug)
+            .with_context(|| format!("invalid human_tenant_aliases key '{slug}'"))?;
+        ensure!(
+            !target_uuid.is_nil()
+                && (target_uuid == primary_tenant_id || allowed_tenant_ids.contains(&target_uuid)),
+            "human_tenant_aliases target for '{slug}' is not in served tenant_id / allowed_tenant_ids"
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_ui_proxy_origin(raw: &str) -> Result<String> {
@@ -856,6 +887,7 @@ pub struct AifmServiceRuntimeOptions {
 pub struct AifmService {
     tenant_id: Uuid,
     allowed_tenant_ids: Vec<Uuid>,
+    human_tenant_aliases: std::sync::OnceLock<std::collections::BTreeMap<String, Uuid>>,
     installation_id: Uuid,
     authenticator: AifmAuthenticator,
     store: AifmStore,
@@ -1016,6 +1048,9 @@ impl AifmService {
             Arc::new(SystemClock),
             &effective_redactor,
         )?;
+        if !config.human_tenant_aliases.is_empty() {
+            service.attach_human_tenant_aliases(config.human_tenant_aliases)?;
+        }
         service.attach_data_workspace_policy(DataWorkspacePolicyConfigV1 {
             require_data_workspace: config.require_data_workspace,
             max_active_missions_per_data_workspace: config.max_active_missions_per_data_workspace,
@@ -1311,6 +1346,7 @@ impl AifmService {
         let service = Arc::new(Self {
             tenant_id: options.tenant_id,
             allowed_tenant_ids: extra_allowed_tenants,
+            human_tenant_aliases: std::sync::OnceLock::new(),
             installation_id: options.installation_id,
             authenticator,
             store,
@@ -1385,6 +1421,43 @@ impl AifmService {
         self.ui_proxy_origin
             .set(normalized)
             .map_err(|_| anyhow::anyhow!("AIFM ui_proxy_origin already attached"))
+    }
+
+    /// Attach validated human tenant slug -> served AIFM tenant UUID aliases.
+    /// Fails closed if already attached or if any alias points outside served tenants.
+    pub fn attach_human_tenant_aliases(
+        &self,
+        aliases: std::collections::BTreeMap<String, Uuid>,
+    ) -> Result<()> {
+        validate_human_tenant_aliases(self.tenant_id, &self.allowed_tenant_ids, &aliases)?;
+        self.human_tenant_aliases
+            .set(aliases)
+            .map_err(|_| anyhow::anyhow!("AIFM human_tenant_aliases already attached"))
+    }
+
+    /// Resolve a human or GuardPort tenant identifier (either canonical UUID or explicitly
+    /// configured slug alias) into a served AIFM tenant UUID. Fails closed (`None`) for any
+    /// unmapped slug or unserved UUID.
+    pub fn resolve_human_tenant_uuid(&self, tenant_id: &str) -> Option<Uuid> {
+        if let Ok(parsed) = Uuid::parse_str(tenant_id)
+            && self.is_allowed_tenant(parsed)
+        {
+            return Some(parsed);
+        }
+        let target = self.human_tenant_aliases.get()?.get(tenant_id).copied()?;
+        self.is_allowed_tenant(target).then_some(target)
+    }
+
+    /// Return all human tenant slugs explicitly aliased to `tenant_uuid` (deterministic order).
+    pub fn human_tenant_ids_for_uuid(&self, tenant_uuid: Uuid) -> Vec<String> {
+        let Some(aliases) = self.human_tenant_aliases.get() else {
+            return Vec::new();
+        };
+        aliases
+            .iter()
+            .filter(|&(_, &uuid)| uuid == tenant_uuid)
+            .map(|(slug, _)| slug.clone())
+            .collect()
     }
 
     /// Attach business data-workspace scoping and per-workspace quota policy (`ovpt.workspaces.v1`).
@@ -1813,7 +1886,18 @@ impl AifmService {
         // Never leave a launched workload unregistered. A kill that ran meanwhile may have
         // removed the volume this start recreated.
         let destroy_launched = || {
-            let _ = backend.kill_workspace(&record, start.volume_removal_requested());
+            if let Err(rollback_err) =
+                backend.kill_workspace(&record, start.volume_removal_requested())
+            {
+                crate::observability::gateway_warn_with(
+                    &format!(
+                        "persistent workspace start rollback failed for workspace_id={} err={}",
+                        workspace_id, rollback_err
+                    ),
+                    Some(&effective_tenant.to_string()),
+                    record.data_workspace_id,
+                );
+            }
         };
         let endpoint = backend
             .start_workspace(&record, &proxy_hmac_key)
@@ -2489,6 +2573,192 @@ impl AifmService {
         )
     }
 
+    /// AUD-P5-AIGUARD-015: Issue a short-lived single-use UI Proxy ticket for a
+    /// verified human dashboard user (owner or tenant admin), strictly checking
+    /// tenant/workspace revocation, owner scope, and M54 data-workspace bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_persistent_workspace_ui_ticket_for_human(
+        &self,
+        tenant_id: Uuid,
+        workspace_id: Uuid,
+        actor_id: &str,
+        actor_display_name: Option<&str>,
+        required_owner: Option<&str>,
+        kill_switch: &KillSwitchCoordinator,
+        data_workspace_allowed: &(dyn Fn(Option<Uuid>, Option<&str>) -> bool + Sync),
+    ) -> std::result::Result<UiTicketResponseV1, AifmServiceError> {
+        if !self.is_allowed_tenant(tenant_id) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        let tenant_str = tenant_id.to_string();
+        if self.store.is_tenant_revoked(tenant_id)?
+            || kill_switch.is_tenant_revoked(&tenant_str).is_some()
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        let Some(record) =
+            self.store
+                .get_persistent_workspace(self.installation_id, tenant_id, workspace_id)?
+        else {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::NotFound));
+        };
+        if let Some(owner) = required_owner
+            && record.owner_principal_id != owner
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if !data_workspace_allowed(
+            record.data_workspace_id,
+            record.data_workspace_slug.as_deref(),
+        ) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if record.state != PersistentWorkspaceStateV1::Running {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+        }
+        if let Some(dws_id) = record.data_workspace_id
+            && (self.store.is_data_workspace_revoked(tenant_id, dws_id)?
+                || kill_switch
+                    .is_data_workspace_revoked(&tenant_str, dws_id)
+                    .is_some())
+        {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        if kill_switch.is_egress_revoked(
+            &tenant_str,
+            &workspace_id.to_string(),
+            &record.workload_name,
+            None,
+        ) || workspace_ui_revoked(
+            kill_switch,
+            &tenant_str,
+            &record.owner_principal_id,
+            workspace_id,
+        ) {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Forbidden));
+        }
+        let now = self.clock.now_unix();
+        if now >= record.expires_at {
+            return Err(AifmServiceError::new(AifmErrorCodeV1::Conflict));
+        }
+        self.store
+            .issue_persistent_workspace_ui_ticket(
+                self.installation_id,
+                tenant_id,
+                workspace_id,
+                &record.owner_principal_id,
+                actor_display_name.or(Some(record.owner_display_name.as_str())),
+                DEFAULT_UI_TICKET_TTL_SECS,
+                actor_id,
+                now,
+            )
+            .map(|mut response| {
+                response.ui_origin = self.ui_proxy_origin_for(workspace_id);
+                response
+            })
+            .map_err(AifmServiceError::from)
+    }
+
+    /// AUD-P5-AIGUARD-010: Reap persistent workspaces whose absolute TTL (`expires_at`)
+    /// has elapsed (killed, UI sessions revoked) or whose `idle_sleep_secs` threshold
+    /// has been exceeded while `RUNNING` (paused, volume preserved).
+    pub fn reap_expired_and_idle_persistent_workspaces(
+        &self,
+        kill_switch: &KillSwitchCoordinator,
+    ) -> (usize, usize) {
+        let now = self.clock.now_unix();
+        let mut killed = 0usize;
+        let mut paused = 0usize;
+        for tenant_id in self.served_tenants() {
+            let Ok(items) =
+                self.store
+                    .list_persistent_workspaces(self.installation_id, tenant_id, None, None)
+            else {
+                continue;
+            };
+            for record in items {
+                if record.state == PersistentWorkspaceStateV1::Killed {
+                    continue;
+                }
+                if now >= record.expires_at {
+                    if self
+                        .kill_persistent_workspace_internal(
+                            tenant_id,
+                            record.workspace_id,
+                            "gateway:ttl_reaper",
+                            "ttl_expired",
+                            false,
+                            kill_switch,
+                        )
+                        .is_ok()
+                    {
+                        killed += 1;
+                    }
+                } else if record.state == PersistentWorkspaceStateV1::Running
+                    && record.idle_sleep_secs > 0
+                    && now.saturating_sub(record.last_active_at)
+                        >= i64::try_from(record.idle_sleep_secs).unwrap_or(i64::MAX)
+                    && self
+                        .pause_persistent_workspace_internal(
+                            tenant_id,
+                            record.workspace_id,
+                            "gateway:idle_reaper",
+                            "idle_sleep",
+                        )
+                        .is_ok()
+                {
+                    paused += 1;
+                }
+            }
+        }
+        (killed, paused)
+    }
+
+    /// AUD-P5-AIGUARD-003: Scan Kubernetes namespace for orphaned `aig-pw-*` Pods, PVCs,
+    /// NetworkPolicies, and HMAC Secrets not backed by an active workspace in `self.store`.
+    /// Auto-cleans dangling NetworkPolicies/Secrets with no live Pod and logs structured
+    /// warnings (zero secret) for any orphaned Pods or PVCs.
+    pub fn scan_and_reconcile_orphaned_k8s_resources(
+        &self,
+    ) -> std::result::Result<super::persistent_workspaces::K8sOrphanResourcesReport, AifmServiceError>
+    {
+        let Some(backend) = self.persistent_workspace_backend.get() else {
+            return Ok(super::persistent_workspaces::K8sOrphanResourcesReport::default());
+        };
+        let mut active_ids = std::collections::HashSet::new();
+        for tenant_id in self.served_tenants() {
+            if let Ok(items) =
+                self.store
+                    .list_persistent_workspaces(self.installation_id, tenant_id, None, None)
+            {
+                for record in items {
+                    if record.state != PersistentWorkspaceStateV1::Killed {
+                        active_ids.insert(record.workspace_id);
+                    }
+                }
+            }
+        }
+        let report = backend
+            .scan_and_reconcile_orphans(&active_ids)
+            .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::ServiceUnavailable))?;
+        if report.has_findings() {
+            crate::observability::gateway_warn_with(
+                &format!(
+                    "aifm.k8s.orphan_resources_detected: orphan_pods={} orphan_pvcs={} orphan_netpols={} cleaned_netpols={} orphan_secrets={} cleaned_secrets={}",
+                    report.orphan_pods.len(),
+                    report.orphan_pvcs.len(),
+                    report.orphan_network_policies.len(),
+                    report.cleaned_network_policies.len(),
+                    report.orphan_secrets.len(),
+                    report.cleaned_secrets.len(),
+                ),
+                None,
+                None,
+            );
+        }
+        Ok(report)
+    }
+
     fn ephemeral_sandbox_view_from_row(&self, row: &MissionOperationRow) -> EphemeralSandboxViewV1 {
         let is_awaiting_approval = row.state == MissionOperationStateV1::SuspendedForApproval
             && row.resume_operation_id.is_none()
@@ -2621,9 +2891,11 @@ impl AifmService {
             data_workspace_filter,
             100,
         )?;
-        // Reconcile any operation with pending delete/cancel against K8s so `DESTROYED`
-        // and `residual_pods == 0` reflect confirmed cluster absence, never guesses.
+        // Reconcile active missions (up to 16) and any operation with pending delete/cancel
+        // against K8s so live `RUNNING`/`AWAITING_APPROVAL`/`DESTROYED` states and
+        // `residual_pods == 0` reflect confirmed cluster observation, never guesses.
         let mut reconciled_any = false;
+        let mut live_reconcile_count = 0usize;
         let synthetic_reader = AifmMachineIdentity {
             credential_id: "human_dashboard:reconcile".to_owned(),
             principal_id: Uuid::new_v4(),
@@ -2633,7 +2905,13 @@ impl AifmService {
             mtls_allowed_identities: Vec::new(),
         };
         for row in &initial_rows {
-            if (row.cancel_requested || row.remove_requested) && !row.cleanup_confirmed {
+            let needs_cleanup_reconcile =
+                (row.cancel_requested || row.remove_requested) && !row.cleanup_confirmed;
+            let needs_active_reconcile = !row.terminal && live_reconcile_count < 16;
+            if needs_cleanup_reconcile || needs_active_reconcile {
+                if !needs_cleanup_reconcile {
+                    live_reconcile_count += 1;
+                }
                 let _ = self
                     .get_mission_operation(
                         &synthetic_reader,
@@ -4311,9 +4589,10 @@ impl AifmService {
         }
         req.validate(operation_id)
             .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
+        let effective_tenant = self.resolve_effective_tenant(identity, None)?;
         if let Some(existing) =
             self.store
-                .get_operation(self.installation_id, self.tenant_id, operation_id)?
+                .get_operation(self.installation_id, effective_tenant, operation_id)?
         {
             self.verify_data_workspace_scope(existing.data_workspace_id, req.data_workspace_id)?;
         }
@@ -4323,7 +4602,7 @@ impl AifmService {
         let now = self.clock.now_unix();
         let (replayed, mut row) = match self.store.record_suspend_for_approval_request(
             self.installation_id,
-            self.tenant_id,
+            effective_tenant,
             &identity.credential_id,
             operation_id,
             &req,
@@ -4357,7 +4636,7 @@ impl AifmService {
                     row = self.store.record_job_created(
                         row.operation_id,
                         self.installation_id,
-                        self.tenant_id,
+                        effective_tenant,
                         &identity.credential_id,
                         &job.job_uid,
                         &job.resource_version,
@@ -4383,7 +4662,7 @@ impl AifmService {
             && let Ok(updated) = self.store.record_observed_pod_uid_if_missing(
                 row.operation_id,
                 self.installation_id,
-                self.tenant_id,
+                effective_tenant,
                 &pod.pod_name,
                 &pod.pod_uid,
             )
@@ -4401,7 +4680,7 @@ impl AifmService {
                     self.store.mark_delete_accepted(
                         operation_id,
                         self.installation_id,
-                        self.tenant_id,
+                        effective_tenant,
                         &identity.credential_id,
                         self.clock.now_unix(),
                     )?;
@@ -4464,7 +4743,7 @@ impl AifmService {
             let confirmed = self.store.confirm_suspended_for_approval(
                 operation_id,
                 self.installation_id,
-                self.tenant_id,
+                effective_tenant,
                 &identity.credential_id,
                 self.clock.now_unix(),
             )?;

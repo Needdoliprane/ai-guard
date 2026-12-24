@@ -288,7 +288,10 @@ fn router(upstream: &str, timeouts: Timeouts) -> anyhow::Result<Router> {
     };
     // /healthz goes to the real backend, like every other path. It must not
     // manufacture a healthy response when that service is unavailable.
+    // /livez is the local process liveness probe ONLY (never queries upstream,
+    // so an upstream gateway/dashboard restart never cascades into killing ingress).
     Ok(Router::new()
+        .route("/livez", axum::routing::get(ingress_livez))
         .fallback(any(forward))
         .layer(axum::middleware::from_fn(|req, next| {
             crate::observability::http_observability_middleware(
@@ -298,6 +301,19 @@ fn router(upstream: &str, timeouts: Timeouts) -> anyhow::Result<Router> {
             )
         }))
         .with_state(state))
+}
+
+async fn ingress_livez() -> Response {
+    let mut response = (
+        StatusCode::OK,
+        Json(json!({"status": "alive", "service": "ai-guard-ingress"})),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
 }
 
 fn failure(status: StatusCode, message: &'static str) -> Response {

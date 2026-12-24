@@ -35,7 +35,7 @@ pub(crate) fn authorize_context(
         && !membership
             .capabilities
             .iter()
-            .any(|c| c.is_administration())
+            .any(|c| c.opens_administration_context())
     {
         return Err(IdentityFailureV1::PermissionDenied);
     }
@@ -100,7 +100,7 @@ impl AuthorizedScopeV1 {
                 && !self
                     .capabilities
                     .iter()
-                    .any(|capability| capability.is_administration()))
+                    .any(|capability| capability.opens_administration_context()))
         {
             return Err(IdentityFailureV1::PermissionDenied);
         }

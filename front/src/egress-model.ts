@@ -655,6 +655,49 @@ export function parseEgressSummary(value: unknown): EgressSummaryV1 {
   };
 }
 
+export interface EgressKeepDeniedReceiptV1 {
+  version: 1;
+  attempt_id: string;
+  decision: "keep_denied";
+  decided_at: string;
+  audit_event_id: string;
+  audit_hash: string;
+}
+
+export function egressKeepDeniedUrl(attemptId: string): string {
+  requireContract(boundedText(attemptId, 128) && !attemptId.includes("/") && !attemptId.includes("?"));
+  return `/api/v1/human/egress/attempts/${encodeURIComponent(attemptId)}/keep-denied`;
+}
+
+export function egressKeepDeniedBody(operationId: string, reason?: string): string {
+  requireContract(uuid(operationId));
+  return JSON.stringify({
+    version: 1,
+    operation_id: operationId,
+    ...(reason && reason.trim() ? { reason: reason.trim() } : {}),
+  });
+}
+
+export function parseEgressKeepDeniedReceipt(value: unknown): EgressKeepDeniedReceiptV1 {
+  closed(value, ["version", "attempt_id", "decision", "decided_at", "audit_event_id", "audit_hash"]);
+  requireContract(
+    value.version === 1 &&
+      boundedText(value.attempt_id, 128) &&
+      value.decision === "keep_denied" &&
+      instant(value.decided_at) &&
+      uuid(value.audit_event_id) &&
+      boundedText(value.audit_hash, 128),
+  );
+  return {
+    version: 1,
+    attempt_id: value.attempt_id as string,
+    decision: "keep_denied",
+    decided_at: value.decided_at as string,
+    audit_event_id: value.audit_event_id as string,
+    audit_hash: value.audit_hash as string,
+  };
+}
+
 export function parseEgressSimulateResult(value: unknown): EgressSimulateResultV1 {
   closed(value, [
     "version",

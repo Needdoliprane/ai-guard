@@ -28,8 +28,8 @@ use crate::{
         jcs,
         kill_switch::{KillSwitchCoordinator, KillSwitchRecord, KillSwitchScope},
         policy::{
-            GuardV1Config, JevFailurePolicy, MAX_ALLOW_TTL_MS, NormalizedEvaluateInput,
-            evaluate_static, validate_scope_project_id,
+            GuardV1Config, GuardV1PeerRole, JevFailurePolicy, MAX_ALLOW_TTL_MS,
+            NormalizedEvaluateInput, evaluate_static, validate_scope_project_id,
         },
         wire::{
             GuardAuditReferenceResponseV1, GuardCapabilitiesBodyV1, GuardCapabilitiesResponseV1,
@@ -252,12 +252,20 @@ fn open_revocation_debt_spool(dir: &std::path::Path) -> anyhow::Result<rusqlite:
     Ok(conn)
 }
 
+#[derive(Clone)]
+struct GuardCredentialBinding {
+    tenant_index: usize,
+    role: CredentialRole,
+    mtls_allowed_identities: Vec<String>,
+    required_contract_version: Option<ContractVersion>,
+}
+
 /// Runtime state for `/v1/*` GuardPort endpoints inside `GatewayState`.
 #[derive(Default)]
 pub(super) struct GuardV1Runtime {
     config: GuardV1Config,
     explicit_enabled: bool,
-    credential_index: Vec<([u8; 32], CredentialBinding)>,
+    credential_index: Vec<([u8; 32], GuardCredentialBinding)>,
     rates: Mutex<HashMap<String, (Instant, u32)>>,
     kill_switch: Arc<KillSwitchCoordinator>,
     consumed_approvals: Mutex<HashMap<(String, String), String>>,
@@ -288,37 +296,75 @@ impl GuardV1Runtime {
             );
         }
 
-        let mut credential_index: Vec<([u8; 32], CredentialBinding)> = Vec::new();
-        let mut register_token =
-            |tenant_index: usize, role: CredentialRole, token: &str| -> anyhow::Result<()> {
-                let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-                anyhow::ensure!(
-                    !credential_index
-                        .iter()
-                        .any(|(existing, _)| crate::audit::constant_time_eq(existing, &digest)),
-                    "ambiguous or duplicate guard_v1 machine token"
-                );
-                credential_index.push((digest, CredentialBinding { tenant_index, role }));
-                Ok(())
-            };
+        let mut credential_index: Vec<([u8; 32], GuardCredentialBinding)> = Vec::new();
+        let mut register_token = |tenant_index: usize,
+                                  role: CredentialRole,
+                                  token: &str,
+                                  mtls_allowed_identities: Vec<String>,
+                                  required_contract_version: Option<ContractVersion>|
+         -> anyhow::Result<()> {
+            let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+            anyhow::ensure!(
+                !credential_index
+                    .iter()
+                    .any(|(existing, _)| crate::audit::constant_time_eq(existing, &digest)),
+                "ambiguous or duplicate guard_v1 machine token"
+            );
+            credential_index.push((
+                digest,
+                GuardCredentialBinding {
+                    tenant_index,
+                    role,
+                    mtls_allowed_identities,
+                    required_contract_version,
+                },
+            ));
+            Ok(())
+        };
+
+        let mut register_tenant_cfg = |tenant_index: usize,
+                                       cfg: &crate::guard_v1::policy::GuardV1TenantConfig|
+         -> anyhow::Result<()> {
+            if let Some(tok) = &cfg.runner_token {
+                register_token(tenant_index, CredentialRole::Runner, tok, Vec::new(), None)?;
+            }
+            if let Some(tok) = &cfg.viewer_token {
+                register_token(tenant_index, CredentialRole::Viewer, tok, Vec::new(), None)?;
+            }
+            for peer in &cfg.peer_credentials {
+                let role = match peer.role {
+                    GuardV1PeerRole::Runner => CredentialRole::Runner,
+                    GuardV1PeerRole::Viewer => CredentialRole::Viewer,
+                };
+                register_token(
+                    tenant_index,
+                    role,
+                    &peer.token,
+                    peer.mtls_allowed_identities.clone(),
+                    peer.required_contract_version,
+                )?;
+            }
+            Ok(())
+        };
 
         for (tenant_id, cfg) in &config.tenants {
             let tenant_index = tenant_positions[tenant_id.as_str()];
-            if let Some(tok) = &cfg.runner_token {
-                register_token(tenant_index, CredentialRole::Runner, tok)?;
-            }
-            if let Some(tok) = &cfg.viewer_token {
-                register_token(tenant_index, CredentialRole::Viewer, tok)?;
-            }
+            register_tenant_cfg(tenant_index, cfg)?;
         }
         if tenant_order.len() == 1 && !config.tenants.contains_key(&tenant_order[0]) {
-            if let Some(tok) = &config.default_tenant.runner_token {
-                register_token(0, CredentialRole::Runner, tok)?;
-            }
-            if let Some(tok) = &config.default_tenant.viewer_token {
-                register_token(0, CredentialRole::Viewer, tok)?;
-            }
+            register_tenant_cfg(0, &config.default_tenant)?;
         }
+        // AUD-P5-AIGUARD-001: Fail closed at startup if GuardPort is configured with
+        // default_tenant tokens on a multi-tenant gateway without explicit per-tenant
+        // `tenants` bindings (which would otherwise leave `credential_index` silently empty).
+        let default_has_creds = config.default_tenant.runner_token.is_some()
+            || config.default_tenant.viewer_token.is_some()
+            || !config.default_tenant.peer_credentials.is_empty();
+        anyhow::ensure!(
+            !(tenant_order.len() > 1 && credential_index.is_empty() && default_has_creds),
+            "guard_v1 multi-tenant gateway ({} tenants) has default_tenant credentials but empty `tenants` map; configure explicit per-tenant credentials",
+            tenant_order.len()
+        );
 
         Ok(Self {
             config,
@@ -574,12 +620,12 @@ impl GuardV1Runtime {
         !self.credential_index.is_empty()
     }
 
-    fn lookup_dedicated_token(&self, token: &str) -> Option<CredentialBinding> {
+    fn lookup_dedicated_token(&self, token: &str) -> Option<GuardCredentialBinding> {
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         let mut matched = None;
         for (stored, binding) in &self.credential_index {
             if crate::audit::constant_time_eq(stored, &digest) {
-                matched = Some(*binding);
+                matched = Some(binding.clone());
             }
         }
         matched
@@ -634,11 +680,20 @@ impl FromRequestParts<GatewayState> for GuardCallContext {
 
     async fn from_request_parts(parts: &mut Parts, state: &GatewayState) -> Result<Self, Response> {
         let is_write = parts.method == Method::POST;
+        let is_capabilities_route = parts.method == Method::GET
+            && match state.guard_v1.path_prefix() {
+                Some(prefix) => {
+                    parts.uri.path() == "/v1/capabilities"
+                        || parts.uri.path().strip_prefix(prefix) == Some("/v1/capabilities")
+                }
+                None => parts.uri.path() == "/v1/capabilities",
+            };
         let ctx = authenticate_guard_request(
             state,
             &parts.headers,
             parts.extensions.get::<PeerClientCert>(),
             is_write,
+            is_capabilities_route,
         )
         .map_err(|response| *response)?;
         if super::has_forbidden_identity_header(&parts.headers) {
@@ -1067,18 +1122,20 @@ fn parse_timeout_header(
 }
 
 /// Authenticate Bearer token, enforce role (`Runner` vs `Viewer`), and validate optional mTLS binding
-/// BEFORE touching request body or path queries.
+/// and per-peer minimum contract version BEFORE touching request body or path queries.
 fn authenticate_guard_request(
     state: &GatewayState,
     headers: &HeaderMap,
     peer_cert: Option<&PeerClientCert>,
     require_runner: bool,
+    is_capabilities_route: bool,
 ) -> Result<GuardCallContext, Box<Response>> {
     let started_at = Instant::now();
     // Keep valid correlation on auth refusals. Unauthenticated callers get the
     // same auth outcome even when their other headers are invalid.
     let parsed_id = parse_request_id_header(headers, &state.redactor);
     let request_id_header = parsed_id.as_ref().ok().and_then(|id| id.as_deref());
+    let has_explicit_contract_header = headers.get(HEADER_CONTRACT).is_some();
     let negotiated = negotiate_contract(headers, request_id_header);
     let contract = negotiated.as_ref().copied().unwrap_or(ContractVersion::V1);
 
@@ -1115,7 +1172,15 @@ fn authenticate_guard_request(
     let binding = if state.guard_v1.has_dedicated_credentials() {
         state.guard_v1.lookup_dedicated_token(token)
     } else {
-        state.credential_index.lookup(token)
+        state
+            .credential_index
+            .lookup(token)
+            .map(|b: CredentialBinding| GuardCredentialBinding {
+                tenant_index: b.tenant_index,
+                role: b.role,
+                mtls_allowed_identities: Vec::new(),
+                required_contract_version: None,
+            })
     };
     let Some(binding) = binding else {
         return Err(error_box(
@@ -1163,10 +1228,14 @@ fn authenticate_guard_request(
     }
 
     let tenant_cfg = state.guard_v1.config.for_tenant(&tenant.tenant_id);
-    if !tenant_cfg.mtls_allowed_identities.is_empty()
+    let effective_mtls_allowed: &[String] = if !binding.mtls_allowed_identities.is_empty() {
+        &binding.mtls_allowed_identities
+    } else {
+        &tenant_cfg.mtls_allowed_identities
+    };
+    if !effective_mtls_allowed.is_empty()
         && peer_cert.is_none_or(|cert| {
-            !tenant_cfg
-                .mtls_allowed_identities
+            !effective_mtls_allowed
                 .iter()
                 .any(|allowed| cert.matches_allowed(allowed))
         })
@@ -1187,6 +1256,27 @@ fn authenticate_guard_request(
 
     let request_id_header = parsed_id?;
     let contract = negotiated?;
+    if let Some(required_contract) = binding.required_contract_version {
+        let downgrade_or_missing = if has_explicit_contract_header {
+            contract != required_contract
+        } else {
+            !is_capabilities_route && contract != required_contract
+        };
+        if downgrade_or_missing {
+            return Err(error_box(
+                StatusCode::BAD_REQUEST,
+                GuardErrorCodeV1::UnsupportedContractVersion,
+                "Rétrogradation de version GuardPort refusée : ce pair requiert unleash.guard.v1.1.",
+                false,
+                None,
+                required_contract,
+                request_id_header.as_deref(),
+                None,
+                None,
+                None,
+            ));
+        }
+    }
     let mapping_profile =
         parse_mapping_profile_header(headers, contract, request_id_header.as_deref())?;
     let client_timeout_ms = parse_timeout_header(headers, contract, request_id_header.as_deref())?;
@@ -1564,11 +1654,23 @@ fn capabilities_body(supports_suspend_resume: bool) -> GuardCapabilitiesBodyV1 {
 }
 
 async fn health(State(state): State<GatewayState>, ctx: GuardCallContext) -> Response {
-    let store_ok = run_guard_store(&state, &ctx, false, |store, access| {
-        Ok(store.guard_v1_health_check(access))
-    })
-    .await
-    .unwrap_or(false);
+    let store_ok = if ctx.tenant.store.sqlite().is_ok() {
+        run_guard_store(&state, &ctx, false, |store, access| {
+            Ok(store.guard_v1_health_check(access))
+        })
+        .await
+        .unwrap_or(false)
+    } else {
+        let tenant_store = ctx.tenant.store.clone();
+        tokio::task::spawn_blocking(move || {
+            tenant_store
+                .integrity()
+                .map(|integrity| integrity.valid)
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false)
+    };
 
     let tenant_cfg = state.guard_v1.config.for_tenant(&ctx.tenant.tenant_id);
     let rules = &tenant_cfg.rules;
@@ -1579,7 +1681,14 @@ async fn health(State(state): State<GatewayState>, ctx: GuardCallContext) -> Res
         {
             flush_pending_revocation_debt(&state, &ctx.tenant.tenant_id).await;
         }
-        WireHealthStatus::Healthy
+        if state
+            .guard_v1
+            .has_pending_revocation_debt(&ctx.tenant.tenant_id)
+        {
+            WireHealthStatus::Degraded
+        } else {
+            WireHealthStatus::Healthy
+        }
     } else {
         WireHealthStatus::Unavailable
     };
@@ -1681,7 +1790,7 @@ async fn capabilities(State(state): State<GatewayState>, ctx: GuardCallContext) 
     let tenant_cfg = state.guard_v1.config.for_tenant(&ctx.tenant.tenant_id);
     let body = capabilities_body(state.aifm.is_some());
     let mut resp = GuardCapabilitiesResponseV1 {
-        schema_version: CONTRACT_V1.to_owned(),
+        schema_version: ctx.contract.as_str().to_owned(),
         protocol_version: body.protocol_version,
         contract_versions: body.contract_versions,
         mapping_profiles: body.mapping_profiles,
@@ -1947,11 +2056,26 @@ async fn evaluate(
     request: Request,
 ) -> Response {
     let started_at = ctx.started_at;
-    let header_data_workspace_id = match request
+    let mut dws_hdr_iter = request
         .headers()
-        .get(crate::observability::HEADER_DATA_WORKSPACE_ID)
-    {
+        .get_all(crate::observability::HEADER_DATA_WORKSPACE_ID)
+        .iter();
+    let header_data_workspace_id = match dws_hdr_iter.next() {
         Some(val) => {
+            if dws_hdr_iter.next().is_some() {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    GuardErrorCodeV1::InvalidRequest,
+                    "En-tête X-AIGuard-Data-Workspace-Id dupliqué.",
+                    false,
+                    None,
+                    ctx.contract,
+                    ctx.request_id_header.as_deref(),
+                    None,
+                    None,
+                    None,
+                );
+            }
             let Ok(raw) = val.to_str().map(str::trim) else {
                 return error_response(
                     StatusCode::BAD_REQUEST,
@@ -2086,6 +2210,14 @@ async fn evaluate(
                 None,
                 None,
             );
+        }
+        // AUD-P5-AIGUARD-006: Bind header-supplied data_workspace_id into
+        // `canonical_request_hash` so replaying the same request_id + body
+        // under a different X-AIGuard-Data-Workspace-Id fails closed with
+        // 409 IDEMPOTENCY_CONFLICT instead of leaking a cached Allow verdict.
+        if input.data_workspace_id.is_none() {
+            let bound = format!("{}:hdr_dws:{hdr_dws}", input.canonical_request_hash);
+            input.canonical_request_hash = hex::encode(Sha256::digest(bound.as_bytes()));
         }
         input.data_workspace_id = Some(hdr_dws);
     }
@@ -3285,70 +3417,119 @@ fn synthetic_revocation_from_debt(debt: &PendingRevocationDebt) -> StoredGuardRe
     }
 }
 
-async fn flush_pending_revocation_debt(state: &GatewayState, tenant_id: &str) {
-    let pending = state.guard_v1.take_revocation_debt_for_tenant(tenant_id);
-    if pending.is_empty() {
-        return;
+pub async fn drain_all_revocation_debt(state: &GatewayState) {
+    let tenant_ids: Vec<String> = state.tenants.iter().map(|t| t.tenant_id.clone()).collect();
+    for tenant_id in tenant_ids {
+        if state.guard_v1.has_pending_revocation_debt(&tenant_id) {
+            flush_pending_revocation_debt(state, &tenant_id).await;
+        }
     }
-    for debt in pending {
-        let Some(tenant) = state.tenants.get(debt.tenant_index).cloned() else {
-            continue;
-        };
-        let Ok(store) = tenant.store.sqlite().cloned() else {
-            state.guard_v1.enqueue_revocation_debt(debt);
-            continue;
-        };
-        let owned = state.owned_human.clone();
-        let debt_for_task = debt.clone();
-        let res = tokio::task::spawn_blocking(move || {
-            if let Some(owned) = &owned {
-                let _usage = owned
-                    .admit()
-                    .map_err(|_| anyhow::anyhow!("owned gateway admission unavailable"))?;
-                owned.with_guard_store_access(debt_for_task.tenant_index, &store, |access| {
+}
+
+async fn flush_pending_revocation_debt(state: &GatewayState, tenant_id: &str) {
+    // AUD-P5-AIGUARD-024: Drain both in-memory queue and any rows spilled to
+    // `guard_v1_revocation_debt.sqlite` without requiring a cold gateway restart.
+    loop {
+        let mut pending = state.guard_v1.take_revocation_debt_for_tenant(tenant_id);
+        if pending.is_empty() {
+            let saturated = state
+                .guard_v1
+                .revocation_debt_saturated
+                .lock()
+                .is_ok_and(|sat| sat.contains(tenant_id));
+            if !saturated {
+                return;
+            }
+            if let Some((tenant_index, _)) = state
+                .tenants
+                .iter()
+                .enumerate()
+                .find(|(_, t)| t.tenant_id == tenant_id)
+                && let Some(dir) = state
+                    .guard_v1
+                    .revocation_debt_spool_dirs
+                    .lock()
+                    .ok()
+                    .and_then(|dirs| dirs.get(tenant_id).cloned())
+            {
+                state
+                    .guard_v1
+                    .hydrate_revocation_debt_spool(tenant_index, tenant_id, dir);
+                pending = state.guard_v1.take_revocation_debt_for_tenant(tenant_id);
+            }
+            if pending.is_empty() {
+                if let Ok(mut sat) = state.guard_v1.revocation_debt_saturated.lock() {
+                    sat.remove(tenant_id);
+                }
+                return;
+            }
+        }
+        let mut any_failed = false;
+        for debt in pending {
+            let Some(tenant) = state.tenants.get(debt.tenant_index).cloned() else {
+                continue;
+            };
+            let Ok(store) = tenant.store.sqlite().cloned() else {
+                any_failed = true;
+                state.guard_v1.enqueue_revocation_debt(debt);
+                continue;
+            };
+            let owned = state.owned_human.clone();
+            let debt_for_task = debt.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                if let Some(owned) = &owned {
+                    let _usage = owned
+                        .admit()
+                        .map_err(|_| anyhow::anyhow!("owned gateway admission unavailable"))?;
+                    owned.with_guard_store_access(debt_for_task.tenant_index, &store, |access| {
+                        store.guard_v1_record_revocation(
+                            Some(access),
+                            &debt_for_task.req,
+                            &debt_for_task.request_hash,
+                            debt_for_task.revoked_at_ms,
+                        )
+                    })
+                } else {
                     store.guard_v1_record_revocation(
-                        Some(access),
+                        None,
                         &debt_for_task.req,
                         &debt_for_task.request_hash,
                         debt_for_task.revoked_at_ms,
                     )
-                })
-            } else {
-                store.guard_v1_record_revocation(
-                    None,
-                    &debt_for_task.req,
-                    &debt_for_task.request_hash,
-                    debt_for_task.revoked_at_ms,
-                )
+                }
+            })
+            .await;
+            match res {
+                Ok(Ok(_)) => {
+                    state
+                        .guard_v1
+                        .clear_persisted_revocation_debt(&debt.tenant_id, &debt.req.revocation_id);
+                }
+                Ok(Err(_)) | Err(_) => {
+                    any_failed = true;
+                    let dws_id = (debt.req.subject_kind == "data_workspace")
+                        .then(|| {
+                            debt.req
+                                .subject_key
+                                .strip_prefix("data_workspace:")
+                                .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+                                .filter(|id| !id.is_nil())
+                        })
+                        .flatten();
+                    crate::observability::gateway_warn_with(
+                        &format!(
+                            "guard_v1 revocation catch-up audit write still unavailable for tenant={} revocation_id={}; re-queued",
+                            debt.tenant_id, debt.req.revocation_id
+                        ),
+                        Some(&debt.tenant_id),
+                        dws_id,
+                    );
+                    state.guard_v1.enqueue_revocation_debt(debt);
+                }
             }
-        })
-        .await;
-        match res {
-            Ok(Ok(_)) => {
-                state
-                    .guard_v1
-                    .clear_persisted_revocation_debt(&debt.tenant_id, &debt.req.revocation_id);
-            }
-            Ok(Err(_)) | Err(_) => {
-                let dws_id = (debt.req.subject_kind == "data_workspace")
-                    .then(|| {
-                        debt.req
-                            .subject_key
-                            .strip_prefix("data_workspace:")
-                            .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
-                            .filter(|id| !id.is_nil())
-                    })
-                    .flatten();
-                crate::observability::gateway_warn_with(
-                    &format!(
-                        "guard_v1 revocation catch-up audit write still unavailable for tenant={} revocation_id={}; re-queued",
-                        debt.tenant_id, debt.req.revocation_id
-                    ),
-                    Some(&debt.tenant_id),
-                    dws_id,
-                );
-                state.guard_v1.enqueue_revocation_debt(debt);
-            }
+        }
+        if any_failed {
+            return;
         }
     }
 }
@@ -3365,7 +3546,7 @@ fn build_revocation_response(
     audit_unavailable: bool,
 ) -> Response {
     let mut resp = GuardRevocationResponseV1 {
-        schema_version: CONTRACT_V1.to_owned(),
+        schema_version: contract.as_str().to_owned(),
         request_id: response_request_id.to_owned(),
         revocation_id: row.revocation_id.clone(),
         remote_ref: bounded_revocation_ref(row.remote_ref.clone()),
@@ -3734,11 +3915,20 @@ async fn activate_kill_switch_from_revocation(
     let Some(aifm) = state.aifm.as_ref() else {
         return;
     };
-    let Ok(tenant_uuid) = uuid::Uuid::parse_str(tenant_id) else {
+    let Some(tenant_uuid) = aifm.resolve_human_tenant_uuid(tenant_id) else {
+        crate::observability::gateway_warn_with(
+            &format!(
+                "ai-guard kill-switch warning: guard_v1 tenant={} has no mapped AIFM UUID; revocation_id={} remains active in GuardPort kill-switch only",
+                tenant_id, row.revocation_id
+            ),
+            Some(tenant_id),
+            None,
+        );
         return;
     };
-    if !aifm.is_allowed_tenant(tenant_uuid) {
-        return;
+    let tenant_uuid_str = tenant_uuid.to_string();
+    if tenant_uuid_str != tenant_id {
+        hydrate_kill_switch_from_revocation(state.kill_switch(), &tenant_uuid_str, row);
     }
 
     let report = match row.subject_kind.as_str() {
@@ -3885,37 +4075,44 @@ async fn activate_kill_switch_from_revocation(
     };
 
     if let Some(report) = report {
-        for op_id in report.affected_operation_ids {
-            state.kill_switch().activate(KillSwitchRecord {
-                revocation_id: row.revocation_id.clone(),
-                scope: KillSwitchScope::WorkerEgress {
-                    tenant_id: tenant_id.to_owned(),
-                    session_id: op_id.to_string(),
-                    worker_id: String::new(),
-                },
-                reason: row.reason.clone(),
-                actor_id: row.actor_id.clone(),
-                revoked_at_ms: row.revoked_at_ms,
-            });
+        let mut target_tenants = vec![tenant_id.to_owned()];
+        if tenant_uuid_str != tenant_id {
+            target_tenants.push(tenant_uuid_str);
         }
-        for pod_uid in report.pod_uids {
-            state.kill_switch().activate(KillSwitchRecord {
-                revocation_id: row.revocation_id.clone(),
-                scope: KillSwitchScope::WorkerEgress {
-                    tenant_id: tenant_id.to_owned(),
-                    session_id: String::new(),
-                    worker_id: pod_uid,
-                },
-                reason: row.reason.clone(),
-                actor_id: row.actor_id.clone(),
-                revoked_at_ms: row.revoked_at_ms,
-            });
+        for target_tid in &target_tenants {
+            for op_id in &report.affected_operation_ids {
+                state.kill_switch().activate(KillSwitchRecord {
+                    revocation_id: row.revocation_id.clone(),
+                    scope: KillSwitchScope::WorkerEgress {
+                        tenant_id: target_tid.clone(),
+                        session_id: op_id.to_string(),
+                        worker_id: String::new(),
+                    },
+                    reason: row.reason.clone(),
+                    actor_id: row.actor_id.clone(),
+                    revoked_at_ms: row.revoked_at_ms,
+                });
+            }
+            for pod_uid in &report.pod_uids {
+                state.kill_switch().activate(KillSwitchRecord {
+                    revocation_id: row.revocation_id.clone(),
+                    scope: KillSwitchScope::WorkerEgress {
+                        tenant_id: target_tid.clone(),
+                        session_id: String::new(),
+                        worker_id: pod_uid.clone(),
+                    },
+                    reason: row.reason.clone(),
+                    actor_id: row.actor_id.clone(),
+                    revoked_at_ms: row.revoked_at_ms,
+                });
+            }
         }
     }
 }
 
-/// Durably record a mission-scoped GuardPort revocation in the matching tenant's
-/// SQLite audit store when AIFM cancels/revokes a mission, so every late
+/// Durably record a mission-scoped GuardPort revocation in every matching tenant's
+/// SQLite audit store (direct match + any human tenant slug aliases bound to the
+/// AIFM tenant UUID) when AIFM cancels/revokes a mission, so every late
 /// `/v1/evaluate` fails closed even across gateway restarts.
 pub(super) async fn record_durable_mission_revocation(
     state: &GatewayState,
@@ -3925,78 +4122,118 @@ pub(super) async fn record_durable_mission_revocation(
     actor_id: String,
     reason: String,
 ) {
-    let Some((tenant_index, tenant)) = state
-        .tenants
-        .iter()
-        .enumerate()
-        .find(|(_, t)| t.tenant_id == tenant_id)
-    else {
-        return;
-    };
-    let Ok(store) = tenant.store.sqlite().cloned() else {
-        return;
-    };
-    let req = GuardRevocationRequestV1 {
-        schema_version: CONTRACT_V1.to_owned(),
-        request_id: format!("aifm-ks-req-{revocation_id}"),
-        revocation_id,
-        subject_kind: "mission".to_owned(),
-        subject_key: format!("mission:{mission_id}"),
-        scope: "global".to_owned(),
-        project_id: None,
-        reason: sanitize_response_text(&reason, &state.redactor),
-        revision: 1,
-        actor_id: sanitize_response_text(&actor_id, &state.redactor),
-    };
-    let semantic = json!({
-        "revocation_id": req.revocation_id,
-        "subject_kind": req.subject_kind,
-        "subject_key": req.subject_key,
-        "scope": req.scope,
-        "project_id": req.project_id,
-        "reason": req.reason,
-        "revision": req.revision,
-        "actor_id": req.actor_id,
-    });
-    let Ok(request_hash) =
-        jcs::domain_jcs_sha256_prefixed(DOMAIN_CANONICAL_REVOCATION_V1, &semantic)
-    else {
-        return;
-    };
-    let revoked_at_ms = now_unix_ms();
-    let debt = PendingRevocationDebt {
-        tenant_index,
-        tenant_id: tenant_id.to_owned(),
-        req: req.clone(),
-        request_hash: request_hash.clone(),
-        revoked_at_ms,
-    };
-    let owned = state.owned_human.clone();
-    let write_res = tokio::task::spawn_blocking(move || {
-        if let Some(owned) = &owned {
-            let _usage = owned
-                .admit()
-                .map_err(|_| anyhow::anyhow!("owned gateway admission unavailable"))?;
-            owned.with_guard_store_access(tenant_index, &store, |access| {
-                store.guard_v1_record_revocation(Some(access), &req, &request_hash, revoked_at_ms)
-            })
-        } else {
-            store.guard_v1_record_revocation(None, &req, &request_hash, revoked_at_ms)
+    let mut candidate_tenant_ids = vec![tenant_id.to_owned()];
+    if let Some(aifm) = state.aifm.as_ref()
+        && let Ok(tenant_uuid) = uuid::Uuid::parse_str(tenant_id)
+    {
+        for slug in aifm.human_tenant_ids_for_uuid(tenant_uuid) {
+            if !candidate_tenant_ids.contains(&slug) {
+                candidate_tenant_ids.push(slug);
+            }
         }
-    })
-    .await;
-    match write_res {
-        Ok(Ok(_)) => {}
-        Ok(Err(_)) | Err(_) => {
-            crate::observability::gateway_warn_with(
-                &format!(
-                    "failed to durably mirror AIFM mission revocation to GuardPort SQLite for tenant={} mission_id={}; queued for catch-up",
-                    tenant_id, mission_id
-                ),
-                Some(tenant_id),
-                None,
-            );
-            state.guard_v1.enqueue_revocation_debt(debt);
+    }
+    let mut matched_tenants = Vec::new();
+    for cand in &candidate_tenant_ids {
+        if let Some((idx, tenant)) = state
+            .tenants
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.tenant_id == *cand)
+            && !matched_tenants.iter().any(|(i, _)| *i == idx)
+        {
+            matched_tenants.push((idx, tenant.clone()));
+        }
+    }
+    if matched_tenants.is_empty() {
+        return;
+    }
+
+    let sanitized_reason = sanitize_response_text(&reason, &state.redactor);
+    let sanitized_actor = sanitize_response_text(&actor_id, &state.redactor);
+    let revoked_at_ms = now_unix_ms();
+
+    for (tenant_index, tenant) in matched_tenants {
+        if tenant.tenant_id != tenant_id {
+            state.kill_switch().activate(KillSwitchRecord {
+                revocation_id: revocation_id.clone(),
+                scope: KillSwitchScope::Mission {
+                    tenant_id: tenant.tenant_id.clone(),
+                    mission_id,
+                },
+                reason: sanitized_reason.clone(),
+                actor_id: sanitized_actor.clone(),
+                revoked_at_ms,
+            });
+        }
+        let Ok(store) = tenant.store.sqlite().cloned() else {
+            continue;
+        };
+        let req = GuardRevocationRequestV1 {
+            schema_version: CONTRACT_V1.to_owned(),
+            request_id: format!("aifm-ks-req-{revocation_id}"),
+            revocation_id: revocation_id.clone(),
+            subject_kind: "mission".to_owned(),
+            subject_key: format!("mission:{mission_id}"),
+            scope: "global".to_owned(),
+            project_id: None,
+            reason: sanitized_reason.clone(),
+            revision: 1,
+            actor_id: sanitized_actor.clone(),
+        };
+        let semantic = json!({
+            "revocation_id": req.revocation_id,
+            "subject_kind": req.subject_kind,
+            "subject_key": req.subject_key,
+            "scope": req.scope,
+            "project_id": req.project_id,
+            "reason": req.reason,
+            "revision": req.revision,
+            "actor_id": req.actor_id,
+        });
+        let Ok(request_hash) =
+            jcs::domain_jcs_sha256_prefixed(DOMAIN_CANONICAL_REVOCATION_V1, &semantic)
+        else {
+            continue;
+        };
+        let debt = PendingRevocationDebt {
+            tenant_index,
+            tenant_id: tenant.tenant_id.clone(),
+            req: req.clone(),
+            request_hash: request_hash.clone(),
+            revoked_at_ms,
+        };
+        let owned = state.owned_human.clone();
+        let write_res = tokio::task::spawn_blocking(move || {
+            if let Some(owned) = &owned {
+                let _usage = owned
+                    .admit()
+                    .map_err(|_| anyhow::anyhow!("owned gateway admission unavailable"))?;
+                owned.with_guard_store_access(tenant_index, &store, |access| {
+                    store.guard_v1_record_revocation(
+                        Some(access),
+                        &req,
+                        &request_hash,
+                        revoked_at_ms,
+                    )
+                })
+            } else {
+                store.guard_v1_record_revocation(None, &req, &request_hash, revoked_at_ms)
+            }
+        })
+        .await;
+        match write_res {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => {
+                crate::observability::gateway_warn_with(
+                    &format!(
+                        "failed to durably mirror AIFM mission revocation to GuardPort SQLite for tenant={} mission_id={}; queued for catch-up",
+                        tenant.tenant_id, mission_id
+                    ),
+                    Some(&tenant.tenant_id),
+                    None,
+                );
+                state.guard_v1.enqueue_revocation_debt(debt);
+            }
         }
     }
 }
@@ -4119,7 +4356,7 @@ async fn policy_summary(State(state): State<GatewayState>, ctx: GuardCallContext
     );
 
     let mut resp = GuardPolicySummaryResponseV1 {
-        schema_version: CONTRACT_V1.to_owned(),
+        schema_version: ctx.contract.as_str().to_owned(),
         policy_version: rules.policy_revision.to_string(),
         policy_revision: rules.policy_revision,
         policy_digest,
@@ -4244,7 +4481,7 @@ async fn get_audit_reference(
                 "committed"
             };
             GuardAuditReferenceResponseV1 {
-                schema_version: CONTRACT_V1.to_owned(),
+                schema_version: ctx.contract.as_str().to_owned(),
                 audit_id: format!("audit:{}:seq:{}", ctx.tenant.tenant_id, ev.audit_seq),
                 kind: "evaluate".to_owned(),
                 status: status.to_owned(),
@@ -4263,7 +4500,7 @@ async fn get_audit_reference(
             }
         }
         GuardAuditLookup::Revocation(rev) => GuardAuditReferenceResponseV1 {
-            schema_version: CONTRACT_V1.to_owned(),
+            schema_version: ctx.contract.as_str().to_owned(),
             audit_id: format!("audit:{}:seq:{}", ctx.tenant.tenant_id, rev.audit_seq),
             kind: "revocation".to_owned(),
             status: "committed".to_owned(),

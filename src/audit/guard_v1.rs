@@ -1825,4 +1825,185 @@ impl Store {
             audit_hash: stored.hash,
         })
     }
+
+    /// AUD-P5-AIGUARD-016: Record a durable, hash-chained operator decision keeping
+    /// a pending (`review`) egress attempt denied without altering any active policy.
+    /// Enforces `Administration + ApproveEgress`, idempotency by `operation_id`, and
+    /// M54 data-workspace scoping.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn egress_record_attempt_keep_denied(
+        &self,
+        access: Option<&HumanSourceAccess<'_>>,
+        scope: &crate::identity::AuthorizedScopeV1,
+        workspace_allowed: impl Fn(Option<&str>, Option<&str>) -> bool,
+        attempt_id: &str,
+        operation_id: &str,
+        reason: Option<&str>,
+        actor_display_name: &str,
+        before_commit: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<StoredEgressKeepDeniedDecision> {
+        use crate::identity::{ContextModeV1, HumanCapabilityV1, IdentityFailureV1};
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("audit lock poisoned"))?;
+        let tx = self.begin_guard_tx(&mut db, access)?;
+        let current =
+            crate::audit::identity::revalidate_scope_checked(&tx, scope, &self.tenant_id)?;
+        if current.mode() != ContextModeV1::Administration
+            || !current.has_capability(HumanCapabilityV1::ApproveEgress)
+        {
+            tx.rollback()?;
+            return Err(IdentityFailureV1::PermissionDenied.into());
+        }
+        let actor_principal = current.principal();
+        // Idempotent replay by operation_id.
+        if let Some((audit_seq, audit_hash, payload)) = tx
+            .query_row(
+                "SELECT seq,hash,payload FROM events
+                 WHERE kind=?1
+                   AND json_extract(payload,'$.data.operation_id')=?2
+                 ORDER BY seq ASC LIMIT 1",
+                params![EGRESS_REVIEW_KEPT_DENIED_KIND, operation_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        {
+            let event: Event = serde_json::from_str(&payload)?;
+            let existing: EgressKeepDeniedRecord = serde_json::from_value(event.data)?;
+            if existing.attempt_id == attempt_id && existing.actor_principal == *actor_principal {
+                tx.rollback()?;
+                return Ok(StoredEgressKeepDeniedDecision {
+                    record: existing,
+                    audit_event_id: event.id,
+                    audit_seq,
+                    audit_hash,
+                });
+            }
+            tx.rollback()?;
+            return Err(IdentityFailureV1::Conflict.into());
+        }
+        // Locate target egress decision event by event id or decision_id.
+        let target_payload: Option<String> = tx
+            .query_row(
+                "SELECT payload FROM events
+                 WHERE kind=?1
+                   AND (json_extract(payload,'$.id')=?2
+                        OR json_extract(payload,'$.data.decision.decision_id')=?2)
+                 ORDER BY seq DESC LIMIT 1",
+                params![crate::audit::egress_decisions::DECISION_KIND, attempt_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(target_payload) = target_payload else {
+            tx.rollback()?;
+            return Err(IdentityFailureV1::NotFound.into());
+        };
+        let target_event: Event = serde_json::from_str(&target_payload)?;
+        let (dws_id, dws_slug) = (
+            target_event
+                .data
+                .get("data_workspace_id")
+                .or_else(|| {
+                    target_event
+                        .data
+                        .pointer("/request/binding/data_workspace_id")
+                })
+                .or_else(|| target_event.data.pointer("/binding/data_workspace_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            target_event
+                .data
+                .get("data_workspace_slug")
+                .or_else(|| {
+                    target_event
+                        .data
+                        .pointer("/request/binding/data_workspace_slug")
+                })
+                .or_else(|| target_event.data.pointer("/binding/data_workspace_slug"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        );
+        if !workspace_allowed(dws_id.as_deref(), dws_slug.as_deref()) {
+            tx.rollback()?;
+            return Err(IdentityFailureV1::NotFound.into());
+        }
+        let target_attempt_id = target_event.id.clone();
+        // If already kept-denied previously, return Conflict so double-dismissals are explicit.
+        let already_dismissed: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM events
+                WHERE kind=?1
+                  AND json_extract(payload,'$.data.attempt_id')=?2
+            )",
+            params![EGRESS_REVIEW_KEPT_DENIED_KIND, &target_attempt_id],
+            |row| row.get(0),
+        )?;
+        if already_dismissed {
+            tx.rollback()?;
+            return Err(IdentityFailureV1::Conflict.into());
+        }
+        let decided_at = chrono::Utc::now().to_rfc3339();
+        let record = EgressKeepDeniedRecord {
+            operation_id: operation_id.to_owned(),
+            attempt_id: target_attempt_id.clone(),
+            decision: "keep_denied".to_owned(),
+            reason: reason.map(str::to_owned),
+            actor_principal: actor_principal.clone(),
+            actor_display_name: actor_display_name.to_owned(),
+            decided_at,
+            data_workspace_id: dws_id,
+            data_workspace_slug: dws_slug,
+        };
+        let mut event = Event::new(EGRESS_REVIEW_KEPT_DENIED_KIND);
+        event.source = "ai-guard-gateway".into();
+        event.provenance = "observed".into();
+        event.coverage = "native".into();
+        event.session_id = target_event.session_id.clone();
+        event.correlation_id = Some(event_correlation(&target_attempt_id));
+        event.data = serde_json::to_value(&record)?;
+        let audit_event_id = event.id.to_string();
+        let (event, payload) = prepare_guard_event(&self.redactor, event)?;
+        let stored = self.append_in_transaction(&tx, event, payload)?;
+        self.commit_checked_guarded(tx, |_| before_commit())?;
+        Ok(StoredEgressKeepDeniedDecision {
+            record,
+            audit_event_id,
+            audit_seq: stored.seq,
+            audit_hash: stored.hash,
+        })
+    }
+}
+
+pub(crate) const EGRESS_REVIEW_KEPT_DENIED_KIND: &str = "egress.review.kept_denied";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct EgressKeepDeniedRecord {
+    pub operation_id: String,
+    pub attempt_id: String,
+    pub decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub actor_principal: crate::identity::PrincipalRefV1,
+    pub actor_display_name: String,
+    pub decided_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_workspace_slug: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoredEgressKeepDeniedDecision {
+    pub record: EgressKeepDeniedRecord,
+    pub audit_event_id: String,
+    #[allow(dead_code)]
+    pub audit_seq: i64,
+    pub audit_hash: String,
 }

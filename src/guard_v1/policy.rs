@@ -7,7 +7,7 @@
 //! model locality enforcement, and deterministic JCS policy digests.
 
 use crate::guard_v1::{
-    DOMAIN_POLICY_DIGEST_V1, MIN_HMAC_KEY_BYTES, jcs,
+    ContractVersion, DOMAIN_POLICY_DIGEST_V1, MIN_HMAC_KEY_BYTES, jcs,
     wire::{
         ApprovalResolutionV1_1, GuardEvaluateRequestV1, GuardEvaluateRequestV1_1, ReasonEntryV1_1,
         WireGuardDecision, WireValidationError, check_no_sensitive_text, is_valid_action_kind,
@@ -257,8 +257,34 @@ impl Drop for GuardV1HmacKeyEntry {
     }
 }
 
+/// Role bound to an explicit per-peer GuardPort machine credential (`INT-016` / DAM peer support).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardV1PeerRole {
+    Runner,
+    Viewer,
+}
+
+/// Per-peer GuardPort machine credential binding a distinct Bearer token to an optional
+/// peer-specific mTLS identity allowlist and required contract version (fail-closed anti-downgrade).
+#[derive(Clone)]
+pub struct GuardV1PeerCredentialConfig {
+    pub peer_id: String,
+    pub role: GuardV1PeerRole,
+    pub token: String,
+    pub mtls_allowed_identities: Vec<String>,
+    pub required_contract_version: Option<ContractVersion>,
+}
+
+impl Drop for GuardV1PeerCredentialConfig {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.token.zeroize();
+    }
+}
+
 /// Per-tenant GuardPort v1 runtime configuration (HMAC key + rotation keys, optional machine tokens,
-/// mTLS binding, local human approval authority, policy rules).
+/// mTLS binding, per-peer machine credentials, local human approval authority, policy rules).
 #[derive(Clone)]
 pub struct GuardV1TenantConfig {
     pub hmac_key: Option<Vec<u8>>,
@@ -280,6 +306,9 @@ pub struct GuardV1TenantConfig {
     /// Allowed client certificate identities when mTLS is active:
     /// exact DNS SAN, URI SAN, Subject CN, or `sha256:<64hex>` leaf cert digest.
     pub mtls_allowed_identities: Vec<String>,
+    /// Optional additional per-peer credentials (e.g. `ovpt-dam` GuardPort v1.1 client) with
+    /// isolated Bearer token, per-peer mTLS allowlist, and fail-closed minimum contract version.
+    pub peer_credentials: Vec<GuardV1PeerCredentialConfig>,
     pub rules: GuardV1PolicyRules,
 }
 
@@ -294,6 +323,7 @@ impl Default for GuardV1TenantConfig {
             runner_token: None,
             viewer_token: None,
             mtls_allowed_identities: Vec::new(),
+            peer_credentials: Vec::new(),
             rules: GuardV1PolicyRules::default(),
         }
     }
@@ -378,6 +408,48 @@ impl GuardV1TenantConfig {
                 !id.trim().is_empty() && !id.chars().any(char::is_control),
                 "invalid mTLS identity binding"
             );
+        }
+        ensure!(
+            self.peer_credentials.len() <= 64,
+            "GuardPort v1 supports at most 64 peer_credentials per tenant"
+        );
+        let mut seen_peer_ids = BTreeSet::new();
+        let mut seen_tokens: Vec<&str> = [&self.runner_token, &self.viewer_token]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        for peer in &self.peer_credentials {
+            ensure!(
+                !peer.peer_id.is_empty()
+                    && peer.peer_id.len() <= 128
+                    && peer.peer_id.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')
+                    }),
+                "invalid GuardPort v1 peer_id"
+            );
+            ensure!(
+                seen_peer_ids.insert(peer.peer_id.as_str()),
+                "duplicate GuardPort v1 peer_id `{}`",
+                peer.peer_id
+            );
+            ensure!(
+                !peer.token.is_empty()
+                    && peer.token.len() <= 4096
+                    && !peer.token.chars().any(char::is_whitespace),
+                "invalid GuardPort v1 peer machine token"
+            );
+            ensure!(
+                !seen_tokens.contains(&peer.token.as_str()),
+                "GuardPort v1 peer token must be distinct from all other tokens in tenant"
+            );
+            seen_tokens.push(peer.token.as_str());
+            for id in &peer.mtls_allowed_identities {
+                ensure!(
+                    !id.trim().is_empty() && !id.chars().any(char::is_control),
+                    "invalid peer mTLS identity binding"
+                );
+            }
         }
         self.rules.validate()
     }
@@ -539,6 +611,9 @@ impl GuardV1Config {
             if let Some(t) = &cfg.viewer_token {
                 secrets.push(t.clone());
             }
+            for peer in &cfg.peer_credentials {
+                secrets.push(peer.token.clone());
+            }
         };
         push_tenant(&self.default_tenant);
         for cfg in self.tenants.values() {
@@ -588,6 +663,18 @@ struct GuardV1PreviousHmacKeyFile {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct GuardV1PeerCredentialFile {
+    peer_id: String,
+    role: GuardV1PeerRole,
+    token_file: std::path::PathBuf,
+    #[serde(default)]
+    mtls_allowed_identities: Vec<String>,
+    #[serde(default)]
+    required_contract_version: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GuardV1TenantConfigFile {
     #[serde(default)]
     hmac_key_file: Option<std::path::PathBuf>,
@@ -606,6 +693,8 @@ struct GuardV1TenantConfigFile {
     #[serde(default)]
     mtls_allowed_identities: Vec<String>,
     #[serde(default)]
+    peer_credentials: Vec<GuardV1PeerCredentialFile>,
+    #[serde(default)]
     rules: GuardV1PolicyRules,
 }
 
@@ -620,6 +709,7 @@ impl Default for GuardV1TenantConfigFile {
             runner_token_file: None,
             viewer_token_file: None,
             mtls_allowed_identities: Vec::new(),
+            peer_credentials: Vec::new(),
             rules: GuardV1PolicyRules::default(),
         }
     }
@@ -687,11 +777,32 @@ impl GuardV1TenantConfigFile {
             .as_deref()
             .map(Self::read_token_file)
             .transpose()?;
+        let mut peer_credentials = Vec::with_capacity(self.peer_credentials.len());
+        for entry in self.peer_credentials {
+            let token = Self::read_token_file(&entry.token_file)?;
+            let required_contract_version = match entry.required_contract_version {
+                Some(raw) => Some(ContractVersion::parse(&raw).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "GuardPort v1 peer `{}` has unsupported required_contract_version `{raw}`",
+                        entry.peer_id
+                    )
+                })?),
+                None => None,
+            };
+            peer_credentials.push(GuardV1PeerCredentialConfig {
+                peer_id: entry.peer_id,
+                role: entry.role,
+                token,
+                mtls_allowed_identities: entry.mtls_allowed_identities,
+                required_contract_version,
+            });
+        }
         // AUD-X-011: in hardened GuardPort tenant configs (carrying machine tokens or mTLS
         // identities), silently omitting `hmac_key_file` is refused fail-closed unless the
         // operator explicitly sets `allow_unsigned_responses: true`.
         let is_hardened_tenant = runner_token.is_some()
             || viewer_token.is_some()
+            || !peer_credentials.is_empty()
             || !self.mtls_allowed_identities.is_empty();
         ensure!(
             !is_hardened_tenant || hmac_key.is_some() || self.allow_unsigned_responses,
@@ -706,6 +817,7 @@ impl GuardV1TenantConfigFile {
             runner_token,
             viewer_token,
             mtls_allowed_identities: self.mtls_allowed_identities,
+            peer_credentials,
             rules: self.rules,
         };
         cfg.validate()?;
@@ -791,11 +903,10 @@ fn parse_optional_data_workspace_id_str(
     let Some(s) = raw else {
         return Ok(None);
     };
-    let trimmed = s.trim();
-    let parsed = uuid::Uuid::parse_str(trimmed).map_err(|_| {
+    let parsed = uuid::Uuid::parse_str(s).map_err(|_| {
         WireValidationError::InvalidRequest("invalid data_workspace_id: must be canonical UUID")
     })?;
-    if parsed.is_nil() || parsed.to_string() != trimmed {
+    if parsed.is_nil() || parsed.to_string() != s {
         return Err(WireValidationError::InvalidRequest(
             "invalid data_workspace_id: must be canonical non-nil UUID",
         ));
@@ -809,13 +920,12 @@ fn parse_optional_data_workspace_slug_str(
     let Some(s) = raw else {
         return Ok(None);
     };
-    let trimmed = s.trim();
-    if !crate::aifm::valid_data_workspace_slug(trimmed) {
+    if !crate::aifm::valid_data_workspace_slug(s) {
         return Err(WireValidationError::InvalidRequest(
             "invalid data_workspace_slug: must match [a-z0-9][a-z0-9-]{0,62}",
         ));
     }
-    Ok(Some(trimmed.to_owned()))
+    Ok(Some(s.to_owned()))
 }
 
 fn resolve_data_workspace_scope(
@@ -2042,16 +2152,29 @@ fn checked_network_hosts(
 /// `2000::/3` public-candidate allowlist unless explicitly listed in `allowed_egress_hosts`.
 pub fn is_ssrf_sensitive_host(host: &str) -> bool {
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if lower == "localhost"
+    if lower.is_empty()
+        || lower == "localhost"
         || lower.ends_with(".localhost")
         || lower == "metadata.google.internal"
         || lower == "metadata.goog"
         || lower == "instance-data"
+        || lower.ends_with(".svc.cluster.local")
+        || lower.ends_with(".cluster.local")
+        || lower.ends_with(".svc")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".local")
+        || lower.ends_with(".home.arpa")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".corp")
+        || lower.ends_with(".localdomain")
     {
         return true;
     }
     if let Ok(ip) = lower.parse::<IpAddr>() {
         return !crate::egress::policy::public_candidate(ip);
+    }
+    if !lower.contains('.') {
+        return true;
     }
     false
 }

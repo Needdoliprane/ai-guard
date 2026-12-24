@@ -110,7 +110,7 @@ export function LoginView({
   const ssoEnabled = ssoState.kind === "enabled";
 
   return (
-    <div className="min-h-dvh flex flex-col bg-[var(--bg)] text-[var(--ink)]">
+    <div className="min-h-dvh flex flex-col overflow-x-hidden bg-[var(--bg)] text-[var(--ink)]">
       <header className="sticky top-0 z-20 border-b border-[var(--border)] bg-[var(--bg)]/90 backdrop-blur-md">
         <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-4 sm:px-6">
           <BrandMark />
@@ -132,10 +132,10 @@ export function LoginView({
         </div>
       </header>
 
-      <main className="flex-1 flex items-center justify-center px-4 py-10 sm:px-6">
-        <div className="mx-auto grid w-full max-w-5xl grid-cols-1 items-center gap-10 lg:grid-cols-12">
+      <main className="flex-1 flex items-center justify-center overflow-hidden px-4 py-10 sm:px-6">
+        <div className="mx-auto grid w-full max-w-5xl max-w-full grid-cols-1 items-center gap-10 lg:grid-cols-12">
           {/* Left Hero */}
-          <div className="lg:col-span-6 space-y-6">
+          <div className="lg:col-span-6 space-y-6 overflow-hidden max-w-full">
             <div className="inline-flex items-center gap-2 rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1 text-xs font-medium text-[var(--ink-secondary)] shadow-[var(--shadow-xs)]">
               <span className="h-2 w-2 rounded-full bg-[var(--emerald-solid)]" aria-hidden="true" />
               <span>{t("zeroTrustBadge")}</span>

@@ -41,11 +41,14 @@ import {
   type PendingApprovalPage,
 } from "./guard-telemetry-model.ts";
 import {
+  egressKeepDeniedBody,
+  egressKeepDeniedUrl,
   egressSimulateBody,
   humanEgressUrls,
   parseEgressAttempts,
   parseEgressCoverage,
   parseEgressGrants,
+  parseEgressKeepDeniedReceipt,
   parseEgressSimulateResult,
   parseEgressSummary,
   type EgressAttemptsPageV1,
@@ -53,6 +56,7 @@ import {
   type EgressCoverageV1,
   type EgressGrantsPageV1,
   type EgressGrantsQueryV1,
+  type EgressKeepDeniedReceiptV1,
   type EgressSimulateRequestV1,
   type EgressSimulateResultV1,
   type EgressSummaryV1,
@@ -100,10 +104,12 @@ import {
   parsePersistentWorkspaceDeleteResponse,
   parsePersistentWorkspaceList,
   parsePersistentWorkspaceRecord,
+  parsePersistentWorkspaceUiTicketResponse,
   persistentWorkspaceUrls,
   type DataWorkspaceKillSwitchResponseV1,
   type PersistentWorkspaceDeleteResponseV1,
   type PersistentWorkspaceRecordV1,
+  type PersistentWorkspaceUiTicketResponseV1,
 } from "./persistent-workspaces-model.ts";
 
 export class HumanSuperseded extends Error { constructor() { super("Lecture abandonnée après changement de contexte."); } }
@@ -121,7 +127,7 @@ interface Handlers {
   onReadBudgetExhausted?: (error: HumanApiError) => void;
 }
 const codes = new Set(["authentication_required", "credential_invalid", "credential_expired", "identity_revoked", "context_required",
-  "context_invalid", "context_expired", "context_revoked", "permission_denied", "not_found", "invalid_request", "invalid_cursor",
+  "context_invalid", "context_expired", "context_revoked", "permission_denied", "not_found", "invalid_request", "invalid_target", "invalid_cursor",
   "capacity_exhausted", "stream_admission_unavailable", "audit_read_budget_exhausted", "identity_unavailable", "audit_unavailable", "conflict", "archived_selection",
   "conversation_unavailable", "conversation_incompatible",
   "secret_rejected", "request_timeout", "payload_too_large",
@@ -365,6 +371,7 @@ export class HumanApiClient {
       })()) &&
       !(body === undefined && /^\/api\/v1\/human\/egress\/policies$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/egress\/(?:attempts|grants)(?:\?[^#]*)?$/.test(path)) &&
+      !(body !== undefined && /^\/api\/v1\/human\/egress\/attempts\/[^/#?]+\/keep-denied$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/egress\/(?:coverage|summary)$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/egress\/simulate$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/egress\/policies\/(?:inspect|replace|revoke)$/.test(path)) &&
@@ -373,7 +380,7 @@ export class HumanApiClient {
       !(body === undefined && /^\/api\/v1\/human\/ephemeral-sandboxes(?:\?data_workspace_id=[0-9a-f-]{36})?$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/ephemeral-sandboxes\/[0-9a-f-]{36}\/kill$/.test(path)) &&
       !(body === undefined && /^\/api\/v1\/human\/persistent-workspaces(?:\?data_workspace_id=[0-9a-f-]{36})?$/.test(path)) &&
-      !(body !== undefined && /^\/api\/v1\/human\/persistent-workspaces\/[0-9a-f-]{36}\/(?:pause|kill)$/.test(path)) &&
+      !(body !== undefined && /^\/api\/v1\/human\/persistent-workspaces\/[0-9a-f-]{36}\/(?:pause|kill|ui-ticket)$/.test(path)) &&
       !(body !== undefined && /^\/api\/v1\/human\/data-workspaces\/[0-9a-f-]{36}\/kill-switch$/.test(path)) &&
       !/^\/api\/v1\/human\/persistent-sessions$/.test(path) &&
       !(body === undefined && /^\/api\/v1\/human\/persistent-sessions\/pages(?:\?[^#]*)?$/.test(path)) &&
@@ -508,7 +515,11 @@ export class HumanApiClient {
               : undefined;
         if (isRetryableRead && retryDelayMs !== undefined) {
           attempt += 1;
-          await this.#sleepAbortable(retryDelayMs, queueSignal, snapshot);
+          const retryAfterHdr = response.headers.get("retry-after");
+          const retryAfterSec = retryAfterHdr && /^\d+$/.test(retryAfterHdr.trim()) ? Number(retryAfterHdr.trim()) : 0;
+          const effectiveDelayMs =
+            retryAfterSec > 0 ? Math.min(5000, Math.max(retryDelayMs, retryAfterSec * 1000)) : retryDelayMs;
+          await this.#sleepAbortable(effectiveDelayMs, queueSignal, snapshot);
           continue;
         }
         this.#reject(parsedError);
@@ -1127,6 +1138,42 @@ export class HumanApiClient {
     const receipt = this.#finishRead(parseDataWorkspaceKillSwitchResponse(body.value), snapshot, signal);
     if (receipt.data_workspace_id !== dataWorkspaceId) throw new HumanContractError();
     return receipt;
+  }
+  /** AUD-P5-AIGUARD-015: Issue a short-lived single-use UI Proxy ticket before opening workspace UI. */
+  async issuePersistentWorkspaceUiTicket(
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<PersistentWorkspaceUiTicketResponseV1> {
+    const snapshot = this.#snapshot(true);
+    const response = await this.#request(
+      persistentWorkspaceUrls.action(workspaceId, "ui-ticket"),
+      snapshot,
+      signal,
+      false,
+      "{}",
+    );
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    const receipt = this.#finishRead(parsePersistentWorkspaceUiTicketResponse(body.value), snapshot, signal);
+    if (receipt.workspace_id !== workspaceId) throw new HumanContractError();
+    return receipt;
+  }
+  /** AUD-P5-AIGUARD-016: Record a durable audited decision keeping a pending egress attempt denied. */
+  async keepEgressAttemptDenied(
+    attemptId: string,
+    operationId: string,
+    reason?: string,
+    signal?: AbortSignal,
+  ): Promise<EgressKeepDeniedReceiptV1> {
+    const snapshot = this.#snapshot(true);
+    const response = await this.#request(
+      egressKeepDeniedUrl(attemptId),
+      snapshot,
+      signal,
+      false,
+      egressKeepDeniedBody(operationId, reason),
+    );
+    const body = await this.#json(response, snapshot, ADMIN_PAGE_BYTES);
+    return this.#finishRead(parseEgressKeepDeniedReceipt(body.value), snapshot, signal);
   }
   /** List Mode 2 ephemeral sandboxes & real-time isolation proofs for the authenticated tenant. */
   async listEphemeralSandboxes(signal?: AbortSignal): Promise<EphemeralSandboxListResponseV1> {

@@ -24,7 +24,7 @@
     "checked_at_ms"
   ],
   "properties": {
-    "schema_version": { "const": "unleash.guard.v1" },
+    "schema_version": { "enum": ["unleash.guard.v1", "unleash.guard.v1.1"] },
     "protocol_version": { "const": "unleash.guard_port.v1" },
     "contract_versions": {
       "type": "array",

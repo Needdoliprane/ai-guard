@@ -164,7 +164,7 @@ async fn dashboard_reports_read_capacity_and_can_reload_after_recovery() {
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let dashboard =
         dashboard_router(&upstream, viewer.into(), directory.path().to_owned()).unwrap();
-    let slots: Vec<_> = (0..4)
+    let slots: Vec<_> = (0..store_io::TENANT_READ_CONCURRENCY)
         .map(|_| {
             state.tenants[0]
                 .io
@@ -282,7 +282,7 @@ async fn saturated_neighbor_keeps_local_identity_partial_and_preserves_its_conte
         .unwrap()
         .to_owned();
 
-    let source_slots: Vec<_> = (0..4)
+    let source_slots: Vec<_> = (0..store_io::TENANT_READ_CONCURRENCY)
         .map(|_| {
             state.tenants[1]
                 .io
@@ -298,7 +298,7 @@ async fn saturated_neighbor_keeps_local_identity_partial_and_preserves_its_conte
     );
     drop(source_slots);
 
-    let neighbor_slots: Vec<_> = (0..4)
+    let neighbor_slots: Vec<_> = (0..store_io::TENANT_READ_CONCURRENCY)
         .map(|_| {
             state.tenants[0]
                 .io

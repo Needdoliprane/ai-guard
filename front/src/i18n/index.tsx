@@ -800,19 +800,55 @@ interface I18nContextValue {
 
 const I18nContext = createContext<I18nContextValue | null>(null);
 
+function readUrlLocale(fallback: Locale): Locale {
+  if (typeof window === "undefined") return fallback;
+  try {
+    const hash = window.location?.hash ?? "";
+    const match = /(?:^#|&)lang=(fr|en)(?:&|$)/.exec(hash);
+    if (match?.[1] === "fr" || match?.[1] === "en") return match[1];
+  } catch {
+    // Ignore restricted location environments
+  }
+  return fallback;
+}
+
+function writeUrlLocale(next: Locale) {
+  if (typeof window === "undefined" || !window.history?.replaceState) return;
+  try {
+    const raw = (window.location?.hash ?? "").replace(/^#/, "");
+    const parts = raw ? raw.split("&").filter((p) => p && !p.startsWith("lang=")) : [];
+    if (next === "en" || parts.length > 0) {
+      parts.push(`lang=${next}`);
+    }
+    const nextHash = parts.length > 0 ? `#${parts.join("&")}` : "";
+    if (nextHash !== (window.location?.hash ?? "")) {
+      window.history.replaceState(window.history.state, "", `${window.location.pathname}${window.location.search}${nextHash}`);
+    }
+  } catch {
+    // Ignore history restrictions in sandboxed environments
+  }
+}
+
 export function I18nProvider({ children, initialLocale = "fr" }: { children: ReactNode; initialLocale?: Locale }) {
-  const [locale, setLocaleState] = useState<Locale>(initialLocale);
+  const [locale, setLocaleState] = useState<Locale>(readUrlLocale(initialLocale));
 
   useEffect(() => {
-    document.documentElement.lang = locale;
+    if (typeof document !== "undefined" && document.documentElement) {
+      document.documentElement.lang = locale;
+    }
   }, [locale]);
 
   const setLocale = useCallback((next: Locale) => {
     setLocaleState(next);
+    writeUrlLocale(next);
   }, []);
 
   const toggleLocale = useCallback(() => {
-    setLocaleState((prev) => (prev === "fr" ? "en" : "fr"));
+    setLocaleState((prev) => {
+      const next: Locale = prev === "fr" ? "en" : "fr";
+      writeUrlLocale(next);
+      return next;
+    });
   }, []);
 
   const t = useCallback(

@@ -847,6 +847,82 @@ impl OwnedHumanGateway {
         }
     }
 
+    /// AUD-P5-AIGUARD-008: Read administrative configuration facts on either SQLite or MySQL.
+    pub(super) fn configuration_facts_tenant(
+        &self,
+        index: usize,
+        store: &TenantStore,
+        scope: &AuthorizedScopeV1,
+        redactor: &Redactor,
+    ) -> ApiResult<crate::audit::HumanConfigurationStoreFactsV1> {
+        match store {
+            TenantStore::Sqlite(store) => self.configuration_facts(index, store, scope, redactor),
+            #[cfg(feature = "mysql-storage")]
+            TenantStore::Mysql(mysql) => self.mysql_read(index, |expected| {
+                mysql.owned_human_configuration_facts(expected, scope, redactor)
+            }),
+        }
+    }
+
+    /// AUD-P5-AIGUARD-008: Read verified audit integrity on either SQLite or MySQL.
+    pub(super) fn audit_integrity_tenant(
+        &self,
+        index: usize,
+        store: &TenantStore,
+        scope: &AuthorizedScopeV1,
+        redactor: &Redactor,
+    ) -> ApiResult<OwnedAuditIntegrity> {
+        match store {
+            TenantStore::Sqlite(store) => self.audit_integrity(index, store, scope, redactor),
+            #[cfg(feature = "mysql-storage")]
+            TenantStore::Mysql(mysql) => self.mysql_read(index, |expected| {
+                mysql.owned_human_integrity(expected, scope, redactor)
+            }),
+        }
+    }
+
+    /// AUD-P5-AIGUARD-008: Read tenant worker quota on either SQLite or MySQL.
+    pub(super) fn quota_tenant(
+        &self,
+        index: usize,
+        store: &TenantStore,
+        scope: &AuthorizedScopeV1,
+        frame: &HumanUsageFrameV1,
+        policy: &QuotaPolicyV1,
+        redactor: &Redactor,
+    ) -> ApiResult<HumanQuotaV1> {
+        match store {
+            TenantStore::Sqlite(store) => self.quota(index, store, scope, frame, policy, redactor),
+            #[cfg(feature = "mysql-storage")]
+            TenantStore::Mysql(mysql) => self.mysql_read(index, |expected| {
+                mysql.owned_human_quota(expected, scope, frame, policy, redactor)
+            }),
+        }
+    }
+
+    /// AUD-P5-AIGUARD-008: Read per-context 360° summary on either SQLite or MySQL.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn summary_tenant(
+        &self,
+        index: usize,
+        store: &TenantStore,
+        scope: &AuthorizedScopeV1,
+        frame: &crate::audit::HumanSummaryFrameV1,
+        window: SummaryWindowV1,
+        quota: &crate::control::QuotaPolicyV1,
+        redactor: &Redactor,
+    ) -> ApiResult<HumanSummaryV1> {
+        match store {
+            TenantStore::Sqlite(store) => {
+                self.summary(index, store, scope, frame, window, quota, redactor)
+            }
+            #[cfg(feature = "mysql-storage")]
+            TenantStore::Mysql(mysql) => self.mysql_read(index, |expected| {
+                mysql.owned_human_summary(expected, scope, frame, window, quota, redactor)
+            }),
+        }
+    }
+
     /// Bounded retry for a writer's own read-only authentication/authorization
     /// step when a concurrent stream poll or page read briefly holds the owner
     /// gate or `Store.db` mutex. Never retries durable, integrity, stale
@@ -1210,10 +1286,13 @@ impl OwnedHumanGateway {
         index: usize,
         store: &Store,
         scope: &AuthorizedScopeV1,
+        egress_visible: Option<
+            crate::audit::human::guard_telemetry::DataWorkspaceVisibilityPredicate<'_>,
+        >,
         redactor: &Redactor,
     ) -> ApiResult<crate::audit::human::guard_telemetry::HumanEgressPoliciesResponseV1> {
         self.read(index, store, |access| {
-            store.modern_human_egress_policies(access, scope, redactor)
+            store.modern_human_egress_policies(access, scope, egress_visible, redactor)
         })
     }
 
@@ -1223,10 +1302,13 @@ impl OwnedHumanGateway {
         store: &Store,
         scope: &AuthorizedScopeV1,
         query: &crate::audit::human::guard_telemetry::HumanEgressAttemptsQueryV1,
+        egress_visible: Option<
+            crate::audit::human::guard_telemetry::DataWorkspaceVisibilityPredicate<'_>,
+        >,
         redactor: &Redactor,
     ) -> ApiResult<crate::audit::human::guard_telemetry::HumanEgressAttemptsResponseV1> {
         self.read(index, store, |access| {
-            store.modern_human_egress_attempts(access, scope, query, redactor)
+            store.modern_human_egress_attempts(access, scope, query, egress_visible, redactor)
         })
     }
 
@@ -1236,10 +1318,13 @@ impl OwnedHumanGateway {
         store: &Store,
         scope: &AuthorizedScopeV1,
         query: &crate::audit::human::guard_telemetry::HumanEgressGrantsQueryV1,
+        egress_visible: Option<
+            crate::audit::human::guard_telemetry::DataWorkspaceVisibilityPredicate<'_>,
+        >,
         redactor: &Redactor,
     ) -> ApiResult<crate::audit::human::guard_telemetry::HumanEgressGrantsResponseV1> {
         self.read(index, store, |access| {
-            store.modern_human_egress_grants(access, scope, query, redactor)
+            store.modern_human_egress_grants(access, scope, query, egress_visible, redactor)
         })
     }
 
@@ -1262,10 +1347,19 @@ impl OwnedHumanGateway {
         store: &Store,
         scope: &AuthorizedScopeV1,
         live_kill_switches: &[crate::guard_v1::kill_switch::KillSwitchRecord],
+        egress_visible: Option<
+            crate::audit::human::guard_telemetry::DataWorkspaceVisibilityPredicate<'_>,
+        >,
         redactor: &Redactor,
     ) -> ApiResult<crate::audit::human::guard_telemetry::HumanEgressSummaryResponseV1> {
         self.read(index, store, |access| {
-            store.modern_human_egress_summary(access, scope, live_kill_switches, redactor)
+            store.modern_human_egress_summary(
+                access,
+                scope,
+                live_kill_switches,
+                egress_visible,
+                redactor,
+            )
         })
     }
 
@@ -1348,6 +1442,34 @@ impl OwnedHumanGateway {
                 reason,
                 actor_display_name,
                 now_ms,
+                before_commit,
+            )
+        })
+        .map_err(human::store_failure)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_human_egress_keep_denied(
+        &self,
+        index: usize,
+        store: &Store,
+        scope: &AuthorizedScopeV1,
+        workspace_allowed: impl Fn(Option<&str>, Option<&str>) -> bool,
+        attempt_id: &str,
+        operation_id: &str,
+        reason: Option<&str>,
+        actor_display_name: &str,
+        before_commit: impl FnOnce() -> anyhow::Result<()>,
+    ) -> ApiResult<crate::audit::guard_v1::StoredEgressKeepDeniedDecision> {
+        self.with_guard_store_access(index, store, |access| {
+            store.egress_record_attempt_keep_denied(
+                Some(access),
+                scope,
+                workspace_allowed,
+                attempt_id,
+                operation_id,
+                reason,
+                actor_display_name,
                 before_commit,
             )
         })
@@ -2569,6 +2691,8 @@ pub(super) const HUMAN_APPROVALS_PATH: &str = "/api/v1/human/approvals";
 pub(super) const HUMAN_APPROVAL_DECIDE_PATH: &str = "/api/v1/human/approvals/{approval_id}/decide";
 pub(super) const HUMAN_EGRESS_POLICIES_PATH: &str = "/api/v1/human/egress/policies";
 pub(super) const HUMAN_EGRESS_ATTEMPTS_PATH: &str = "/api/v1/human/egress/attempts";
+pub(super) const HUMAN_EGRESS_ATTEMPT_KEEP_DENIED_PATH: &str =
+    "/api/v1/human/egress/attempts/{attempt_id}/keep-denied";
 pub(super) const HUMAN_EGRESS_GRANTS_PATH: &str = "/api/v1/human/egress/grants";
 pub(super) const HUMAN_EGRESS_COVERAGE_PATH: &str = "/api/v1/human/egress/coverage";
 pub(super) const HUMAN_EGRESS_SUMMARY_PATH: &str = "/api/v1/human/egress/summary";
@@ -2734,6 +2858,7 @@ pub(super) const REGISTERED_ROUTES: &[(&str, &[&str])] = &[
     (HUMAN_CAPABILITIES_PATH, &["GET", "HEAD"]),
     (HUMAN_EGRESS_POLICIES_PATH, &["GET", "HEAD"]),
     (HUMAN_EGRESS_ATTEMPTS_PATH, &["GET", "HEAD"]),
+    (HUMAN_EGRESS_ATTEMPT_KEEP_DENIED_PATH, &["POST"]),
     (HUMAN_EGRESS_GRANTS_PATH, &["GET", "HEAD"]),
     (HUMAN_EGRESS_COVERAGE_PATH, &["GET", "HEAD"]),
     (HUMAN_EGRESS_SUMMARY_PATH, &["GET", "HEAD"]),

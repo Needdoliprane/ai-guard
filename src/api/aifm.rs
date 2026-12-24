@@ -686,9 +686,15 @@ fn resolve_request_tenant(
 }
 
 fn extract_optional_data_workspace_header(headers: &HeaderMap) -> AifmApiResult<Option<Uuid>> {
-    let Some(val) = headers.get(crate::observability::HEADER_DATA_WORKSPACE_ID) else {
+    let mut vals = headers
+        .get_all(crate::observability::HEADER_DATA_WORKSPACE_ID)
+        .iter();
+    let Some(val) = vals.next() else {
         return Ok(None);
     };
+    if vals.next().is_some() {
+        return Err(err_code(AifmErrorCodeV1::InvalidRequest));
+    }
     let s = val
         .to_str()
         .map_err(|_| err_code(AifmErrorCodeV1::InvalidRequest))?
@@ -1072,13 +1078,7 @@ async fn suspend_mission_for_approval(
         return Err(err_code(AifmErrorCodeV1::Forbidden));
     }
     let header_tenant = extract_optional_tenant_header(&headers)?;
-    let (identity, effective_tenant) = resolve_request_tenant(&service, identity, header_tenant)?;
-    // ASTRA-009/010 administrative freeze keeps `AifmService::suspend_mission_for_approval`
-    // pinned to `self.tenant_id`; refuse secondary-tenant callers fail-closed here so they
-    // can never mutate a primary-tenant operation.
-    if effective_tenant != service.tenant_id() {
-        return Err(err_code(AifmErrorCodeV1::Forbidden));
-    }
+    let (identity, _effective_tenant) = resolve_request_tenant(&service, identity, header_tenant)?;
     let header_dws = extract_optional_data_workspace_header(&headers)?;
     let mut request: MissionSuspendForApprovalRequestV1 =
         decode_strict_json(&headers, body, MAX_CONTROL_JSON_BYTES).await?;
@@ -1698,9 +1698,13 @@ async fn decode_optional_strict_json<T: DeserializeOwned + Default>(
 }
 
 fn extract_optional_owner_header(headers: &HeaderMap) -> AifmApiResult<Option<String>> {
-    let Some(val) = headers.get("x-aiguard-owner-principal") else {
+    let mut vals = headers.get_all("x-aiguard-owner-principal").iter();
+    let Some(val) = vals.next() else {
         return Ok(None);
     };
+    if vals.next().is_some() {
+        return Err(err_code(AifmErrorCodeV1::InvalidRequest));
+    }
     let s = val
         .to_str()
         .map_err(|_| err_code(AifmErrorCodeV1::InvalidRequest))?

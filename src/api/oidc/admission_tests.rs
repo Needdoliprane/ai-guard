@@ -198,7 +198,7 @@ async fn verified_oidc_memberships_do_not_open_saturated_profile_stores() {
         .count();
     assert!(baseline_a > 0 && baseline_b > 0);
 
-    let _slots_b: Vec<_> = (0..4)
+    let _slots_b: Vec<_> = (0..store_io::TENANT_READ_CONCURRENCY)
         .map(|_| {
             state.tenants[1]
                 .io
@@ -228,7 +228,7 @@ async fn verified_oidc_memberships_do_not_open_saturated_profile_stores() {
             > 0
     );
 
-    let _slots_a: Vec<_> = (0..4)
+    let _slots_a: Vec<_> = (0..store_io::TENANT_READ_CONCURRENCY)
         .map(|_| {
             state.tenants[0]
                 .io
@@ -413,7 +413,7 @@ async fn exhausted_unscoped_budget_preserves_healthy_b_when_first_tenant_read_is
 
     // These RAII permits do not expire. A's admission remains unavailable
     // throughout both HTTP oracles, independently of scheduling or latency.
-    let held_a: Vec<_> = (0..4)
+    let held_a: Vec<_> = (0..store_io::TENANT_READ_CONCURRENCY)
         .map(|_| {
             state.tenants[0]
                 .io
@@ -429,7 +429,7 @@ async fn exhausted_unscoped_budget_preserves_healthy_b_when_first_tenant_read_is
             .unwrap()
             .0
     };
-    assert_eq!(held_a.len(), 4);
+    assert_eq!(held_a.len(), store_io::TENANT_READ_CONCURRENCY);
     assert_eq!(refused(), StatusCode::TOO_MANY_REQUESTS);
     let fresh = issuer.token("cli-public", "fresh-b", None, &[], "healthy-b-control");
     let (fresh_status, fresh_body) = attempt(&router, &fresh).await;
