@@ -24,10 +24,16 @@ pub(super) struct Gate {
     conversation_auth_frequency: Mutex<(Instant, u32)>,
     session_stop_frequency: Mutex<(Instant, u32)>,
 }
+pub(crate) const TENANT_READ_CONCURRENCY: usize = 8;
+
 impl Gate {
     pub(super) fn new(shared: bool) -> Self {
         Self {
-            reads: Arc::new(Semaphore::new(if shared { 32 } else { 4 })),
+            reads: Arc::new(Semaphore::new(if shared {
+                32
+            } else {
+                TENANT_READ_CONCURRENCY
+            })),
             // Separate from viewers, including runner polling bursts. These
             // are admission bounds, not a qualification of 100 workers.
             control: Arc::new(Semaphore::new(128)),
@@ -369,7 +375,7 @@ mod tests {
     async fn cancelled_read_keeps_its_slot_and_control_remains_admissible() {
         let shared = Arc::new(Gate::new(true));
         let tenant = Arc::new(Gate::new(false));
-        let _other_readers: Vec<_> = (0..3)
+        let _other_readers: Vec<_> = (0..(TENANT_READ_CONCURRENCY - 1))
             .map(|_| tenant.admit(Lane::Read, false).unwrap())
             .collect();
         let (started, ready) = tokio::sync::oneshot::channel();

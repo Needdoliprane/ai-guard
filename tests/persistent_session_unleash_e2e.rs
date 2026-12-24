@@ -969,6 +969,7 @@ async fn persistent_session_reconciling_kill_switch_watcher_live_cold_restart_la
             runner_token: None,
             viewer_token: None,
             mtls_allowed_identities: Vec::new(),
+            peer_credentials: Vec::new(),
             rules: GuardV1PolicyRules {
                 policy_revision: 1,
                 profile: GuardProfileMode::Strict,
@@ -1748,6 +1749,7 @@ async fn e2e_real_docker_persistent_session_lifecycle_isolation_and_kill_switch(
             runner_token: None,
             viewer_token: None,
             mtls_allowed_identities: Vec::new(),
+            peer_credentials: Vec::new(),
             rules: GuardV1PolicyRules::default(),
         },
     );

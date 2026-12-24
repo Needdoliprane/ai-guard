@@ -63,7 +63,7 @@ import {
   type SessionConversationViewV1,
   type SessionMessageReceipt,
 } from "../session-message-model.ts";
-import { sessionStopAvailable } from "../delegation-model.ts";
+import { dataWorkspaceKillSwitchAvailable, sessionStopAvailable, workspaceStopAvailable } from "../delegation-model.ts";
 import { MESSAGE_OUTCOME_UNKNOWN, SessionMessageJourney } from "../session-message-flow.ts";
 import { SessionLaunchJourney } from "../session-launch-flow.ts";
 import {
@@ -168,7 +168,16 @@ export function SessionsView({
   const offers = sessionLaunchOffers(context);
   const canMessage = sessionMessageAvailable(context);
   const canWorkers = can(context, "workers_read");
+  const canStop = workspaceStopAvailable(context);
+  const canDataWorkspaceKillSwitch = dataWorkspaceKillSwitchAvailable(context);
   const persistentEnabled = capabilities?.features.persistent_sessions_enabled ?? false;
+  const ephemeralBusyRef = useRef<Set<string>>(new Set());
+  const wsBusyRef = useRef<Set<string>>(new Set());
+  const wsOpenUiBusyRef = useRef<Set<string>>(new Set());
+  const dwsKillBusyRef = useRef(false);
+  const psBusyRef = useRef(false);
+  const stoppingRef = useRef(false);
+  const stopOpIdRef = useRef<string | null>(null);
 
   // Persistent Long Sessions state (FIAB-046 keyset pagination)
   const [persistentSessions, setPersistentSessions] = useState<PersistentSessionRecordV1[]>([]);
@@ -774,6 +783,11 @@ export function SessionsView({
       setWsInspectTarget((current) =>
         current ? wsRows.find((row) => row.workspace_id === current.workspace_id) ?? null : null,
       );
+      setWsKillTarget((current) => {
+        if (!current) return null;
+        const refreshed = wsRows.find((row) => row.workspace_id === current.workspace_id);
+        return refreshed && refreshed.state !== "KILLED" ? refreshed : null;
+      });
     } else if (wsRes.status === "rejected" && !(wsRes.reason instanceof HumanSuperseded)) {
       setWsReadFailed(true);
       setWsKillTarget(null);
@@ -800,7 +814,9 @@ export function SessionsView({
     return () => abortRef.current?.abort();
   }, [loadTargetsAndSessions, refreshSignal]);
 
-  const handleEphemeralSandboxKill = async (sandbox: EphemeralSandboxViewV1, reason: string) => {
+  const handleEphemeralSandboxKill = async (sandbox: EphemeralSandboxViewV1, reason: string): Promise<boolean> => {
+    if (ephemeralBusyRef.current.has(sandbox.operation_id)) return false;
+    ephemeralBusyRef.current.add(sandbox.operation_id);
     setEphemeralBusy(sandbox.operation_id, true);
     try {
       const receipt = await api.killEphemeralSandbox(sandbox.operation_id, reason);
@@ -810,6 +826,7 @@ export function SessionsView({
         toast.info(locale === "fr" ? "Arrêt demandé, destruction à confirmer" : "Stop requested, awaiting cleanup");
       }
       await loadTargetsAndSessions();
+      return true;
     } catch (err) {
       toast.error(
         err instanceof Error
@@ -818,13 +835,65 @@ export function SessionsView({
             ? "Impossible d’arrêter la sandbox éphémère."
             : "Could not stop ephemeral sandbox.",
       );
+      return false;
     } finally {
+      ephemeralBusyRef.current.delete(sandbox.operation_id);
       setEphemeralBusy(sandbox.operation_id, false);
     }
   };
 
+  const handleOpenWorkspaceUi = async (ws: PersistentWorkspaceRecordV1) => {
+    if (wsOpenUiBusyRef.current.has(ws.workspace_id)) return;
+    wsOpenUiBusyRef.current.add(ws.workspace_id);
+    setWorkspaceBusy(ws.workspace_id, true);
+    try {
+      const issued = await api.issuePersistentWorkspaceUiTicket(ws.workspace_id);
+      const origin = (issued.ui_origin ?? ws.ui_origin ?? "").replace(/\/$/, "");
+      const basePath = issued.ui_base_path.replace(/\/$/, "");
+      if (!origin || !basePath.startsWith("/ui-proxy/workspaces/")) {
+        throw new Error(
+          locale === "fr"
+            ? "Origine d’interface workspace non configurée."
+            : "Workspace UI origin is not configured.",
+        );
+      }
+      // AUD-P5-AIGUARD-015: Exchange the single-use ticket via hidden POST form
+      // (zero ticket in URL/query/Referer) so ui-proxy sets the HttpOnly session
+      // cookie and 303-redirects cleanly into the authenticated workspace UI.
+      const form = document.createElement("form");
+      form.method = "POST";
+      form.action = `${origin}${basePath}/_exchange`;
+      form.target = "_blank";
+      form.rel = "noopener noreferrer";
+      form.style.display = "none";
+      const ticketInput = document.createElement("input");
+      ticketInput.type = "hidden";
+      ticketInput.name = "ticket";
+      ticketInput.value = issued.ticket;
+      form.appendChild(ticketInput);
+      if (ws.data_workspace_id) {
+        const dwsInput = document.createElement("input");
+        dwsInput.type = "hidden";
+        dwsInput.name = "data_workspace_id";
+        dwsInput.value = ws.data_workspace_id;
+        form.appendChild(dwsInput);
+      }
+      document.body.appendChild(form);
+      form.submit();
+      form.remove();
+    } catch (err) {
+      if (!(err instanceof HumanSuperseded)) {
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      wsOpenUiBusyRef.current.delete(ws.workspace_id);
+      setWorkspaceBusy(ws.workspace_id, false);
+    }
+  };
+
   const handleWorkspacePause = async (ws: PersistentWorkspaceRecordV1) => {
-    if (wsReadFailed || wsBusyIds.has(ws.workspace_id)) return;
+    if (wsReadFailed || !canStop || wsBusyRef.current.has(ws.workspace_id) || wsBusyIds.has(ws.workspace_id)) return;
+    wsBusyRef.current.add(ws.workspace_id);
     setWorkspaceBusy(ws.workspace_id, true);
     try {
       const paused = await api.pausePersistentWorkspace(ws.workspace_id, "dashboard_pause");
@@ -848,13 +917,15 @@ export function SessionsView({
         await loadTargetsAndSessions();
       }
     } finally {
+      wsBusyRef.current.delete(ws.workspace_id);
       setWorkspaceBusy(ws.workspace_id, false);
     }
   };
 
   const handleWorkspaceKillConfirm = async () => {
-    if (!wsKillTarget || wsReadFailed || wsBusyIds.has(wsKillTarget.workspace_id)) return;
+    if (!wsKillTarget || wsReadFailed || !canStop || wsBusyRef.current.has(wsKillTarget.workspace_id) || wsBusyIds.has(wsKillTarget.workspace_id)) return;
     const target = wsKillTarget;
+    wsBusyRef.current.add(target.workspace_id);
     setWorkspaceBusy(target.workspace_id, true);
     try {
       const resp = await api.killPersistentWorkspace(
@@ -880,18 +951,19 @@ export function SessionsView({
       await loadTargetsAndSessions();
     } catch (err) {
       if (!(err instanceof HumanSuperseded)) {
-        setWsKillTarget(null);
         toast.error(err instanceof Error ? err.message : String(err));
         await loadTargetsAndSessions();
       }
     } finally {
+      wsBusyRef.current.delete(target.workspace_id);
       setWorkspaceBusy(target.workspace_id, false);
     }
   };
 
   const handleDataWorkspaceKillConfirm = async () => {
-    if (!dwsKillTarget || dwsKillBusy) return;
+    if (!dwsKillTarget || dwsKillBusy || dwsKillBusyRef.current || context.mode !== "administration" || !canStop) return;
     const target = dwsKillTarget;
+    dwsKillBusyRef.current = true;
     setDwsKillBusy(true);
     try {
       const resp = await api.killDataWorkspace(
@@ -910,11 +982,11 @@ export function SessionsView({
       await loadTargetsAndSessions();
     } catch (err) {
       if (!(err instanceof HumanSuperseded)) {
-        setDwsKillTarget(null);
         toast.error(err instanceof Error ? err.message : String(err));
         await loadTargetsAndSessions();
       }
     } finally {
+      dwsKillBusyRef.current = false;
       setDwsKillBusy(false);
     }
   };
@@ -975,7 +1047,8 @@ export function SessionsView({
     record: PersistentSessionRecordV1,
     action: "attach" | "detach" | "checkpoint" | "stop",
   ) => {
-    if (psBusyId) return;
+    if (psBusyId || psBusyRef.current) return;
+    psBusyRef.current = true;
     setPsBusyId(record.session_id);
     try {
       if (action === "attach") {
@@ -996,12 +1069,13 @@ export function SessionsView({
     } catch (err) {
       await refreshAfterPersistentError(err);
     } finally {
+      psBusyRef.current = false;
       setPsBusyId(null);
     }
   };
 
   const handlePsExec = async (record: PersistentSessionRecordV1) => {
-    if (!psDraft || psSelectedId !== record.session_id || psBusyId) return;
+    if (!psDraft || psSelectedId !== record.session_id || psBusyId || psBusyRef.current) return;
     const argv = tokenizeStructuredArgv(psCmdDraft);
     // Input mistakes stay next to the field (cleared on edit) instead of a sticky error toast.
     if (!argv) {
@@ -1018,6 +1092,7 @@ export function SessionsView({
       });
       return;
     }
+    psBusyRef.current = true;
     setPsBusyId(record.session_id);
     try {
       const res = await api.execPersistentSession(record.session_id, argv);
@@ -1040,12 +1115,14 @@ export function SessionsView({
     } catch (err) {
       await refreshAfterPersistentError(err);
     } finally {
+      psBusyRef.current = false;
       setPsBusyId(null);
     }
   };
 
   const handlePsRevokeConfirm = async () => {
-    if (!psRevokeTarget || psBusyId) return;
+    if (!psRevokeTarget || psBusyId || psBusyRef.current) return;
+    psBusyRef.current = true;
     setPsBusyId(psRevokeTarget.session_id);
     try {
       const outcome = await api.revokePersistentSession(
@@ -1068,6 +1145,7 @@ export function SessionsView({
     } catch (err) {
       await refreshAfterPersistentError(err);
     } finally {
+      psBusyRef.current = false;
       setPsBusyId(null);
     }
   };
@@ -1194,10 +1272,14 @@ export function SessionsView({
   };
 
   const handleConfirmStop = async () => {
-    if (!stopTarget || stopping) return;
+    if (!stopTarget || stopping || stoppingRef.current) return;
+    stoppingRef.current = true;
     setStopping(true);
+    const operationId = stopOpIdRef.current ?? crypto.randomUUID();
+    stopOpIdRef.current = operationId;
     try {
-      await api.sessionStop(stopTarget.sessionId, crypto.randomUUID());
+      await api.sessionStop(stopTarget.sessionId, operationId);
+      stopOpIdRef.current = null;
       toast.success(t("stopSent"));
       setStopTarget(null);
       await loadTargetsAndSessions();
@@ -1205,6 +1287,7 @@ export function SessionsView({
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("unavailable"));
     } finally {
+      stoppingRef.current = false;
       setStopping(false);
     }
   };
@@ -1391,7 +1474,7 @@ export function SessionsView({
                   </button>
                 ))}
               </div>
-              {selectedWsOption ? (
+              {selectedWsOption && canDataWorkspaceKillSwitch ? (
                 <Button
                   variant="danger"
                   size="sm"
@@ -1427,8 +1510,8 @@ export function SessionsView({
               <tbody>
                 {visibleWorkspaces.map((ws) => {
                   const busy = wsReadFailed || wsBusyIds.has(ws.workspace_id);
-                  const canPause = ws.state === "RUNNING";
-                  const canKill = ws.state !== "KILLED";
+                  const canPause = canStop && ws.state === "RUNNING";
+                  const canKill = canStop && ws.state !== "KILLED";
                   const dataWsLabel = formatDataWorkspaceLabel(
                     ws.data_workspace_slug,
                     ws.data_workspace_id,
@@ -1473,16 +1556,16 @@ export function SessionsView({
                           ws.ui_origin.length > 0 &&
                           typeof ws.ui_base_path === "string" &&
                           ws.ui_base_path.startsWith("/ui-proxy/workspaces/") ? (
-                            <a
-                              href={`${ws.ui_origin}${ws.ui_base_path}`}
-                              target="_blank"
-                              rel="noopener noreferrer"
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={busy}
                               data-testid={`pw-open-ui-${ws.workspace_id}`}
-                              className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--ink)] hover:bg-[var(--surface-hover)]"
+                              onClick={() => void handleOpenWorkspaceUi(ws)}
                             >
                               <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                               <span>{locale === "fr" ? "Ouvrir l’UI" : "Open UI"}</span>
-                            </a>
+                            </Button>
                           ) : null}
                           <Button
                             variant="ghost"
@@ -1753,7 +1836,7 @@ export function SessionsView({
                             <Eye className="h-3.5 w-3.5" aria-hidden="true" />
                             <span>{t("inspect")}</span>
                           </Button>
-                          {ps.state === "running" ? (
+                          {canMessage && ps.state === "running" ? (
                             <Button
                               variant="secondary"
                               size="sm"
@@ -1764,7 +1847,7 @@ export function SessionsView({
                               <Unlink className="h-3.5 w-3.5" aria-hidden="true" />
                               <span>{locale === "fr" ? "Détacher" : "Detach"}</span>
                             </Button>
-                          ) : ps.state === "detached" ? (
+                          ) : canMessage && ps.state === "detached" ? (
                             <Button
                               variant="secondary"
                               size="sm"
@@ -1778,39 +1861,45 @@ export function SessionsView({
                           ) : null}
                           {active ? (
                             <>
-                              <Button
-                                variant="secondary"
-                                size="sm"
-                                disabled={busy}
-                                data-testid="ps-checkpoint-btn"
-                                onClick={() => void handlePsAction(ps, "checkpoint")}
-                              >
-                                <Camera className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span>{locale === "fr" ? "Sauvegarder" : "Checkpoint"}</span>
-                              </Button>
-                              <Button
-                                variant="secondary"
-                                size="sm"
-                                disabled={busy}
-                                data-testid="ps-stop-btn"
-                                onClick={() => void handlePsAction(ps, "stop")}
-                              >
-                                <Square className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span>{locale === "fr" ? "Arrêter" : "Stop"}</span>
-                              </Button>
-                              <Button
-                                variant="danger"
-                                size="sm"
-                                disabled={busy}
-                                data-testid="ps-emergency-stop-btn"
-                                onClick={() => {
-                                  setPsRevokeReason("");
-                                  setPsRevokeTarget(ps);
-                                }}
-                              >
-                                <OctagonX className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span>{t("emergencyStopAction")}</span>
-                              </Button>
+                              {canMessage ? (
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  disabled={busy}
+                                  data-testid="ps-checkpoint-btn"
+                                  onClick={() => void handlePsAction(ps, "checkpoint")}
+                                >
+                                  <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                                  <span>{locale === "fr" ? "Sauvegarder" : "Checkpoint"}</span>
+                                </Button>
+                              ) : null}
+                              {canStop ? (
+                                <>
+                                  <Button
+                                    variant="secondary"
+                                    size="sm"
+                                    disabled={busy}
+                                    data-testid="ps-stop-btn"
+                                    onClick={() => void handlePsAction(ps, "stop")}
+                                  >
+                                    <Square className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>{locale === "fr" ? "Arrêter" : "Stop"}</span>
+                                  </Button>
+                                  <Button
+                                    variant="danger"
+                                    size="sm"
+                                    disabled={busy}
+                                    data-testid="ps-emergency-stop-btn"
+                                    onClick={() => {
+                                      setPsRevokeReason("");
+                                      setPsRevokeTarget(ps);
+                                    }}
+                                  >
+                                    <OctagonX className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>{t("emergencyStopAction")}</span>
+                                  </Button>
+                                </>
+                              ) : null}
                             </>
                           ) : null}
                         </div>
@@ -2354,7 +2443,7 @@ export function SessionsView({
                       {humanDeliveryStep(latestState, locale)}
                     </p>
                   ) : null}
-                  <ol className="grid grid-cols-5 gap-1.5 pt-1">
+                  <ol className="grid grid-cols-1 gap-1.5 pt-1 sm:grid-cols-5">
                     {CONVERSATION_STAGES.map((stage, i) => {
                       const reached = latestSteps.some((st) => st.state === stage);
                       return (

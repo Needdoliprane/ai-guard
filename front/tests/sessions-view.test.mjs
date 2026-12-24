@@ -59,7 +59,11 @@ async function dashboard(overrides, locale = "fr") {
   function render() {
     cursor = 0;
     const capabilities = { features: { persistent_sessions_enabled: Boolean(api.persistentSessions) } };
-    tree = view.SessionsView({ api, context: { ...context(), operations }, capabilities, principal, refreshSignal: 0 });
+    const baseCtx = context();
+    const effectiveCtx = overrides?.__context
+      ? { ...baseCtx, operations, ...overrides.__context }
+      : { ...baseCtx, capabilities: [...baseCtx.capabilities, "stop_session"], operations };
+    tree = view.SessionsView({ api, context: effectiveCtx, capabilities, principal, refreshSignal: 0 });
     for (const effect of effects.splice(0)) effect();
   }
   function find(id, node) {
@@ -481,21 +485,43 @@ test("persistent workspace row exposes safe UI proxy link when RUNNING and struc
     updated_at: 1765620300,
     resources: { cpu_millicores: 500, memory_mib: 1024, storage_gib: 10, pids_limit: 128 },
   };
+  const issuedTickets = [];
   const ui = await dashboard({
     listPersistentWorkspaces: async () => [ws],
+    issuePersistentWorkspaceUiTicket: async (id) => {
+      issuedTickets.push(id);
+      return {
+        schema_version: "aifm.persistent-workspace.v1",
+        workspace_id: id,
+        ticket: "test-ticket-opaque-value",
+        expires_at: 1765623600,
+        ui_base_path: ws.ui_base_path,
+        ui_origin: ws.ui_origin,
+      };
+    },
   });
   const openUi = ui.get(`pw-open-ui-${uuid}`);
-  assert.ok(openUi, "missing UI proxy link on RUNNING workspace");
-  assert.equal(openUi.href, `${ws.ui_origin}/ui-proxy/workspaces/${uuid}/`);
-  assert.equal(openUi.rel, "noopener noreferrer");
+  assert.ok(openUi, "missing UI proxy ticket button on RUNNING workspace");
+  assert.equal(typeof openUi.onClick, "function", "AUD-P5-AIGUARD-015: Open UI must invoke authenticated ticket exchange");
   const withoutOrigin = await dashboard({
     listPersistentWorkspaces: async () => [{ ...ws, ui_origin: undefined }],
   });
   assert.equal(
     withoutOrigin.get(`pw-open-ui-${uuid}`),
     undefined,
-    "OPUS-033: must not render relative link on dashboard origin when ui_origin is absent",
+    "OPUS-033: must not render UI launch button when ui_origin is absent",
   );
+  // AUD-P5-AIGUARD-022: Read-only viewer (without stop_session) MUST NOT see Pause/Kill/Kill-Switch buttons.
+  const viewerUi = await dashboard({
+    __context: { mode: "personal", capabilities: ["read_metadata"] },
+    listPersistentWorkspaces: async () => [ws],
+    persistentSessions: async () => [running(uuid)],
+  });
+  assert.equal(viewerUi.get(`pw-pause-${uuid}`), undefined, "viewer must not see Pause button");
+  assert.equal(viewerUi.get(`pw-kill-${uuid}`), undefined, "viewer must not see Kill button");
+  assert.equal(viewerUi.get("pw-data-workspace-kill-switch-btn"), undefined, "viewer must not see DataWorkspace Kill-Switch");
+  assert.equal(viewerUi.get("ps-stop-btn"), undefined, "viewer must not see persistent session Stop button");
+  assert.equal(viewerUi.get("ps-emergency-stop-btn"), undefined, "viewer must not see persistent session Emergency Stop button");
   const inspectBtn = ui.get(`pw-inspect-${uuid}`);
   assert.ok(inspectBtn, "missing inspect button on persistent workspace row");
   inspectBtn.onClick();

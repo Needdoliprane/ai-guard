@@ -32,7 +32,11 @@ import type {
   EgressPolicySelectorV1,
 } from "../guard-telemetry-model.ts";
 import { humanHostCategoryLabel, humanSimulationLayerLabel } from "../human-display.ts";
-import { validateEgressPortInput, validateEgressTargetInput } from "../egress-input-validation.ts";
+import {
+  parseBulkDestinations,
+  validateEgressPortInput,
+  validateEgressTargetInput,
+} from "../egress-input-validation.ts";
 import { translateControlError } from "../human-messages.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { NativeDialog } from "../ui/Dialog.tsx";
@@ -136,82 +140,7 @@ const EXTRA_CURATED_PRESETS: readonly SecurityPresetV1[] = [
 ];
 
 /** Parses newline/comma host lists (`host`, `host:port`, URLs) or JSON exports. */
-export function parseBulkDestinations(raw: string): CatalogDestinationV1[] {
-  const trimmed = raw.trim();
-  if (!trimmed) return [];
-  const results: CatalogDestinationV1[] = [];
-  const pushClean = (hostRaw: string, portRaw?: number, protoRaw?: string) => {
-    const host = hostRaw.trim().toLowerCase().replace(/^\[|\]$/g, "");
-    if (!host) return;
-    const port = portRaw && Number.isInteger(portRaw) && portRaw >= 1 && portRaw <= 65535 ? portRaw : 443;
-    const protocol: CatalogDestinationV1["protocol"] =
-      protoRaw === "http" || protoRaw === "https" || protoRaw === "tcp"
-        ? protoRaw
-        : port === 80
-          ? "http"
-          : port === 443
-            ? "https"
-            : "tcp";
-    results.push({ host, port, protocol });
-  };
-
-  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      const arr = Array.isArray(parsed)
-        ? parsed
-        : parsed && typeof parsed === "object" && Array.isArray((parsed as { destinations?: unknown }).destinations)
-          ? (parsed as { destinations: unknown[] }).destinations
-          : [];
-      for (const entry of arr) {
-        if (typeof entry === "string") {
-          for (const sub of parseBulkDestinations(entry)) results.push(sub);
-        } else if (entry && typeof entry === "object") {
-          const obj = entry as { host?: unknown; name?: unknown; port?: unknown; protocol?: unknown };
-          const h = typeof obj.host === "string" ? obj.host : typeof obj.name === "string" ? obj.name : "";
-          const p = typeof obj.port === "number" ? obj.port : Number(obj.port ?? 443);
-          const pr = typeof obj.protocol === "string" ? obj.protocol : undefined;
-          pushClean(h, p, pr);
-        }
-      }
-      return results;
-    } catch {
-      // Fall through to line-by-line parsing
-    }
-  }
-
-  for (const line of trimmed.split(/\r?\n/)) {
-    const noComment = line.replace(/#.*$/, "").trim();
-    if (!noComment) continue;
-    for (const token of noComment.split(/[,\s;]+/)) {
-      const item = token.trim();
-      if (!item) continue;
-      const sepIdx = item.indexOf("://");
-      if (sepIdx > 0) {
-        const scheme = item.slice(0, sepIdx).toLowerCase();
-        if (scheme === "http" || scheme === "https") {
-          const rest = item.slice(sepIdx + 3);
-          const slashIdx = rest.indexOf("/");
-          const authority = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
-          const lastColon = authority.lastIndexOf(":");
-          if (lastColon > 0 && /^\d+$/.test(authority.slice(lastColon + 1))) {
-            pushClean(authority.slice(0, lastColon), Number(authority.slice(lastColon + 1)), scheme);
-          } else {
-            pushClean(authority, scheme === "http" ? 80 : 443, scheme);
-          }
-          continue;
-        }
-      }
-      const lastColon = item.lastIndexOf(":");
-      if (lastColon > 0 && /^\d+$/.test(item.slice(lastColon + 1))) {
-        pushClean(item.slice(0, lastColon), Number(item.slice(lastColon + 1)));
-      } else {
-        pushClean(item, 443, "https");
-      }
-    }
-  }
-  return results;
-}
+// Bulk destination parser lives in `../egress-input-validation.ts` (`AUD-P5-AIGUARD-023`).
 
 export interface EgressWizardInitialDraft {
   selector: "tenant" | "session";
@@ -384,22 +313,38 @@ export function EgressPolicyWizardModal({
       );
       return;
     }
-    setModalError(null);
     const existingKeys = new Set(destinations.map((d) => `${d.host.toLowerCase()}:${d.port}`));
     const fresh: CatalogDestinationV1[] = [];
+    const rejected: string[] = [];
     for (const d of parsed) {
-      const k = `${d.host.toLowerCase()}:${d.port}`;
+      // AUD-P5-AIGUARD-023: Every bulk-imported target MUST pass validateEgressTargetInput
+      // with non-public/SSRF target blocking enabled.
+      const check = validateEgressTargetInput(d.host, locale, { blockNonPublicTargets: true });
+      if (!check.valid) {
+        rejected.push(`${d.host} (${check.message})`);
+        continue;
+      }
+      const k = `${check.normalized}:${d.port}`;
       if (!existingKeys.has(k)) {
         existingKeys.add(k);
-        fresh.push(d);
+        fresh.push({ ...d, host: check.normalized });
       }
     }
     if (fresh.length === 0) {
-      toast.info(
-        locale === "fr"
-          ? "Toutes ces destinations figurent déjà dans le brouillon."
-          : "All pasted destinations are already in the draft.",
-      );
+      if (rejected.length > 0) {
+        setModalError(
+          locale === "fr"
+            ? `${rejected.length} destination(s) refusée(s) : ${rejected.slice(0, 3).join(" · ")}`
+            : `${rejected.length} destination(s) rejected: ${rejected.slice(0, 3).join(" · ")}`,
+        );
+      } else {
+        setModalError(null);
+        toast.info(
+          locale === "fr"
+            ? "Toutes ces destinations figurent déjà dans le brouillon."
+            : "All pasted destinations are already in the draft.",
+        );
+      }
       return;
     }
     setDestinations((prev) => [...prev, ...fresh]);
@@ -408,11 +353,20 @@ export function EgressPolicyWizardModal({
     setSelectedPresetId(null);
     setSimulation(null);
     setExplanation(null);
-    toast.success(
-      locale === "fr"
-        ? `${fresh.length} destination${fresh.length > 1 ? "s" : ""} ajoutée${fresh.length > 1 ? "s" : ""} au brouillon.`
-        : `${fresh.length} destination${fresh.length > 1 ? "s" : ""} added to draft.`,
-    );
+    if (rejected.length > 0) {
+      setModalError(
+        locale === "fr"
+          ? `${fresh.length} ajoutée(s), ${rejected.length} ignorée(s) car invalides/interdites : ${rejected.slice(0, 2).join(" · ")}`
+          : `${fresh.length} added, ${rejected.length} skipped as invalid/blocked: ${rejected.slice(0, 2).join(" · ")}`,
+      );
+    } else {
+      setModalError(null);
+      toast.success(
+        locale === "fr"
+          ? `${fresh.length} destination${fresh.length > 1 ? "s" : ""} ajoutée${fresh.length > 1 ? "s" : ""} au brouillon.`
+          : `${fresh.length} destination${fresh.length > 1 ? "s" : ""} added to draft.`,
+      );
+    }
   };
 
   const filteredDraftDestinations = useMemo(() => {

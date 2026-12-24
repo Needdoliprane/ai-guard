@@ -77,7 +77,6 @@ export function PersistentSessionWizardModal({
 
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [imageRef, setImageRef] = useState(imageOptions[0]?.value ?? "agentsandbox-unleash-worker:307c3350");
-  const [providerId, setProviderId] = useState(providerOptions[0]?.value ?? "");
   const [ttlSecs, setTtlSecs] = useState("3600");
   const [idleSecs, setIdleSecs] = useState("900");
   const [memoryMb, setMemoryMb] = useState("512");
@@ -105,7 +104,6 @@ export function PersistentSessionWizardModal({
     setCreated(null);
     setError(null);
     setImageRef(imageOptions[0]?.value ?? "agentsandbox-unleash-worker:307c3350");
-    setProviderId(providerOptions[0]?.value ?? "");
   }, [imageOptions, open, providerOptions]);
 
   const handleLaunch = async () => {
@@ -241,18 +239,17 @@ export function PersistentSessionWizardModal({
             </div>
 
             {providerOptions.length > 0 ? (
-              <div className="space-y-1.5">
-                <span className="block text-xs font-semibold text-[var(--ink)]">
-                  {locale === "fr" ? "Profil d’assistant IA (indicatif, sans secret injecté)" : "AI assistant profile (zero secrets injected)"}
-                </span>
-                <Combobox
-                  value={providerId}
-                  onChange={setProviderId}
-                  options={providerOptions}
-                  placeholder={locale === "fr" ? "Profil IA…" : "AI profile…"}
-                  ariaLabel={locale === "fr" ? "Profil d’assistant IA" : "AI assistant profile"}
-                  dataTestId="ps-wizard-provider-combobox"
-                />
+              <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)] px-3.5 py-2.5 text-xs text-[var(--ink-secondary)]">
+                <p className="font-semibold text-[var(--ink)]">
+                  {locale === "fr"
+                    ? "Confinement zéro-secret actif"
+                    : "Zero-secret confinement active"}
+                </p>
+                <p className="mt-0.5 text-[var(--ink-muted)]">
+                  {locale === "fr"
+                    ? "Aucun secret fournisseur n’est injecté dans le conteneur isolé ; les appels IA passent exclusivement par le relais contrôlé."
+                    : "No provider credentials are injected into the isolated container; AI requests flow strictly through the controlled relay."}
+                </p>
               </div>
             ) : null}
 

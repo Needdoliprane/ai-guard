@@ -664,7 +664,12 @@ export function JournalView({
           {trends?.read_receipt ? (
             <div className="flex flex-wrap items-center gap-2 px-5 pb-3 text-xs">
               <span>{locale === "fr" ? "Tendances évaluées le " : "Trends evaluated at "}</span>
-              <time dateTime={trends.evaluated_at}>{trends.evaluated_at}</time>
+              <time dateTime={trends.evaluated_at}>
+                {new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", {
+                  dateStyle: "medium",
+                  timeStyle: "short",
+                }).format(new Date(trends.evaluated_at))}
+              </time>
               <TechDetailsButton
                 label={locale === "fr" ? "Reçu des tendances" : "Trends receipt"}
                 entries={[
@@ -723,10 +728,14 @@ export function JournalView({
         </div>
       ) : null}
 
-      <div className="flex flex-wrap gap-3 text-sm">
-        <label>
-          {t("provenance")}{" "}
-          <select value={origin} onChange={(e) => setOrigin(e.target.value as Origin | "all")}>
+      <div className="flex flex-wrap items-center gap-3 text-sm">
+        <label className="inline-flex items-center gap-2 text-xs font-medium text-[var(--ink-secondary)]">
+          <span>{t("provenance")}</span>
+          <select
+            value={origin}
+            onChange={(e) => setOrigin(e.target.value as Origin | "all")}
+            className="h-8 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--ink)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
+          >
             <option value="all">{t("allCategories")}</option>
             {(["observed", "declared", "inferred"] as const).map((value) => (
               <option key={value} value={value}>
@@ -735,9 +744,13 @@ export function JournalView({
             ))}
           </select>
         </label>
-        <label>
-          {t("resourceColumn")}{" "}
-          <select value={kind} onChange={(e) => setKind(e.target.value as Kind | "all")}>
+        <label className="inline-flex items-center gap-2 text-xs font-medium text-[var(--ink-secondary)]">
+          <span>{t("resourceColumn")}</span>
+          <select
+            value={kind}
+            onChange={(e) => setKind(e.target.value as Kind | "all")}
+            className="h-8 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--ink)] focus:outline-none focus:ring-2 focus:ring-[var(--focus-ring)]"
+          >
             <option value="all">{t("allCategories")}</option>
             {(["project", "agent", "session", "sandbox"] as const).map((value) => (
               <option key={value} value={value}>

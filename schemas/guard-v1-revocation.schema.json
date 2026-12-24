@@ -29,7 +29,10 @@
             "principal",
             "role_version",
             "skill_version",
-            "control_plane"
+            "control_plane",
+            "mission",
+            "data_workspace",
+            "tenant"
           ]
         },
         "subject_key": { "type": "string", "minLength": 1, "maxLength": 512 },
@@ -59,7 +62,7 @@
         "audit_ref"
       ],
       "properties": {
-        "schema_version": { "const": "unleash.guard.v1" },
+        "schema_version": { "enum": ["unleash.guard.v1", "unleash.guard.v1.1"] },
         "request_id": { "type": "string", "minLength": 1, "maxLength": 512 },
         "revocation_id": { "type": "string", "minLength": 1, "maxLength": 512 },
         "remote_ref": { "type": "string", "minLength": 1, "maxLength": 512 },
@@ -72,14 +75,17 @@
             "principal",
             "role_version",
             "skill_version",
-            "control_plane"
+            "control_plane",
+            "mission",
+            "data_workspace",
+            "tenant"
           ]
         },
         "subject_key": { "type": "string", "minLength": 1, "maxLength": 512 },
         "scope": { "enum": ["global", "project"] },
-        "project_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 512 },
+        "project_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 256 },
         "reason": { "type": "string", "minLength": 1, "maxLength": 512 },
-        "revision": { "type": "integer", "minimum": 1 },
+        "revision": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
         "revoked_at_ms": { "type": "integer", "minimum": 1 },
         "audit_ref": { "type": "string", "minLength": 1, "maxLength": 256 },
         "audit": { "const": "unavailable" },

@@ -1066,7 +1066,9 @@ async fn secondary_credential_isolation_and_primary_only_guards() {
         StatusCode::FORBIDDEN
     );
 
-    // Submit mission for tenant A; verify tenant B cannot call suspend-for-approval (ASTRA-009/010 freeze).
+    // Submit mission for tenant A; verify tenant B cannot suspend tenant A's operation
+    // (opaque cross-tenant 404 isolation), while tenant A cannot spoof tenant B via header (403).
+    // AUD-P5-AIGUARD-009: Secondary tenant B CAN suspend its own operation cleanly.
     let op_a = Uuid::new_v4();
     assert_eq!(
         h.client
@@ -1084,7 +1086,7 @@ async fn secondary_credential_isolation_and_primary_only_guards() {
         "request_id": Uuid::new_v4(),
         "expected_generation": 1,
         "approval_request_id": "apr-1",
-        "checkpoint_ref": "ckpt-1",
+        "approval_digest": WORKFLOW_SHA,
         "checkpoint_sha256": WORKFLOW_SHA,
         "checkpoint_generation": 1
     });
@@ -1097,8 +1099,9 @@ async fn secondary_credential_isolation_and_primary_only_guards() {
             .await
             .unwrap()
             .status(),
-        StatusCode::FORBIDDEN
+        StatusCode::NOT_FOUND
     );
+    // Primary operator switching effective tenant to B sees opaque 404 for tenant A's operation.
     assert_eq!(
         h.client
             .post(h.url(&format!("/mission-operations/{op_a}/suspend-for-approval")))
@@ -1109,7 +1112,55 @@ async fn secondary_credential_isolation_and_primary_only_guards() {
             .await
             .unwrap()
             .status(),
+        StatusCode::NOT_FOUND
+    );
+    // Secondary tenant B credential attempting to spoof tenant A via header MUST fail closed 403!
+    assert_eq!(
+        h.client
+            .post(h.url(&format!("/mission-operations/{op_a}/suspend-for-approval")))
+            .bearer_auth(OP_B_TOKEN)
+            .header("x-aiguard-tenant-id", h.tenant_a.to_string())
+            .json(&suspend_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
         StatusCode::FORBIDDEN
+    );
+    // Secondary tenant B suspends its own mission operation cleanly (AUD-P5-AIGUARD-009).
+    let op_b = Uuid::new_v4();
+    assert_eq!(
+        h.client
+            .post(h.url("/mission-operations"))
+            .bearer_auth(OP_B_TOKEN)
+            .json(&h.mission_body(op_b, Uuid::new_v4(), Uuid::new_v4(), h.tenant_b))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let suspend_body_b = json!({
+        "schema_version": MISSION_SUSPEND_FOR_APPROVAL_REQUEST_V1,
+        "request_id": Uuid::new_v4(),
+        "expected_generation": 1,
+        "approval_request_id": "apr-b-1",
+        "approval_digest": WORKFLOW_SHA,
+        "checkpoint_sha256": WORKFLOW_SHA,
+        "checkpoint_generation": 1
+    });
+    let suspend_b_status = h
+        .client
+        .post(h.url(&format!("/mission-operations/{op_b}/suspend-for-approval")))
+        .bearer_auth(OP_B_TOKEN)
+        .json(&suspend_body_b)
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert!(
+        matches!(suspend_b_status, StatusCode::OK | StatusCode::ACCEPTED),
+        "secondary tenant B must be able to suspend its own mission (got {suspend_b_status})"
     );
 }
 

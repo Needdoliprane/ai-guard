@@ -102,7 +102,7 @@ export function EphemeralSandboxesPanel({
   busyIds: ReadonlySet<string>;
   locale: "fr" | "en";
   onRefresh: () => void;
-  onKill: (sandbox: EphemeralSandboxViewV1, reason: string) => Promise<void>;
+  onKill: (sandbox: EphemeralSandboxViewV1, reason: string) => Promise<boolean>;
   onKillDataWorkspace?: (workspace: DataWorkspaceOption) => void;
   onNavigateApprovals?: () => void;
 }) {
@@ -609,10 +609,12 @@ export function EphemeralSandboxesPanel({
         loading={killTarget ? busyIds.has(killTarget.operation_id) : false}
         dataTestId="ephemeral-sandbox-kill-dialog"
         onConfirm={() => {
-          if (!killTarget) return;
+          if (!killTarget || busyIds.has(killTarget.operation_id)) return;
           const target = killTarget;
-          void onKill(target, killReason.trim() || "dashboard_emergency_kill").then(() => {
-            setKillTarget(null);
+          void onKill(target, killReason.trim() || "dashboard_emergency_kill").then((succeeded) => {
+            if (succeeded) {
+              setKillTarget(null);
+            }
           });
         }}
       >

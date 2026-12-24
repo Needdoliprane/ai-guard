@@ -188,6 +188,30 @@ pub(crate) struct OwnedAuditIntegrity {
 }
 
 impl OwnedAuditIntegrity {
+    #[cfg(feature = "mysql-storage")]
+    pub(crate) fn from_verified_mysql(
+        tenant_id: String,
+        integrity: Integrity,
+        stored_events: i64,
+        read_receipt: crate::identity::HumanReadReceiptV1,
+    ) -> Self {
+        Self {
+            tenant_id,
+            integrity,
+            stored_events,
+            retention: RetentionLedgerV1 {
+                capability: false,
+                segments: 0,
+                archived_through_seq: 0,
+                reclaimed_events: 0,
+                reclaimed_bytes: 0,
+                last: None,
+                segment_list: Vec::new(),
+            },
+            read_receipt,
+        }
+    }
+
     pub(crate) fn is_valid(&self) -> bool {
         self.integrity.valid
     }

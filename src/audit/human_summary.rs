@@ -40,6 +40,16 @@ impl HumanSummaryFrameV1 {
             authorization_version: authorization_version.into(),
         })
     }
+
+    #[cfg(feature = "mysql-storage")]
+    pub(crate) fn context_id(&self) -> &str {
+        &self.context_id
+    }
+
+    #[cfg(feature = "mysql-storage")]
+    pub(crate) fn authorization_version(&self) -> &str {
+        &self.authorization_version
+    }
 }
 
 fn count(value: u64) -> String {

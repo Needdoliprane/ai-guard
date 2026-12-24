@@ -51,4 +51,4 @@ spec:
         - name: data
           $patch: replace
           emptyDir:
-            sizeLimit: 256Mi
+            sizeLimit: 1Gi

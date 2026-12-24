@@ -188,7 +188,7 @@ impl HumanCapabilityV1 {
         Self::StopSession,
         Self::SettleExecution,
     ];
-    pub(crate) fn is_administration(self) -> bool {
+    pub fn is_administration(self) -> bool {
         matches!(
             self,
             Self::ReadTenantMetadata
@@ -201,6 +201,14 @@ impl HumanCapabilityV1 {
                 | Self::ApproveEgress
                 | Self::SettleExecution
         )
+    }
+    /// AUD-P5-AIGUARD-014: Capabilities that open a scoped `Administration` context
+    /// (all administration capabilities plus `ApproveLaunch`, so approver-only personas
+    /// such as `user2-a`/`user2-b` can enter their scoped approval context without
+    /// granting any tenant administration rights or turning `ApproveLaunch` into an
+    /// administration-only capability).
+    pub fn opens_administration_context(self) -> bool {
+        self.is_administration() || self == Self::ApproveLaunch
     }
     /// Capabilities that may enter a history only after the explicit, backed-up
     /// human rights marker. This is a format fence, never an authorization.

@@ -659,15 +659,39 @@ impl GatewayState {
         }
     }
 
-    /// True iff any registered tenant has an active Kubernetes admission/session policy.
+    /// AUD-P5-AIGUARD-003, AUD-P5-AIGUARD-010 & AUD-P5-AIGUARD-024: Run one periodic
+    /// maintenance tick:
+    /// (a) retry unconfirmed AIFM kill-switch K8s Job deletions,
+    /// (b) reap TTL-expired and idle_sleep persistent workspaces,
+    /// (c) scan/reconcile orphaned K8s `aig-pw-*` NetworkPolicies/Secrets and log orphan PVCs/Pods,
+    /// (d) hot-drain GuardPort revocation catch-up debt across all tenants.
+    pub async fn run_background_maintenance_tick(&self) {
+        if let Some(aifm) = self.aifm.clone() {
+            let _ = aifm
+                .reconcile_pending_kill_switch_deletions("gateway:reconciler")
+                .await;
+            let ks = Arc::clone(self.kill_switch());
+            let _ = tokio::task::spawn_blocking(move || {
+                aifm.reap_expired_and_idle_persistent_workspaces(&ks);
+                let _ = aifm.scan_and_reconcile_orphaned_k8s_resources();
+            })
+            .await;
+        }
+        if self.guard_v1.explicit_enabled() {
+            guard_v1::drain_all_revocation_debt(self).await;
+        }
+    }
+
+    /// True iff Kubernetes deployment mode or an active Kubernetes runtime/policy is enabled.
     pub fn kubernetes_enabled(&self) -> bool {
-        self.tenants.iter().any(|tenant| {
-            tenant.held_create_policy.is_some()
-                || tenant.session_reservation_policy.is_some()
-                || tenant.session_recovery_policy.is_some()
-                || tenant.session_control_recovery_policy.is_some()
-                || tenant.session_effect_policy.is_some()
-        })
+        self.explicit_deployment_mode == Some(crate::build_identity::DeploymentMode::Kubernetes)
+            || self.tenants.iter().any(|tenant| {
+                tenant.held_create_policy.is_some()
+                    || tenant.session_reservation_policy.is_some()
+                    || tenant.session_recovery_policy.is_some()
+                    || tenant.session_control_recovery_policy.is_some()
+                    || tenant.session_effect_policy.is_some()
+            })
     }
 
     /// Attach an opt-in AI policy explanation assistant (`--ai-assistant-url`).

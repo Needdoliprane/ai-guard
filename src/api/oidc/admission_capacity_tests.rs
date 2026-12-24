@@ -437,12 +437,12 @@ async fn saturated_membership_reads_commit_a_funded_unscoped_terminal_without_a_
         .tenants
         .iter()
         .flat_map(|tenant| {
-            (0..4)
+            (0..store_io::TENANT_READ_CONCURRENCY)
                 .map(|_| tenant.io.admit(store_io::Lane::Read, false).unwrap())
                 .collect::<Vec<_>>()
         })
         .collect();
-    assert_eq!(held.len(), 8);
+    assert_eq!(held.len(), 2 * store_io::TENANT_READ_CONCURRENCY);
     for tenant in fixture.state.tenants.iter() {
         assert_eq!(
             tenant

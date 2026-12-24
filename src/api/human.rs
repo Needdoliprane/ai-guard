@@ -797,6 +797,7 @@ const APPROVALS_ROUTE: &str = "/human/approvals";
 const APPROVAL_DECIDE_ROUTE: &str = "/human/approvals/{approval_id}/decide";
 const EGRESS_POLICIES_ROUTE: &str = "/human/egress/policies";
 const EGRESS_ATTEMPTS_ROUTE: &str = "/human/egress/attempts";
+const EGRESS_ATTEMPT_KEEP_DENIED_ROUTE: &str = "/human/egress/attempts/{attempt_id}/keep-denied";
 const EGRESS_GRANTS_ROUTE: &str = "/human/egress/grants";
 const EGRESS_COVERAGE_ROUTE: &str = "/human/egress/coverage";
 const EGRESS_SUMMARY_ROUTE: &str = "/human/egress/summary";
@@ -805,7 +806,7 @@ const EGRESS_POLICY_INSPECT_ROUTE: &str = "/egress/policies/inspect";
 const EGRESS_POLICY_REPLACE_ROUTE: &str = "/egress/policies/replace";
 const EGRESS_POLICY_REVOKE_ROUTE: &str = "/egress/policies/revoke";
 
-pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 56] = [
+pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 58] = [
     (axum::http::Method::GET, IDENTITY_ROUTE),
     (axum::http::Method::GET, RESOURCES_ROUTE),
     (axum::http::Method::GET, EVENTS_ROUTE),
@@ -836,6 +837,7 @@ pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 56] = [
     (axum::http::Method::POST, APPROVAL_DECIDE_ROUTE),
     (axum::http::Method::GET, EGRESS_POLICIES_ROUTE),
     (axum::http::Method::GET, EGRESS_ATTEMPTS_ROUTE),
+    (axum::http::Method::POST, EGRESS_ATTEMPT_KEEP_DENIED_ROUTE),
     (axum::http::Method::GET, EGRESS_GRANTS_ROUTE),
     (axum::http::Method::GET, EGRESS_COVERAGE_ROUTE),
     (axum::http::Method::GET, EGRESS_SUMMARY_ROUTE),
@@ -908,6 +910,10 @@ pub(super) const OWNED_OIDC_ROUTES: [(axum::http::Method, &str); 56] = [
     (
         axum::http::Method::POST,
         persistent_workspaces::PERSISTENT_WORKSPACE_KILL_ROUTE,
+    ),
+    (
+        axum::http::Method::POST,
+        persistent_workspaces::PERSISTENT_WORKSPACE_UI_TICKET_ROUTE,
     ),
     (
         axum::http::Method::POST,
@@ -2209,6 +2215,14 @@ pub(super) fn routes() -> Router<GatewayState> {
             get(guard_telemetry::egress_attempts_list),
         )
         .route(
+            EGRESS_ATTEMPT_KEEP_DENIED_ROUTE,
+            post(guard_telemetry::egress_attempt_keep_denied).layer(
+                axum::extract::DefaultBodyLimit::max(
+                    guard_telemetry::APPROVAL_DECIDE_BODY_MAX_BYTES,
+                ),
+            ),
+        )
+        .route(
             EGRESS_GRANTS_ROUTE,
             get(guard_telemetry::egress_grants_list),
         )
@@ -2380,10 +2394,14 @@ fn identity_sync(
         let revision = snapshot
             .authorization_revision
             .ok_or_else(|| context_failure("context_revoked"))?;
+        #[cfg(feature = "mysql-storage")]
+        let is_owned_mysql = state.owned_human.is_some() && tenant.store.mysql().is_some();
+        #[cfg(not(feature = "mysql-storage"))]
+        let is_owned_mysql = false;
         let facts = OperationFactsV1 {
             native_event_content: snapshot.native_event_content,
             owned_profile: state.owned_human.is_some(),
-            human_rights_marker: snapshot.human_rights_marker,
+            human_rights_marker: snapshot.human_rights_marker || is_owned_mysql,
         };
         for mut member in snapshot.memberships {
             if let Some(ceiling) = proof.ceiling() {
@@ -2396,7 +2414,7 @@ fn identity_sync(
             if member
                 .capabilities
                 .iter()
-                .any(|cap| cap.is_administration())
+                .any(|cap| cap.opens_administration_context())
             {
                 modes.push(ContextModeV1::Administration);
             }
@@ -2460,7 +2478,11 @@ fn identity_sync(
                     for entry in &mut operations {
                         if !matches!(
                             entry.operation,
-                            HumanOperationV1::ResourcesRead | HumanOperationV1::EventsReadMetadata
+                            HumanOperationV1::ResourcesRead
+                                | HumanOperationV1::EventsReadMetadata
+                                | HumanOperationV1::SummaryRead
+                                | HumanOperationV1::ConfigurationRead
+                                | HumanOperationV1::QuotaRead
                         ) && entry.availability == OperationAvailabilityV1::Available
                         {
                             entry.availability = OperationAvailabilityV1::ProfileUnavailable;
@@ -3228,7 +3250,7 @@ mod admission_tests {
             .await
             .unwrap();
         let observations = observe(state.tenants[1].store.sqlite_api().unwrap());
-        let _three_source_slots: Vec<_> = (0..3)
+        let _other_source_slots: Vec<_> = (0..(store_io::TENANT_READ_CONCURRENCY - 1))
             .map(|_| {
                 state.tenants[1]
                     .io

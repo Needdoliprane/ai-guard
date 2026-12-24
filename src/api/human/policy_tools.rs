@@ -847,8 +847,59 @@ pub(super) async fn capabilities(
             .as_ref()
             .ok_or_else(human_sources::unavailable)?;
         let index = owned_context_source(&state, &proof, &tenant)?;
-        let store = tenant.store.sqlite_api()?;
-        let snapshot = owned.human_capabilities_snapshot(index, store, &scope, &proof.redactor)?;
+        let (is_admin, caller_capabilities, tenant_id, tenant_label, read_receipt, redactor) =
+            match tenant.store.sqlite_api() {
+                Ok(store) => {
+                    let snapshot =
+                        owned.human_capabilities_snapshot(index, store, &scope, &proof.redactor)?;
+                    (
+                        snapshot.is_admin,
+                        snapshot.capabilities,
+                        snapshot.tenant_id,
+                        snapshot.tenant_label,
+                        snapshot.read_receipt,
+                        store.redactor_union(&proof.redactor),
+                    )
+                }
+                Err(err) => {
+                    #[cfg(feature = "mysql-storage")]
+                    {
+                        let _ = err;
+                        let frame = crate::audit::HumanSummaryFrameV1::new(
+                            &context.id,
+                            &context.authorization_version,
+                        )
+                        .map_err(store_failure)?;
+                        let summary = owned.summary_tenant(
+                            index,
+                            &tenant.store,
+                            &scope,
+                            &frame,
+                            crate::identity::SummaryWindowV1::Day,
+                            &tenant.worker_quota,
+                            &proof.redactor,
+                        )?;
+                        let is_admin = scope.mode() == ContextModeV1::Administration;
+                        let caps = HumanCapabilityV1::ALL
+                            .iter()
+                            .copied()
+                            .filter(|c| scope.has_capability(*c))
+                            .collect();
+                        (
+                            is_admin,
+                            caps,
+                            tenant.tenant_id.clone(),
+                            crate::identity::format_tenant_display_name(&tenant.tenant_id),
+                            summary.read_receipt,
+                            proof.redactor.clone(),
+                        )
+                    }
+                    #[cfg(not(feature = "mysql-storage"))]
+                    {
+                        return Err(err);
+                    }
+                }
+            };
 
         reauthenticate(&state, &proof)?;
         let (current, _, _) = selected_context(&state, &proof, &headers)?;
@@ -859,13 +910,13 @@ pub(super) async fn capabilities(
         }
         current.ensure_valid().map_err(state_failure)?;
 
-        let caller_role = if snapshot.is_admin { "admin" } else { "user" };
+        let caller_role = if is_admin { "admin" } else { "user" };
         let mut roles = vec![CatalogRoleV1 {
             id: "user",
             label_fr: "Utilisateur",
             label_en: "Standard user",
         }];
-        if snapshot.is_admin {
+        if is_admin {
             roles.push(CatalogRoleV1 {
                 id: "admin",
                 label_fr: "Administrateur",
@@ -877,7 +928,7 @@ pub(super) async fn capabilities(
             evaluated_at: Utc::now().to_rfc3339(),
             deployment_mode: state.effective_deployment_mode(),
             caller_role,
-            caller_capabilities: snapshot.capabilities,
+            caller_capabilities,
             features: CapabilitiesFeaturesV1 {
                 guard_v1_enabled: state.guard_v1.explicit_enabled(),
                 aifm_mode2_enabled: state.aifm.is_some(),
@@ -899,14 +950,13 @@ pub(super) async fn capabilities(
                 action_kinds: build_action_kinds(),
                 // Strictly scoped to the caller's verified active tenant only!
                 tenants: vec![CatalogTenantV1 {
-                    id: snapshot.tenant_id,
-                    label: snapshot.tenant_label,
+                    id: tenant_id,
+                    label: tenant_label,
                 }],
                 roles,
             },
-            read_receipt: snapshot.read_receipt,
+            read_receipt,
         };
-        let redactor = store.redactor_union(&proof.redactor);
         ensure_redacted_json(&redactor, &body)?;
         Ok(Json(body))
     })

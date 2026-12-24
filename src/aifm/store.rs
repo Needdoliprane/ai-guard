@@ -6845,7 +6845,7 @@ impl AifmStore {
             generation: record.generation,
             internal_ui_endpoint,
             proxy_hmac_key,
-            expires_at,
+            expires_at: expires_at.min(record.expires_at),
             data_workspace_id: record.data_workspace_id,
             data_workspace_slug: record.data_workspace_slug.or(session_dws_slug),
         })

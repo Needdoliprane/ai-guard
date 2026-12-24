@@ -28,12 +28,11 @@ pub(super) async fn summary(
         let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
         let frame = HumanSummaryFrameV1::new(&context.id, &context.authorization_version)
             .map_err(store_failure)?;
-        let store = tenant.store.sqlite_api()?;
         let body = if let Some(owned) = &state.owned_human {
             let source = owned_context_source(&state, &proof, &tenant)?;
-            owned.summary(
+            owned.summary_tenant(
                 source,
-                store,
+                &tenant.store,
                 &scope,
                 &frame,
                 window,
@@ -41,6 +40,7 @@ pub(super) async fn summary(
                 &proof.redactor,
             )?
         } else {
+            let store = tenant.store.sqlite_api()?;
             store
                 .human_summary(
                     &scope,

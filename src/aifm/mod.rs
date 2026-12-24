@@ -33,8 +33,9 @@ pub use model::{
 };
 pub use persistent_workspaces::{
     CreatePersistentWorkspaceRequestV1, DockerPersistentWorkspaceBackend, IssueUiTicketRequestV1,
-    KillPersistentWorkspaceRequestV1, KubernetesPersistentWorkspaceBackend,
-    PERSISTENT_WORKSPACE_SCHEMA_V1, PersistentWorkspaceActionRequestV1, PersistentWorkspaceBackend,
+    K8sOrphanResourcesReport, KillPersistentWorkspaceRequestV1,
+    KubernetesPersistentWorkspaceBackend, PERSISTENT_WORKSPACE_SCHEMA_V1,
+    PersistentWorkspaceActionRequestV1, PersistentWorkspaceBackend,
     PersistentWorkspaceBackendError, PersistentWorkspaceC14RelayConfigV1,
     PersistentWorkspaceCheckpointResponseV1, PersistentWorkspaceDeleteResponseV1,
     PersistentWorkspaceListResponseV1, PersistentWorkspaceRecordV1, PersistentWorkspaceResourcesV1,

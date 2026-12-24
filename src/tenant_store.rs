@@ -637,6 +637,64 @@ mod mysql {
                 transient,
             ))
         }
+        pub(crate) fn owned_human_configuration_facts(
+            &self,
+            expected_revision: u64,
+            scope: &crate::identity::AuthorizedScopeV1,
+            transient: &Redactor,
+        ) -> Result<crate::audit::HumanConfigurationStoreFactsV1> {
+            self.block_verifying_audit(self.store.owned_human_configuration_facts(
+                expected_revision,
+                scope,
+                transient,
+            ))
+        }
+        pub(crate) fn owned_human_integrity(
+            &self,
+            expected_revision: u64,
+            scope: &crate::identity::AuthorizedScopeV1,
+            transient: &Redactor,
+        ) -> Result<crate::audit::retention::OwnedAuditIntegrity> {
+            self.block_verifying_audit(self.store.owned_human_integrity(
+                expected_revision,
+                scope,
+                transient,
+            ))
+        }
+        pub(crate) fn owned_human_quota(
+            &self,
+            expected_revision: u64,
+            scope: &crate::identity::AuthorizedScopeV1,
+            frame: &crate::audit::HumanUsageFrameV1,
+            policy: &crate::control::QuotaPolicyV1,
+            transient: &Redactor,
+        ) -> Result<crate::identity::HumanQuotaV1> {
+            self.block_verifying_audit(self.store.owned_human_quota(
+                expected_revision,
+                scope,
+                frame,
+                policy,
+                transient,
+            ))
+        }
+        pub(crate) fn owned_human_summary(
+            &self,
+            expected_revision: u64,
+            scope: &crate::identity::AuthorizedScopeV1,
+            frame: &crate::audit::HumanSummaryFrameV1,
+            window: crate::identity::SummaryWindowV1,
+            policy: &crate::control::QuotaPolicyV1,
+            transient: &Redactor,
+        ) -> Result<crate::identity::HumanSummaryV1> {
+            self.block_verifying_audit(self.store.owned_human_summary(
+                expected_revision,
+                scope,
+                frame,
+                window,
+                policy,
+                transient,
+            ))
+        }
     }
 
     #[cfg(test)]
