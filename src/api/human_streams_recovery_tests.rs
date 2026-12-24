@@ -220,7 +220,7 @@ async fn capacity_case(saturated: Saturated) -> Result<()> {
         ensure!(
             permits.len()
                 == match saturated {
-                    Saturated::Tenant => 4,
+                    Saturated::Tenant => store_io::TENANT_READ_CONCURRENCY,
                     Saturated::Shared => 32,
                 },
             "setup: production read capacity was not fully retained"

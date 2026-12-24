@@ -3250,7 +3250,7 @@ mod admission_tests {
             .await
             .unwrap();
         let observations = observe(state.tenants[1].store.sqlite_api().unwrap());
-        let _three_source_slots: Vec<_> = (0..3)
+        let _other_source_slots: Vec<_> = (0..(store_io::TENANT_READ_CONCURRENCY - 1))
             .map(|_| {
                 state.tenants[1]
                     .io

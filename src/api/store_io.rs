@@ -24,7 +24,7 @@ pub(super) struct Gate {
     conversation_auth_frequency: Mutex<(Instant, u32)>,
     session_stop_frequency: Mutex<(Instant, u32)>,
 }
-const TENANT_READ_CONCURRENCY: usize = 8;
+pub(crate) const TENANT_READ_CONCURRENCY: usize = 8;
 
 impl Gate {
     pub(super) fn new(shared: bool) -> Self {
