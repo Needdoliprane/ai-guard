@@ -94,15 +94,33 @@ fn recent_sync(
     let owned_profile = state.owned_human.is_some();
     let page = if let Some(owned) = &state.owned_human {
         let source = owned_context_source(state, proof, &tenant)?;
-        owned.recent(
-            source,
-            tenant.store.sqlite_api()?,
-            &scope,
-            &filter,
-            cursor.upper_event,
-            key.limit,
-            &proof.redactor,
-        )?
+        if let Ok(store) = tenant.store.sqlite_api() {
+            owned.recent(
+                source,
+                store,
+                &scope,
+                &filter,
+                cursor.upper_event,
+                key.limit,
+                &proof.redactor,
+            )?
+        } else {
+            let poll = owned.events_tenant(
+                source,
+                &tenant.store,
+                &scope,
+                &filter,
+                0,
+                cursor.upper_event,
+                key.limit,
+                &proof.redactor,
+            )?;
+            let mut page = poll
+                .page
+                .ok_or_else(|| store_failure(anyhow::anyhow!("owned events page unavailable")))?;
+            page.items.reverse();
+            page
+        }
     } else {
         tenant
             .store

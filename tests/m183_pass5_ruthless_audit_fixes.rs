@@ -685,3 +685,455 @@ async fn aud_p5_aiguard_003_010_011_015_aifm_orphan_scan_ttl_reaper_and_cookie_c
             .any(|(id, _)| *id == ws_id)
     );
 }
+
+#[cfg(feature = "mysql-storage")]
+mod pass5_mysql_ha_fixture {
+    use super::*;
+    use agentsandbox::{
+        audit::DEFAULT_GATEWAY_AUDIT_MAX_EVENTS_ARG,
+        control::QuotaPolicyV1,
+        human_authority::{
+            HumanAuthorityClosureV1, HumanAuthorityConfigurationV1, HumanAuthorityMarkerReceiptV1,
+            HumanConfigurationFileKindV1, HumanConfigurationFileV1, HumanMysqlSourceDescriptorV1,
+            HumanStorageProfileV1, HumanTenantPublicPoliciesV1, MysqlSourceBindingV1,
+            ResolvedHumanControlPublicV1, public_control_digest_v1,
+            startup::observe_human_storage_binding,
+        },
+        identity::{
+            HumanAccountV1, HumanCapabilityV1, IdentityChangeV1, IdentityMutationV1,
+            LegacyControlRoleV1, LocalCredentialV1, MembershipV1, PrincipalRefV1,
+            generate_local_credential,
+        },
+        model::{Event, StoredEvent},
+        mysql_storage::{
+            MysqlCredentials, MysqlEndpoint, MysqlOwnedPreparationRequest,
+            publish_owned_fresh_source, verify_owned_audit_chain,
+        },
+    };
+    use mysql_async::{Conn, OptsBuilder, SslOpts, TxOpts, prelude::Queryable};
+    use sha2::{Digest, Sha256};
+
+    fn compute_event_hash(row: &StoredEvent) -> anyhow::Result<String> {
+        let mut hash = Sha256::new();
+        hash.update(b"agentsandbox:audit:v1\0");
+        hash.update(row.seq.to_be_bytes());
+        let payload = serde_json::to_string(&row.event)?;
+        for value in [&row.received_at, &row.prev_hash, &payload] {
+            hash.update(value.as_bytes());
+            hash.update([0]);
+        }
+        Ok(hex::encode(hash.finalize()))
+    }
+
+    async fn insert_event(
+        tx: &mut mysql_async::Transaction<'_>,
+        head_seq: &mut i64,
+        head_hash: &mut String,
+        payload_bytes: &mut u64,
+        event: Event,
+    ) -> anyhow::Result<StoredEvent> {
+        event.validate()?;
+        let payload = serde_json::to_string(&event)?;
+        let mut stored = StoredEvent {
+            seq: *head_seq + 1,
+            received_at: event.timestamp.clone(),
+            prev_hash: head_hash.clone(),
+            hash: String::new(),
+            event,
+        };
+        stored.hash = compute_event_hash(&stored)?;
+        tx.exec_drop(
+            "INSERT INTO ai_guard_audit_event (seq,event_id,received_at,prev_hash,hash,payload)
+             VALUES (?,?,?,?,?,?)",
+            (
+                stored.seq,
+                &stored.event.id,
+                &stored.received_at,
+                &stored.prev_hash,
+                &stored.hash,
+                &payload,
+            ),
+        )
+        .await?;
+        *head_seq = stored.seq;
+        head_hash.clone_from(&stored.hash);
+        *payload_bytes += payload.len() as u64;
+        Ok(stored)
+    }
+
+    async fn insert_identity_mutation(
+        tx: &mut mysql_async::Transaction<'_>,
+        head_seq: &mut i64,
+        head_hash: &mut String,
+        payload_bytes: &mut u64,
+        revision: u64,
+        change: IdentityChangeV1,
+    ) -> anyhow::Result<StoredEvent> {
+        let mutation = IdentityMutationV1 {
+            version: 1,
+            operation_id: Uuid::new_v4().to_string(),
+            actor: PrincipalRefV1::LegacyControl {
+                credential_id: "pass5-mysql-ha-operator".into(),
+                role: LegacyControlRoleV1::Runner,
+            },
+            change,
+        };
+        let input_hash = mutation.input_hash()?;
+        let mut event = Event::new("control.identity.mutation");
+        event.data = json!({
+            "version": 1,
+            "authorization_revision": revision,
+            "input_hash": input_hash,
+            "mutation": mutation,
+        });
+        let stored = insert_event(tx, head_seq, head_hash, payload_bytes, event).await?;
+        tx.exec_drop(
+            "INSERT INTO ai_guard_identity_operations (operation_id,input_hash,event_seq) VALUES (?,?,?)",
+            (&mutation.operation_id, &input_hash, stored.seq),
+        )
+        .await?;
+        Ok(stored)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable TLS MySQL 8.4 fixture (AIGUARD_PASS5_MYSQL_HA_DIR)"]
+    async fn pass5_mysql_ha_owned_provision_and_verify_chain() {
+        let dir = PathBuf::from(
+            std::env::var("AIGUARD_PASS5_MYSQL_HA_DIR")
+                .expect("AIGUARD_PASS5_MYSQL_HA_DIR must point to private fixture dir"),
+        );
+        let cfg: Value = serde_json::from_slice(&fs::read(dir.join("prep.json")).unwrap()).unwrap();
+        let host = cfg["host"].as_str().unwrap();
+        let port = cfg["port"].as_u64().unwrap() as u16;
+        let database = cfg["database"].as_str().unwrap();
+        let tenant_id = cfg["tenant_id"].as_str().unwrap();
+        let op_user = cfg["operator_username"].as_str().unwrap();
+        let rt_user = cfg["runtime_username"].as_str().unwrap();
+        let server_uuid = Uuid::parse_str(cfg["server_uuid"].as_str().unwrap()).unwrap();
+        let namespace_id = Uuid::parse_str(cfg["namespace_id"].as_str().unwrap()).unwrap();
+        let operation_id = Uuid::parse_str(cfg["operation_id"].as_str().unwrap()).unwrap();
+        let installation_id = Uuid::parse_str(cfg["installation_id"].as_str().unwrap()).unwrap();
+        let source_id = Uuid::parse_str(cfg["source_id"].as_str().unwrap()).unwrap();
+
+        let ca_pem = fs::read(dir.join("ca.pem")).unwrap();
+        let op_pw = fs::read_to_string(dir.join("operator.pw"))
+            .unwrap()
+            .trim()
+            .to_owned();
+
+        let make_request = || MysqlOwnedPreparationRequest {
+            tenant_id,
+            namespace_id,
+            schema_version: 15,
+            server_uuid,
+            operation_id,
+            installation_id,
+            source_id,
+        };
+        let pub_receipt = publish_owned_fresh_source(
+            MysqlEndpoint {
+                host,
+                port,
+                database,
+                username: op_user,
+            },
+            MysqlCredentials {
+                password: &op_pw,
+                ca_pem: &ca_pem,
+                client_identity: None,
+            },
+            make_request(),
+        )
+        .await
+        .expect("publish_owned_fresh_source must succeed");
+
+        let tls = SslOpts::default()
+            .with_disable_built_in_roots(true)
+            .with_root_certs(vec![ca_pem.clone().into()]);
+        let opts = OptsBuilder::default()
+            .ip_or_hostname(host)
+            .tcp_port(port)
+            .db_name(Some(database))
+            .user(Some(op_user))
+            .pass(Some(op_pw.as_str()))
+            .prefer_socket(false)
+            .ssl_opts(Some(tls));
+        let mut conn = Conn::new(opts).await.expect("connect operator MySQL TLS");
+        let anchor_hash: String = conn
+            .query_first("SELECT hash FROM ai_guard_audit_event WHERE seq = 2")
+            .await
+            .unwrap()
+            .expect("anchor seq=2 hash");
+
+        let mut tx = conn.start_transaction(TxOpts::new()).await.unwrap();
+        let (mut head_seq, mut head_hash, mut payload_bytes): (i64, String, u64) = tx
+            .query_first(
+                "SELECT head_seq, head_hash, payload_bytes FROM ai_guard_audit_state WHERE singleton=1 FOR UPDATE",
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        let token = generate_local_credential().unwrap();
+        let token_digest = hex::encode(Sha256::digest(token.as_bytes()));
+        let principal = PrincipalRefV1::HumanLocal {
+            installation_id: installation_id.to_string(),
+            account_id: Uuid::new_v4().to_string(),
+        };
+        let principal_key = principal.key().unwrap();
+
+        let account = HumanAccountV1 {
+            version: 1,
+            principal: principal.clone(),
+            display_name: "Admin MySQL HA".into(),
+            revision: 1,
+            active: true,
+        };
+        let ev_acc = insert_identity_mutation(
+            &mut tx,
+            &mut head_seq,
+            &mut head_hash,
+            &mut payload_bytes,
+            1,
+            IdentityChangeV1::Account {
+                expected_revision: 0,
+                account: account.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        tx.exec_drop(
+            "INSERT INTO ai_guard_identity_accounts (principal_key,payload_json,event_seq) VALUES (?,?,?)",
+            (&principal_key, serde_json::to_vec(&account).unwrap(), ev_acc.seq),
+        )
+        .await
+        .unwrap();
+
+        let cred = LocalCredentialV1 {
+            version: 1,
+            credential_id: Uuid::new_v4().to_string(),
+            principal: principal.clone(),
+            sha256_digest: token_digest.clone(),
+            revision: 1,
+            active: true,
+            expires_at: None,
+        };
+        let ev_cred = insert_identity_mutation(
+            &mut tx,
+            &mut head_seq,
+            &mut head_hash,
+            &mut payload_bytes,
+            2,
+            IdentityChangeV1::Credential {
+                expected_revision: 0,
+                binding: cred.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        tx.exec_drop(
+            "INSERT INTO ai_guard_identity_credentials (credential_id,principal_key,digest,active,payload_json,event_seq) VALUES (?,?,?,1,?,?)",
+            (
+                &cred.credential_id,
+                &principal_key,
+                &cred.sha256_digest,
+                serde_json::to_vec(&cred).unwrap(),
+                ev_cred.seq,
+            ),
+        )
+        .await
+        .unwrap();
+
+        let membership = MembershipV1 {
+            version: 1,
+            membership_id: Uuid::new_v4().to_string(),
+            principal: principal.clone(),
+            tenant_id: tenant_id.to_owned(),
+            organization_scope: "Entreprise A".into(),
+            revision: 1,
+            active: true,
+            capabilities: [
+                HumanCapabilityV1::ReadMetadata,
+                HumanCapabilityV1::ReadContent,
+                HumanCapabilityV1::Export,
+                HumanCapabilityV1::ReadTenantMetadata,
+                HumanCapabilityV1::ReadMemberships,
+                HumanCapabilityV1::ManageMemberships,
+                HumanCapabilityV1::ManageGrants,
+                HumanCapabilityV1::ReadBrokerRegistry,
+                HumanCapabilityV1::ReadWorkerRegistry,
+                HumanCapabilityV1::ReadConfiguration,
+                HumanCapabilityV1::ApproveLaunch,
+                HumanCapabilityV1::ApproveEgress,
+                HumanCapabilityV1::LaunchSession,
+                HumanCapabilityV1::SendSessionMessage,
+                HumanCapabilityV1::StopSession,
+                HumanCapabilityV1::SettleExecution,
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let ev_mem = insert_identity_mutation(
+            &mut tx,
+            &mut head_seq,
+            &mut head_hash,
+            &mut payload_bytes,
+            3,
+            IdentityChangeV1::Membership {
+                expected_revision: 0,
+                membership: membership.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        tx.exec_drop(
+            "INSERT INTO ai_guard_identity_memberships (membership_id,principal_key,organization_scope,active,payload_json,event_seq) VALUES (?,?,?,1,?,?)",
+            (
+                &membership.membership_id,
+                &principal_key,
+                &membership.organization_scope,
+                serde_json::to_vec(&membership).unwrap(),
+                ev_mem.seq,
+            ),
+        )
+        .await
+        .unwrap();
+
+        tx.exec_drop(
+            "UPDATE ai_guard_identity_meta SET authorization_revision=3 WHERE singleton=1 AND authorization_revision=0",
+            (),
+        )
+        .await
+        .unwrap();
+        tx.exec_drop(
+            "UPDATE ai_guard_audit_state SET head_seq=?,head_hash=?,payload_bytes=? WHERE singleton=1",
+            (head_seq, &head_hash, payload_bytes),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        conn.disconnect().await.unwrap();
+
+        let chain_receipt = verify_owned_audit_chain(
+            MysqlEndpoint {
+                host,
+                port,
+                database,
+                username: op_user,
+            },
+            MysqlCredentials {
+                password: &op_pw,
+                ca_pem: &ca_pem,
+                client_identity: None,
+            },
+            make_request(),
+        )
+        .await
+        .expect("verify_owned_audit_chain must pass after identity mutations");
+        assert_eq!(chain_receipt.head_seq, 8);
+        assert_eq!(pub_receipt.target_schema_version, 15);
+
+        let registry_path = dir.join("tenants.json");
+        let registry = json!({
+            "version": 1,
+            "tenants": [{
+                "tenant_id": tenant_id,
+                "storage": {
+                    "backend": "mysql",
+                    "host": host,
+                    "port": port,
+                    "database": database,
+                    "username": rt_user,
+                    "namespace": namespace_id,
+                    "password_file": dir.join("runtime.pw"),
+                    "ca_file": dir.join("ca.pem"),
+                    "authentication": {"mode": "password"},
+                    "owned_source": {
+                        "schema_version": 15,
+                        "server_uuid": server_uuid,
+                        "operation_id": operation_id,
+                        "installation_id": installation_id,
+                        "source_id": source_id
+                    }
+                }
+            }]
+        });
+        fs::write(
+            &registry_path,
+            serde_json::to_vec_pretty(&registry).unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&registry_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let max_events: u64 = DEFAULT_GATEWAY_AUDIT_MAX_EVENTS_ARG.parse().unwrap();
+        let quota = QuotaPolicyV1::default();
+        let resolved = ResolvedHumanControlPublicV1::resolve(
+            1,
+            max_events,
+            [HumanTenantPublicPoliciesV1 {
+                tenant_id,
+                worker_quota: &quota,
+                audit_capacity_policy: None,
+                workload_audit_policy: None,
+                relay_retention_policy: None,
+                source16_egress_limits: None,
+                held_create_policy: None,
+                session_reservation_policy: None,
+                session_recovery_policy: None,
+                session_control_recovery_policy: None,
+            }],
+            None,
+        )
+        .unwrap();
+        let public_config_digest = public_control_digest_v1(&resolved).unwrap();
+        let mut closure = HumanAuthorityClosureV1 {
+            version: 1,
+            installation_id,
+            closure_id: Uuid::new_v4(),
+            closure_revision: 1,
+            closure_digest: String::new(),
+            sources: Vec::new(),
+            configuration: HumanAuthorityConfigurationV1 {
+                control_config_revision: 1,
+                public_config_digest,
+                oidc: None,
+                files: vec![HumanConfigurationFileV1 {
+                    kind: HumanConfigurationFileKindV1::ControlConfiguration,
+                    storage_binding: observe_human_storage_binding(&registry_path).unwrap(),
+                }],
+            },
+            supported_storage_profile: HumanStorageProfileV1::LocalPosixFlockV1,
+            mysql_sources: vec![HumanMysqlSourceDescriptorV1 {
+                source_id,
+                installation_id,
+                durable_namespace_id: namespace_id,
+                tenant_id: tenant_id.to_owned(),
+                storage_binding: MysqlSourceBindingV1 {
+                    server_uuid,
+                    schema: database.to_owned(),
+                    host: host.to_owned(),
+                    port,
+                },
+                required_format: 15,
+                authority_marker_receipt: HumanAuthorityMarkerReceiptV1 {
+                    seq: 2,
+                    hash: anchor_hash,
+                },
+            }],
+        };
+        closure.closure_digest = closure.compute_digest().unwrap();
+        let closure_dir = dir.join("closure");
+        fs::create_dir_all(closure_dir.join("initial-operator")).unwrap();
+        fs::set_permissions(&closure_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let manifest_path = closure_dir.join("manifest.json");
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&closure).unwrap()).unwrap();
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let cred_path = closure_dir.join("initial-operator").join("credential");
+        fs::write(&cred_path, &token).unwrap();
+        fs::set_permissions(&cred_path, fs::Permissions::from_mode(0o600)).unwrap();
+        println!(
+            "MYSQL_HA_OWNED_PROVISIONED head_seq={}",
+            chain_receipt.head_seq
+        );
+    }
+}

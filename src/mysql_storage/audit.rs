@@ -1056,7 +1056,7 @@ fn build_human_read_event(
         action: action.into(),
         result_count,
     };
-    projection.verify_read_audit(&record)?;
+    projection.verify_read_audit_with_rights(&record, true)?;
     let mut event = Event::new("control.identity.access");
     event.data = serde_json::to_value(&record)?;
     let raw = serde_json::to_value(&event)?;

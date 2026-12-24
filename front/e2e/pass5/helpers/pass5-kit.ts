@@ -349,15 +349,23 @@ export interface Pass5Session {
 async function loginLocalHuman(
   page: Page,
   profile: Pass5Profile,
-  username: string,
-  password: string,
+  _username: string,
+  token: string,
   preferredMode: "administration" | "personal",
 ): Promise<void> {
+  if (!token.trim()) {
+    throw new Error("Missing local operator token (OVPT_LOCAL_PASSWORD) for local-sqlite / mysql-ha login");
+  }
   await page.goto(profile.baseUrl, { waitUntil: "domcontentloaded" });
-  await expect(page.getByTestId("login-username")).toBeVisible({ timeout: 20_000 });
-  await page.getByTestId("login-username").fill(username);
-  await page.getByTestId("login-password").fill(password);
-  await page.getByTestId("login-submit").click();
+  await page.waitForSelector('[data-testid="login-token-input"], [data-testid="login-local-toggle"]', {
+    timeout: 20_000,
+  });
+  if ((await page.getByTestId("login-token-input").count()) === 0) {
+    await page.getByTestId("login-local-toggle").click();
+  }
+  await expect(page.getByTestId("login-token-input")).toBeVisible({ timeout: 20_000 });
+  await page.getByTestId("login-token-input").fill(token);
+  await page.getByTestId("login-token-submit").click();
   await page.waitForSelector(
     '[data-testid="primary-nav"], [data-testid="context-enter-administration"], [data-testid="context-enter-personal"]',
     { timeout: 25_000 },

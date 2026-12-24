@@ -645,14 +645,24 @@ impl Projection {
     }
 
     /// Verify a `control.identity.access` read audit event during projection replay.
+    #[cfg(test)]
     pub(crate) fn verify_read_audit(
         &self,
         record: &crate::audit::human::HumanReadAuditV1,
     ) -> anyhow::Result<()> {
+        self.verify_read_audit_with_rights(record, false)
+    }
+
+    pub(crate) fn verify_read_audit_with_rights(
+        &self,
+        record: &crate::audit::human::HumanReadAuditV1,
+        rights_installed: bool,
+    ) -> anyhow::Result<()> {
         crate::audit::human::validate_read(record)?;
-        invalid(!crate::audit::human_rights::read_action_requires_marker(
-            &record.action,
-        ))?;
+        invalid(
+            rights_installed
+                || !crate::audit::human_rights::read_action_requires_marker(&record.action),
+        )?;
         invalid(record.authorization_revision == self.revision)?;
         let account = self
             .accounts

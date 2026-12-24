@@ -11,7 +11,7 @@ use agentsandbox::persistent_session::{
     PersistentSessionPageRequestV2, PersistentSessionRecordV1, PersistentSessionStateV1,
     pack_persistent_session_page_v2,
 };
-use mysql_async::{Opts, Pool, prelude::Queryable};
+use mysql_async::{Opts, OptsBuilder, Pool, SslOpts, prelude::Queryable};
 use std::collections::HashSet;
 use uuid::Uuid;
 
@@ -20,6 +20,20 @@ fn mysql_url() -> Option<String> {
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
+}
+
+fn mysql_opts(url: &str) -> Opts {
+    let base = Opts::from_url(url).unwrap();
+    if let Ok(ca_path) = std::env::var("AIGUARD_FIAB046_MYSQL_CA_FILE")
+        && !ca_path.trim().is_empty()
+    {
+        let ca_bytes = std::fs::read(ca_path.trim()).expect("read AIGUARD_FIAB046_MYSQL_CA_FILE");
+        let tls = SslOpts::default()
+            .with_disable_built_in_roots(true)
+            .with_root_certs(vec![ca_bytes.into()]);
+        return Opts::from(OptsBuilder::from_opts(base).ssl_opts(tls));
+    }
+    base
 }
 
 fn deterministic_uuid(seed: u64, index: usize) -> Uuid {
@@ -132,7 +146,7 @@ async fn fiab_046_mysql_all_cardinalities_reopen_interpage_and_ha_get_lock() {
 
     for (case_idx, &(count, long_emoji, limit, max_bytes)) in cases.iter().enumerate() {
         let tenant_id = format!("tenant-mysql-c{case_idx}-{count}");
-        let opts = Opts::from_url(&url).unwrap();
+        let opts = mysql_opts(&url);
         let store = MySqlPersistentSessionStore::connect_and_init(opts.clone())
             .await
             .unwrap();
@@ -261,7 +275,7 @@ async fn fiab_046_mysql_all_cardinalities_reopen_interpage_and_ha_get_lock() {
 
     // Inter-page head insertion + cursor deletion + upcoming deletion on real MySQL 8.4
     let mut_tenant = "tenant-mysql-interpage";
-    let opts = Opts::from_url(&url).unwrap();
+    let opts = mysql_opts(&url);
     let store = MySqlPersistentSessionStore::connect_and_init(opts.clone())
         .await
         .unwrap();

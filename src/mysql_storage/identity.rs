@@ -71,6 +71,7 @@ async fn schema_counts(tx: &mut Transaction<'_>) -> Result<(u64, u64)> {
 
 #[derive(Clone)]
 pub(super) struct Replay {
+    schema_version: i64,
     genesis_seq: i64,
     genesis_hash: String,
     seen_genesis: bool,
@@ -142,7 +143,17 @@ impl Replay {
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
             "invalid MySQL identity capability marker"
         );
+        let schema_version: i64 = tx
+            .query_first::<Row, _>(
+                "SELECT schema_version FROM ai_guard_audit_state WHERE singleton=1 LIMIT 1",
+            )
+            .await
+            .map_err(driver_error)?
+            .map(decode_row::<i64>)
+            .transpose()?
+            .unwrap_or(1);
         Ok(Some(Self {
+            schema_version,
             genesis_seq,
             genesis_hash,
             seen_genesis: false,
@@ -184,7 +195,14 @@ impl Replay {
                 );
                 let record = Record::decode_replay(&event.data)
                     .map_err(|_| anyhow::anyhow!("invalid MySQL identity mutation payload"))?;
-                require_replay_capabilities(&record.mutation, 4, false, false, false)?;
+                let owned_modern = matches!(self.schema_version, 14 | 15);
+                require_replay_capabilities(
+                    &record.mutation,
+                    if owned_modern { self.schema_version } else { 4 },
+                    owned_modern,
+                    owned_modern,
+                    owned_modern,
+                )?;
                 self.projection
                     .apply(&record.mutation, tenant, stored.seq)?;
                 record.verify_revision(&self.projection)?;
@@ -200,7 +218,10 @@ impl Replay {
                 let record: crate::audit::human::HumanReadAuditV1 =
                     serde_json::from_value(event.data.clone())
                         .map_err(|_| anyhow::anyhow!("invalid MySQL identity access payload"))?;
-                self.projection.verify_read_audit(&record)?;
+                self.projection.verify_read_audit_with_rights(
+                    &record,
+                    matches!(self.schema_version, 14 | 15),
+                )?;
             }
             _ => anyhow::bail!("unsupported MySQL identity event kind"),
         }

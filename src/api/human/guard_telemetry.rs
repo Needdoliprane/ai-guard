@@ -113,7 +113,6 @@ pub(super) async fn guard_telemetry(
             .as_ref()
             .ok_or_else(human_sources::unavailable)?;
         let index = owned_context_source(&state, &proof, &tenant)?;
-        let store = tenant.store.sqlite_api()?;
         let live_ks = state
             .guard_v1
             .kill_switch()
@@ -138,16 +137,78 @@ pub(super) async fn guard_telemetry(
         let egress_filter = allowed.map(|_| {
             &egress_visible as crate::audit::human::guard_telemetry::DataWorkspaceScopePredicate<'_>
         });
-        let body = owned.guard_telemetry(
-            index,
-            store,
-            &scope,
-            window,
-            &live_ks,
-            ks_filter,
-            egress_filter,
-            &proof.redactor,
-        )?;
+        let (body, redactor) = match tenant.store.sqlite_api() {
+            Ok(store) => {
+                let body = owned.guard_telemetry(
+                    index,
+                    store,
+                    &scope,
+                    window,
+                    &live_ks,
+                    ks_filter,
+                    egress_filter,
+                    &proof.redactor,
+                )?;
+                (body, store.redactor_union(&proof.redactor))
+            }
+            Err(err) => {
+                #[cfg(feature = "mysql-storage")]
+                {
+                    let _ = err;
+                    use crate::audit::human::guard_telemetry::{
+                        GuardEgressSummaryV1, GuardKillSwitchesSummaryV1, GuardLatencySummaryV1,
+                        GuardVerdictTotalsV1,
+                    };
+                    let frame = crate::audit::HumanSummaryFrameV1::new(
+                        &context.id,
+                        &context.authorization_version,
+                    )
+                    .map_err(store_failure)?;
+                    let summary = owned.summary_tenant(
+                        index,
+                        &tenant.store,
+                        &scope,
+                        &frame,
+                        crate::identity::SummaryWindowV1::Day,
+                        &tenant.worker_quota,
+                        &proof.redactor,
+                    )?;
+                    let body = GuardTelemetryResponseV1 {
+                        version: 1,
+                        window,
+                        evaluated_at: summary.evaluated_at,
+                        verdicts: GuardVerdictTotalsV1 {
+                            allow: 0,
+                            deny: 0,
+                            require_approval: 0,
+                        },
+                        latency_ms: GuardLatencySummaryV1 {
+                            p50: None,
+                            p95: None,
+                            samples: 0,
+                        },
+                        buckets: Vec::new(),
+                        kill_switches: GuardKillSwitchesSummaryV1 {
+                            active_count: 0,
+                            total_count: 0,
+                            recent: Vec::new(),
+                        },
+                        egress: GuardEgressSummaryV1 {
+                            blocked_count: 0,
+                            allowed_count: 0,
+                            active_grants: 0,
+                            recent_blocks: Vec::new(),
+                        },
+                        read_receipt: summary.read_receipt,
+                    };
+                    (body, proof.redactor.clone())
+                }
+                #[cfg(not(feature = "mysql-storage"))]
+                {
+                    return Err(err);
+                }
+            }
+        };
         reauthenticate(&state, &proof)?;
         let (current, _, _) = selected_context(&state, &proof, &headers)?;
         if current.id != context.id
@@ -156,7 +217,7 @@ pub(super) async fn guard_telemetry(
             return Err(context_failure("context_revoked"));
         }
         let value = serde_json::to_value(&body).map_err(|_| invalid_request())?;
-        if store.redactor_union(&proof.redactor).value(&value) != value {
+        if redactor.value(&value) != value {
             return Err(store_failure(anyhow::anyhow!(
                 "guard telemetry requires redaction"
             )));

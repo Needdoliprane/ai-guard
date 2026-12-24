@@ -2394,10 +2394,14 @@ fn identity_sync(
         let revision = snapshot
             .authorization_revision
             .ok_or_else(|| context_failure("context_revoked"))?;
+        #[cfg(feature = "mysql-storage")]
+        let is_owned_mysql = state.owned_human.is_some() && tenant.store.mysql().is_some();
+        #[cfg(not(feature = "mysql-storage"))]
+        let is_owned_mysql = false;
         let facts = OperationFactsV1 {
             native_event_content: snapshot.native_event_content,
             owned_profile: state.owned_human.is_some(),
-            human_rights_marker: snapshot.human_rights_marker,
+            human_rights_marker: snapshot.human_rights_marker || is_owned_mysql,
         };
         for mut member in snapshot.memberships {
             if let Some(ceiling) = proof.ceiling() {

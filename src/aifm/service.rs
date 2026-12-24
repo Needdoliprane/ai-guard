@@ -1814,7 +1814,6 @@ impl AifmService {
                 .map_err(|_| AifmServiceError::new(AifmErrorCodeV1::InvalidRequest))?;
         }
         let effective_tenant = self.resolve_effective_tenant(identity, None)?;
-        let _checkpoint = WorkspaceTransition::reserve(&self.workspace_transitions, workspace_id)?;
         let Some(record) = self.store.get_persistent_workspace(
             self.installation_id,
             effective_tenant,
@@ -2022,7 +2021,6 @@ impl AifmService {
             return Err(AifmServiceError::new(AifmErrorCodeV1::InvalidRequest));
         }
         let effective_tenant = self.resolve_effective_tenant(identity, None)?;
-        let _checkpoint = WorkspaceTransition::reserve(&self.workspace_transitions, workspace_id)?;
         let Some(record) = self.store.get_persistent_workspace(
             self.installation_id,
             effective_tenant,
