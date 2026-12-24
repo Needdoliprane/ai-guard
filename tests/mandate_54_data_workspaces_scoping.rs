@@ -569,6 +569,7 @@ impl M54Harness {
                 runner_token: Some(GUARD_RUNNER_TOKEN.into()),
                 viewer_token: None,
                 mtls_allowed_identities: Vec::new(),
+                peer_credentials: Vec::new(),
                 rules: GuardV1PolicyRules {
                     profile: GuardProfileMode::Review,
                     ..GuardV1PolicyRules::default()

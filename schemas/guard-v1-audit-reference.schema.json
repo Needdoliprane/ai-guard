@@ -22,7 +22,7 @@
     "expires_at_ms"
   ],
   "properties": {
-    "schema_version": { "const": "unleash.guard.v1" },
+    "schema_version": { "enum": ["unleash.guard.v1", "unleash.guard.v1.1"] },
     "audit_id": { "type": "string", "minLength": 1, "maxLength": 256 },
     "kind": { "enum": ["evaluate", "revocation"] },
     "status": { "enum": ["committed", "expired", "superseded"] },

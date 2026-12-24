@@ -223,6 +223,7 @@ async fn p1_1_guard_revocation_succeeds_under_sqlite_outage_and_catches_up_durab
             runner_token: None,
             viewer_token: None,
             mtls_allowed_identities: Vec::new(),
+            peer_credentials: Vec::new(),
             rules: GuardV1PolicyRules {
                 policy_revision: 12,
                 profile: GuardProfileMode::Strict,
@@ -662,6 +663,7 @@ async fn ui_2026_gaps_1_through_4_end_to_end_via_dashboard_proxy() {
             runner_token: Some(RUNNER_TOKEN.into()),
             viewer_token: Some(VIEWER_TOKEN.into()),
             mtls_allowed_identities: Vec::new(),
+            peer_credentials: Vec::new(),
             rules: GuardV1PolicyRules {
                 policy_revision: 12,
                 profile: GuardProfileMode::Strict,
@@ -1644,6 +1646,7 @@ async fn phase3b_persistent_sessions_http_routes_and_live_kill_switch_bridge() {
             runner_token: Some(RUNNER_TOKEN.into()),
             viewer_token: Some(VIEWER_TOKEN.into()),
             mtls_allowed_identities: Vec::new(),
+            peer_credentials: Vec::new(),
             rules: GuardV1PolicyRules {
                 policy_revision: 1,
                 profile: GuardProfileMode::Strict,
@@ -2345,6 +2348,7 @@ async fn pnc_g1_durable_revocation_spool_survives_cold_restart_and_pnc_g2_l7_rat
                 runner_token: Some(RUNNER_TOKEN.into()),
                 viewer_token: Some(VIEWER_TOKEN.into()),
                 mtls_allowed_identities: Vec::new(),
+                peer_credentials: Vec::new(),
                 rules: GuardV1PolicyRules {
                     policy_revision: 1,
                     profile: GuardProfileMode::Strict,

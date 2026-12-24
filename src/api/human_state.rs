@@ -640,7 +640,7 @@ impl ContextRegistry {
                                     || member
                                         .capabilities
                                         .iter()
-                                        .any(|cap| cap.is_administration()))
+                                        .any(|cap| cap.opens_administration_context()))
                         })
                 });
             if revoked_credential || revoked_scope {

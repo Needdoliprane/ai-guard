@@ -31,6 +31,16 @@ impl HumanUsageFrameV1 {
             authorization_version: authorization_version.into(),
         })
     }
+
+    #[cfg(feature = "mysql-storage")]
+    pub(crate) fn context_id(&self) -> &str {
+        &self.context_id
+    }
+
+    #[cfg(feature = "mysql-storage")]
+    pub(crate) fn authorization_version(&self) -> &str {
+        &self.authorization_version
+    }
 }
 
 pub(crate) struct HumanUsageStorePageV1 {

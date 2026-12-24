@@ -117,6 +117,7 @@ fn single_tenant_app(
             runner_token: None,
             viewer_token: None,
             mtls_allowed_identities: Vec::new(),
+            peer_credentials: Vec::new(),
             rules,
         },
     );
@@ -1355,6 +1356,7 @@ async fn aig_v1_08_durable_revocations_survive_restart() {
                 runner_token: None,
                 viewer_token: None,
                 mtls_allowed_identities: Vec::new(),
+                peer_credentials: Vec::new(),
                 rules: default_test_rules(),
             },
         );
@@ -1880,6 +1882,7 @@ async fn aig_v1_11_rbac_runner_vs_viewer_and_multi_tenant_isolation() {
             runner_token: None,
             viewer_token: None,
             mtls_allowed_identities: Vec::new(),
+            peer_credentials: Vec::new(),
             rules: default_test_rules(),
         },
     );
@@ -1894,6 +1897,7 @@ async fn aig_v1_11_rbac_runner_vs_viewer_and_multi_tenant_isolation() {
             runner_token: None,
             viewer_token: None,
             mtls_allowed_identities: Vec::new(),
+            peer_credentials: Vec::new(),
             rules: default_test_rules(),
         },
     );
@@ -2456,6 +2460,7 @@ async fn aig_v1_13_real_tls13_mtls_hmac_and_legacy_non_regression() {
             runner_token: None,
             viewer_token: None,
             mtls_allowed_identities: vec!["unleash-tenant-a".into()],
+            peer_credentials: Vec::new(),
             rules: default_test_rules(),
         },
     );

@@ -246,7 +246,7 @@ async fn list_sandboxes(
     let Some(service) = state.aifm.as_ref().cloned() else {
         return Ok(Json(empty_disabled_response()));
     };
-    let Ok(tenant_uuid) = Uuid::parse_str(&caller.tenant_id) else {
+    let Some(tenant_uuid) = service.resolve_human_tenant_uuid(&caller.tenant_id) else {
         return Ok(Json(empty_disabled_response()));
     };
     let mut resp = service
@@ -297,7 +297,7 @@ async fn kill_sandbox(
             "none",
         ));
     };
-    let Ok(tenant_uuid) = Uuid::parse_str(&caller.tenant_id) else {
+    let Some(tenant_uuid) = service.resolve_human_tenant_uuid(&caller.tenant_id) else {
         return Err(failure(
             StatusCode::FORBIDDEN,
             "permission_denied",
@@ -322,6 +322,30 @@ async fn kill_sandbox(
         )
         .await
         .map_err(map_aifm_error)?;
+    let revocation_id = format!("human-eph-kill-{}", Uuid::new_v4());
+    if caller.tenant_id != tenant_uuid.to_string() {
+        state
+            .kill_switch()
+            .activate(crate::guard_v1::kill_switch::KillSwitchRecord {
+                revocation_id: revocation_id.clone(),
+                scope: crate::guard_v1::kill_switch::KillSwitchScope::Mission {
+                    tenant_id: caller.tenant_id.clone(),
+                    mission_id: view.mission_id,
+                },
+                reason: reason.clone(),
+                actor_id: caller.principal_id.clone(),
+                revoked_at_ms: chrono::Utc::now().timestamp_millis(),
+            });
+    }
+    crate::api::guard_v1::record_durable_mission_revocation(
+        &state,
+        &caller.tenant_id,
+        view.mission_id,
+        revocation_id,
+        caller.principal_id,
+        reason,
+    )
+    .await;
     Ok(Json(view))
 }
 

@@ -28,6 +28,8 @@ pub(crate) const PERSISTENT_WORKSPACE_PAUSE_ROUTE: &str =
     "/human/persistent-workspaces/{workspace_id}/pause";
 pub(crate) const PERSISTENT_WORKSPACE_KILL_ROUTE: &str =
     "/human/persistent-workspaces/{workspace_id}/kill";
+pub(crate) const PERSISTENT_WORKSPACE_UI_TICKET_ROUTE: &str =
+    "/human/persistent-workspaces/{workspace_id}/ui-ticket";
 pub(crate) const DATA_WORKSPACE_KILL_SWITCH_ROUTE: &str =
     "/human/data-workspaces/{data_workspace_id}/kill-switch";
 
@@ -41,6 +43,7 @@ pub(in crate::api) fn is_persistent_workspace_human_template(template: &str) -> 
             PERSISTENT_WORKSPACES_ROUTE
                 | PERSISTENT_WORKSPACE_PAUSE_ROUTE
                 | PERSISTENT_WORKSPACE_KILL_ROUTE
+                | PERSISTENT_WORKSPACE_UI_TICKET_ROUTE
                 | DATA_WORKSPACE_KILL_SWITCH_ROUTE
         )
     )
@@ -57,6 +60,11 @@ pub(in crate::api) fn routes() -> Router<GatewayState> {
         .route(
             PERSISTENT_WORKSPACE_KILL_ROUTE,
             post(kill_workspace)
+                .layer(axum::extract::DefaultBodyLimit::max(CONTROL_BODY_MAX_BYTES)),
+        )
+        .route(
+            PERSISTENT_WORKSPACE_UI_TICKET_ROUTE,
+            post(issue_ui_ticket)
                 .layer(axum::extract::DefaultBodyLimit::max(CONTROL_BODY_MAX_BYTES)),
         )
         .route(
@@ -274,7 +282,7 @@ async fn list_workspaces(
             items: Vec::new(),
         }));
     };
-    let Ok(tenant_uuid) = Uuid::parse_str(&caller.tenant_id) else {
+    let Some(tenant_uuid) = service.resolve_human_tenant_uuid(&caller.tenant_id) else {
         return Ok(Json(HumanPersistentWorkspaceListResponseV1 {
             schema_version: PERSISTENT_WORKSPACE_SCHEMA_V1.to_owned(),
             items: Vec::new(),
@@ -340,7 +348,7 @@ async fn pause_workspace(
             "none",
         ));
     };
-    let Ok(tenant_uuid) = Uuid::parse_str(&caller.tenant_id) else {
+    let Some(tenant_uuid) = service.resolve_human_tenant_uuid(&caller.tenant_id) else {
         return Err(failure(
             StatusCode::FORBIDDEN,
             "permission_denied",
@@ -399,7 +407,7 @@ async fn kill_workspace(
             "none",
         ));
     };
-    let Ok(tenant_uuid) = Uuid::parse_str(&caller.tenant_id) else {
+    let Some(tenant_uuid) = service.resolve_human_tenant_uuid(&caller.tenant_id) else {
         return Err(failure(
             StatusCode::FORBIDDEN,
             "permission_denied",
@@ -428,6 +436,63 @@ async fn kill_workspace(
             required_owner.as_deref(),
             &reason,
             req.remove_volume,
+            &ks,
+            &|id, slug| allowed.as_ref().is_none_or(|a| a.allows(id, slug)),
+        )
+    })
+    .await
+    .map_err(|_| {
+        failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            "Persistent workspace service unavailable.",
+            "retry",
+        )
+    })?
+    .map_err(map_aifm_error)?;
+    Ok(Json(resp))
+}
+
+async fn issue_ui_ticket(
+    proof: VerifiedHuman,
+    State(state): State<GatewayState>,
+    Path(workspace_raw): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult<Json<crate::aifm::UiTicketResponseV1>> {
+    let workspace_id = parse_workspace_id(&workspace_raw)?;
+    let (context, caller) = resolve_caller(&state, &proof, &headers, false).await?;
+    let Some(service) = state.aifm.as_ref().cloned() else {
+        return Err(failure(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Persistent workspaces are not active on this gateway.",
+            "none",
+        ));
+    };
+    let Some(tenant_uuid) = service.resolve_human_tenant_uuid(&caller.tenant_id) else {
+        return Err(failure(
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            "Tenant is not bound to this persistent workspace installation.",
+            "review_permissions",
+        ));
+    };
+    verify_still_active(&state, &proof, &headers, &context).await?;
+    let required_owner = if caller.is_admin {
+        None
+    } else {
+        Some(caller.principal_id.clone())
+    };
+    let actor_id = caller.principal_id;
+    let ks = Arc::clone(state.kill_switch());
+    let allowed = proof.authorized_data_workspaces().cloned();
+    let resp = tokio::task::spawn_blocking(move || {
+        service.issue_persistent_workspace_ui_ticket_for_human(
+            tenant_uuid,
+            workspace_id,
+            &actor_id,
+            None,
+            required_owner.as_deref(),
             &ks,
             &|id, slug| allowed.as_ref().is_none_or(|a| a.allows(id, slug)),
         )
@@ -481,7 +546,7 @@ async fn kill_data_workspace(
             "none",
         ));
     };
-    let Ok(tenant_uuid) = Uuid::parse_str(&caller.tenant_id) else {
+    let Some(tenant_uuid) = service.resolve_human_tenant_uuid(&caller.tenant_id) else {
         return Err(failure(
             StatusCode::FORBIDDEN,
             "permission_denied",

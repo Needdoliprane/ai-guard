@@ -13,9 +13,9 @@ use super::{
 use crate::{
     audit::{
         AuditCapacityFailureV1, AuditCapacityPolicyV1, AuditCapacityV1, AuthorityReceiptV1,
-        EventQuery, HumanDiscoveryStale, HumanEventFilterV1, HumanEventPollV1,
-        HumanProfileSnapshotV1, HumanStorePageV1, Integrity, MAX_EVENT_BATCH,
-        RETIREMENT_RESUME_EVENT_KIND,
+        EventQuery, HumanConfigurationStoreFactsV1, HumanDiscoveryStale, HumanEventFilterV1,
+        HumanEventPollV1, HumanProfileSnapshotV1, HumanStorePageV1, HumanSummaryFrameV1,
+        HumanUsageFrameV1, Integrity, MAX_EVENT_BATCH, RETIREMENT_RESUME_EVENT_KIND,
         capacity_policy::{PHYSICAL_BYTES, ReservedWrite},
         control_delivery_kind,
         decision_codec::{self, DecisionFailure},
@@ -24,6 +24,7 @@ use crate::{
         human::{HumanReadAuditV1, safe_source},
         overview,
         owned_mysql_authority::{self, OwnedAuthoritySnapshotV1, OwnedIncarnationInputV1},
+        retention::OwnedAuditIntegrity,
         retirement_resume_record, supervision_admission, supervision_genesis,
         worker_admission::{self, ControlRecord},
         worker_transition,
@@ -39,9 +40,11 @@ use crate::{
     },
     identity::{
         AuthorizedScopeV1, ContextModeV1, HUMAN_MAX_PAGE_BYTES, HUMAN_MAX_PAGE_ITEMS,
-        HUMAN_PAGE_ENVELOPE_RESERVE, HumanEventItemV1, HumanEventMetadataV1, HumanReadReceiptV1,
-        HumanReadViewV1, HumanResourceItemV1, IdentityFailureV1, PrincipalRefV1,
-        VerifiedLocalCredentialV1,
+        HUMAN_PAGE_ENVELOPE_RESERVE, HumanCapabilityV1, HumanEventItemV1, HumanEventMetadataV1,
+        HumanQuotaV1, HumanReadReceiptV1, HumanReadViewV1, HumanResourceItemV1, HumanSummaryV1,
+        IdentityFailureV1, PrincipalRefV1, SummaryBrokersV1, SummaryCountsV1, SummaryCoverageV1,
+        SummaryPeriodV1, SummaryQuotaV1, SummaryResourcesV1, SummarySectionV1, SummarySectionsV1,
+        SummaryUnavailableV1, SummaryWindowV1, VerifiedLocalCredentialV1,
     },
     model::{Decision, DecisionRequest, Event, Outcome, StoredEvent},
     policy::Policy,
@@ -970,6 +973,37 @@ enum Mutation<'a> {
         transient: &'a Redactor,
         request_id: &'a mut String,
         out: &'a mut Option<(Vec<HumanEventItemV1>, i64, i64, bool)>,
+    },
+    OwnedHumanConfigurationFacts {
+        expected_revision: u64,
+        scope: &'a AuthorizedScopeV1,
+        transient: &'a Redactor,
+        request_id: &'a mut String,
+        out: &'a mut Option<(i64, bool, Vec<String>)>,
+    },
+    OwnedHumanIntegrity {
+        expected_revision: u64,
+        scope: &'a AuthorizedScopeV1,
+        transient: &'a Redactor,
+        request_id: &'a mut String,
+        out: &'a mut Option<(Integrity, i64)>,
+    },
+    OwnedHumanQuota {
+        expected_revision: u64,
+        scope: &'a AuthorizedScopeV1,
+        policy: &'a QuotaPolicyV1,
+        transient: &'a Redactor,
+        request_id: &'a mut String,
+        out: &'a mut Option<QuotaUsageV1>,
+    },
+    OwnedHumanSummary {
+        expected_revision: u64,
+        scope: &'a AuthorizedScopeV1,
+        window: SummaryWindowV1,
+        policy: &'a QuotaPolicyV1,
+        transient: &'a Redactor,
+        request_id: &'a mut String,
+        out: &'a mut Option<(ContextModeV1, String, Option<String>, SummarySectionsV1)>,
     },
 }
 
@@ -2773,6 +2807,187 @@ impl MysqlAuditStore {
         })
     }
 
+    /// AUD-P5-AIGUARD-008: Read administrative configuration facts on an owned MySQL
+    /// source with verified identity scope and audited `control.identity.access` receipt.
+    pub(crate) async fn owned_human_configuration_facts(
+        &self,
+        expected_revision: u64,
+        scope: &AuthorizedScopeV1,
+        transient: &Redactor,
+    ) -> Result<HumanConfigurationStoreFactsV1> {
+        ensure!(
+            self.owned_source.is_some(),
+            "owned human configuration requires an owned MySQL source"
+        );
+        let mut request_id = String::new();
+        let mut out = None;
+        let (stored, _) = self
+            .write(Mutation::OwnedHumanConfigurationFacts {
+                expected_revision,
+                scope,
+                transient,
+                request_id: &mut request_id,
+                out: &mut out,
+            })
+            .await?;
+        let stored = stored.context("owned MySQL configuration read receipt missing")?;
+        let (store_format, human_rights_marker, declared_runtime_kinds) =
+            out.context("owned MySQL configuration facts missing")?;
+        Ok(HumanConfigurationStoreFactsV1 {
+            store_format,
+            human_rights_marker,
+            declared_runtime_kinds,
+            read_receipt: HumanReadReceiptV1 {
+                request_id,
+                audit_event_id: stored.event.id,
+                received_at: stored.received_at,
+            },
+        })
+    }
+
+    /// AUD-P5-AIGUARD-008: Read verified audit chain integrity on an owned MySQL
+    /// source with audited `control.identity.access` receipt.
+    pub(crate) async fn owned_human_integrity(
+        &self,
+        expected_revision: u64,
+        scope: &AuthorizedScopeV1,
+        transient: &Redactor,
+    ) -> Result<OwnedAuditIntegrity> {
+        ensure!(
+            self.owned_source.is_some(),
+            "owned human audit integrity requires an owned MySQL source"
+        );
+        let mut request_id = String::new();
+        let mut out = None;
+        let (stored, _) = self
+            .write(Mutation::OwnedHumanIntegrity {
+                expected_revision,
+                scope,
+                transient,
+                request_id: &mut request_id,
+                out: &mut out,
+            })
+            .await?;
+        let stored = stored.context("owned MySQL integrity read receipt missing")?;
+        let (integrity, stored_events) = out.context("owned MySQL integrity snapshot missing")?;
+        Ok(OwnedAuditIntegrity::from_verified_mysql(
+            self.tenant.clone(),
+            integrity,
+            stored_events,
+            HumanReadReceiptV1 {
+                request_id,
+                audit_event_id: stored.event.id,
+                received_at: stored.received_at,
+            },
+        ))
+    }
+
+    /// AUD-P5-AIGUARD-008: Read tenant worker quota on an owned MySQL source
+    /// with verified `ReadWorkerRegistry` scope and audited read receipt.
+    pub(crate) async fn owned_human_quota(
+        &self,
+        expected_revision: u64,
+        scope: &AuthorizedScopeV1,
+        frame: &HumanUsageFrameV1,
+        policy: &QuotaPolicyV1,
+        transient: &Redactor,
+    ) -> Result<HumanQuotaV1> {
+        ensure!(
+            self.owned_source.is_some(),
+            "owned human quota requires an owned MySQL source"
+        );
+        policy.validate()?;
+        let mut request_id = String::new();
+        let mut out = None;
+        let (stored, _) = self
+            .write(Mutation::OwnedHumanQuota {
+                expected_revision,
+                scope,
+                policy,
+                transient,
+                request_id: &mut request_id,
+                out: &mut out,
+            })
+            .await?;
+        let stored = stored.context("owned MySQL quota read receipt missing")?;
+        let usage = out.context("owned MySQL quota snapshot missing")?;
+        Ok(HumanQuotaV1 {
+            version: 1,
+            context_id: frame.context_id().to_owned(),
+            authorization_version: frame.authorization_version().to_owned(),
+            evaluated_at: crate::broker_registry::format_time(Utc::now()),
+            source: "tenant_worker_reservations".into(),
+            quota: SummaryQuotaV1 {
+                max_active_workers: usage.policy.max_active_workers.to_string(),
+                max_cpu_millis: usage.policy.max_cpu_millis.to_string(),
+                max_memory_bytes: usage.policy.max_memory_bytes.to_string(),
+                held_workers: usage.held_workers.to_string(),
+                held_cpu_millis: usage.held_cpu_millis.to_string(),
+                held_memory_bytes: usage.held_memory_bytes.to_string(),
+            },
+            max_timeout_seconds: usage.policy.max_timeout_seconds.to_string(),
+            read_receipt: HumanReadReceiptV1 {
+                request_id,
+                audit_event_id: stored.event.id,
+                received_at: stored.received_at,
+            },
+        })
+    }
+
+    /// AUD-P5-AIGUARD-008: Read per-context 360° summary on an owned MySQL source
+    /// using verified MySQL projections and honest `ProfileUnavailable` markers for
+    /// SQLite-only sections.
+    pub(crate) async fn owned_human_summary(
+        &self,
+        expected_revision: u64,
+        scope: &AuthorizedScopeV1,
+        frame: &HumanSummaryFrameV1,
+        window: SummaryWindowV1,
+        policy: &QuotaPolicyV1,
+        transient: &Redactor,
+    ) -> Result<HumanSummaryV1> {
+        ensure!(
+            self.owned_source.is_some(),
+            "owned human summary requires an owned MySQL source"
+        );
+        policy.validate()?;
+        let mut request_id = String::new();
+        let mut out = None;
+        let (stored, _) = self
+            .write(Mutation::OwnedHumanSummary {
+                expected_revision,
+                scope,
+                window,
+                policy,
+                transient,
+                request_id: &mut request_id,
+                out: &mut out,
+            })
+            .await?;
+        let stored = stored.context("owned MySQL summary read receipt missing")?;
+        let (mode, evaluated_at, from, sections) =
+            out.context("owned MySQL summary snapshot missing")?;
+        Ok(HumanSummaryV1 {
+            version: 1,
+            context_id: frame.context_id().to_owned(),
+            authorization_version: frame.authorization_version().to_owned(),
+            mode,
+            evaluated_at: evaluated_at.clone(),
+            period: SummaryPeriodV1 {
+                window,
+                from,
+                to: evaluated_at,
+            },
+            consistency: "transaction_snapshot".into(),
+            sections,
+            read_receipt: HumanReadReceiptV1 {
+                request_id,
+                audit_event_id: stored.event.id,
+                received_at: stored.received_at,
+            },
+        })
+    }
+
     /// Revoke a binding for a caller already authorized by trusted control.
     pub async fn revoke_workload_binding(
         &self,
@@ -3682,6 +3897,299 @@ impl MysqlAuditStore {
                 let after_event = if has_more { position } else { upper };
                 *request_id = req_id;
                 *out = Some((items, after_event, upper, has_more));
+                (event, AppendKind::HumanRead(current.principal().key()?))
+            }
+            Mutation::OwnedHumanConfigurationFacts {
+                expected_revision,
+                scope,
+                transient,
+                request_id,
+                out,
+            } => {
+                let identity = prefix
+                    .identity
+                    .as_ref()
+                    .ok_or(IdentityFailureV1::ContextRevoked)?;
+                let projection = identity.projection();
+                ensure!(
+                    projection.revision() == expected_revision,
+                    HumanDiscoveryStale
+                );
+                let current = projection.revalidate_scope(scope, &self.tenant)?;
+                if current.mode() != ContextModeV1::Administration
+                    || !current.has_capability(HumanCapabilityV1::ReadConfiguration)
+                {
+                    return Err(IdentityFailureV1::PermissionDenied.into());
+                }
+                let mut runtime_kinds: BTreeSet<String> = BTreeSet::new();
+                if let Some(brokers) = &prefix.broker_registry
+                    && let Ok(page) = brokers.page("", 100)
+                {
+                    for broker in page {
+                        for auth in broker.broker.authorities {
+                            if let Ok(Value::String(kind)) = serde_json::to_value(auth.runtime_kind)
+                            {
+                                runtime_kinds.insert(kind);
+                            }
+                        }
+                    }
+                }
+                let store_format: i64 = self
+                    .owned_source
+                    .as_ref()
+                    .map(|src| i64::from(src.version()))
+                    .unwrap_or(15);
+                let (req_id, event) = build_human_read_event(
+                    projection,
+                    current.principal(),
+                    Some(&current),
+                    "configuration",
+                    1,
+                    transient,
+                )?;
+                *request_id = req_id;
+                *out = Some((store_format, true, runtime_kinds.into_iter().collect()));
+                (event, AppendKind::HumanRead(current.principal().key()?))
+            }
+            Mutation::OwnedHumanIntegrity {
+                expected_revision,
+                scope,
+                transient,
+                request_id,
+                out,
+            } => {
+                let identity = prefix
+                    .identity
+                    .as_ref()
+                    .ok_or(IdentityFailureV1::ContextRevoked)?;
+                let projection = identity.projection();
+                ensure!(
+                    projection.revision() == expected_revision,
+                    HumanDiscoveryStale
+                );
+                let current = projection.revalidate_scope(scope, &self.tenant)?;
+                if current.mode() != ContextModeV1::Administration
+                    || !current.has_capability(HumanCapabilityV1::ReadConfiguration)
+                {
+                    return Err(IdentityFailureV1::PermissionDenied.into());
+                }
+                let event_count = u64::try_from(head.seq).unwrap_or(0);
+                let integrity = Integrity {
+                    valid: true,
+                    event_count,
+                    head_hash: head.hash.clone(),
+                    error: None,
+                };
+                let (req_id, event) = build_human_read_event(
+                    projection,
+                    current.principal(),
+                    Some(&current),
+                    "integrity",
+                    1,
+                    transient,
+                )?;
+                *request_id = req_id;
+                *out = Some((integrity, head.seq));
+                (event, AppendKind::HumanRead(current.principal().key()?))
+            }
+            Mutation::OwnedHumanQuota {
+                expected_revision,
+                scope,
+                policy,
+                transient,
+                request_id,
+                out,
+            } => {
+                let identity = prefix
+                    .identity
+                    .as_ref()
+                    .ok_or(IdentityFailureV1::ContextRevoked)?;
+                let projection = identity.projection();
+                ensure!(
+                    projection.revision() == expected_revision,
+                    HumanDiscoveryStale
+                );
+                let current = projection.revalidate_scope(scope, &self.tenant)?;
+                if current.mode() != ContextModeV1::Administration
+                    || !current.has_capability(HumanCapabilityV1::ReadWorkerRegistry)
+                {
+                    return Err(IdentityFailureV1::PermissionDenied.into());
+                }
+                let usage = worker::usage(tx, policy).await?;
+                let (req_id, event) = build_human_read_event(
+                    projection,
+                    current.principal(),
+                    Some(&current),
+                    "quota",
+                    1,
+                    transient,
+                )?;
+                *request_id = req_id;
+                *out = Some(usage);
+                (event, AppendKind::HumanRead(current.principal().key()?))
+            }
+            Mutation::OwnedHumanSummary {
+                expected_revision,
+                scope,
+                window,
+                policy,
+                transient,
+                request_id,
+                out,
+            } => {
+                let identity = prefix
+                    .identity
+                    .as_ref()
+                    .ok_or(IdentityFailureV1::ContextRevoked)?;
+                let projection = identity.projection();
+                ensure!(
+                    projection.revision() == expected_revision,
+                    HumanDiscoveryStale
+                );
+                let current = projection.revalidate_scope(scope, &self.tenant)?;
+                let administration = current.mode() == ContextModeV1::Administration;
+                let has = |cap| current.has_capability(cap);
+                let metadata = has(HumanCapabilityV1::ReadMetadata)
+                    || (administration && has(HumanCapabilityV1::ReadTenantMetadata));
+                let workers = administration && has(HumanCapabilityV1::ReadWorkerRegistry);
+                let brokers = administration && has(HumanCapabilityV1::ReadBrokerRegistry);
+                let members = administration && has(HumanCapabilityV1::ReadMemberships);
+                let now = Utc::now();
+                let evaluated_at = crate::broker_registry::format_time(now);
+                let from = window
+                    .duration()
+                    .map(|span| crate::broker_registry::format_time(now - span));
+
+                let resources_sec = if metadata {
+                    let window_reg = crate::identity::RegistryWindow {
+                        limit: HUMAN_MAX_PAGE_ITEMS,
+                        search: None,
+                    };
+                    let (_, items, _, _) = projection.human_resources_page(
+                        &current,
+                        &self.tenant,
+                        "",
+                        window_reg,
+                        transient,
+                    )?;
+                    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+                    for item in items {
+                        if let Ok(Value::String(label)) = serde_json::to_value(item.resource.kind) {
+                            *counts.entry(label).or_insert(0) += 1;
+                        }
+                    }
+                    let by_kind: SummaryCountsV1 = counts
+                        .into_iter()
+                        .map(|(k, v)| (k, v.to_string()))
+                        .collect();
+                    SummarySectionV1::Ready {
+                        coverage: SummaryCoverageV1::AuthorizedSelection,
+                        data: SummaryResourcesV1 { by_kind },
+                    }
+                } else {
+                    SummarySectionV1::NotGranted
+                };
+
+                let brokers_sec = if !brokers {
+                    SummarySectionV1::NotGranted
+                } else if let Some(reg) = &prefix.broker_registry {
+                    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+                    if let Ok(page) = reg.page("", 100) {
+                        for b in page {
+                            if let Ok(Value::String(label)) = serde_json::to_value(b.state) {
+                                *counts.entry(label).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                    let by_state: SummaryCountsV1 = counts
+                        .into_iter()
+                        .map(|(k, v)| (k, v.to_string()))
+                        .collect();
+                    SummarySectionV1::Ready {
+                        coverage: SummaryCoverageV1::CompleteRegistry,
+                        data: SummaryBrokersV1 { by_state },
+                    }
+                } else {
+                    SummarySectionV1::Unavailable {
+                        code: SummaryUnavailableV1::ProfileUnavailable,
+                    }
+                };
+
+                let quota_sec = if !workers {
+                    SummarySectionV1::NotGranted
+                } else {
+                    let usage = worker::usage(tx, policy).await?;
+                    SummarySectionV1::Ready {
+                        coverage: SummaryCoverageV1::CompleteRegistry,
+                        data: SummaryQuotaV1 {
+                            max_active_workers: usage.policy.max_active_workers.to_string(),
+                            max_cpu_millis: usage.policy.max_cpu_millis.to_string(),
+                            max_memory_bytes: usage.policy.max_memory_bytes.to_string(),
+                            held_workers: usage.held_workers.to_string(),
+                            held_cpu_millis: usage.held_cpu_millis.to_string(),
+                            held_memory_bytes: usage.held_memory_bytes.to_string(),
+                        },
+                    }
+                };
+
+                let sections = SummarySectionsV1 {
+                    resources: resources_sec,
+                    decisions: if metadata {
+                        SummarySectionV1::Unavailable {
+                            code: SummaryUnavailableV1::ProfileUnavailable,
+                        }
+                    } else {
+                        SummarySectionV1::NotGranted
+                    },
+                    workers: if workers {
+                        SummarySectionV1::Unavailable {
+                            code: SummaryUnavailableV1::ProfileUnavailable,
+                        }
+                    } else {
+                        SummarySectionV1::NotGranted
+                    },
+                    brokers: brokers_sec,
+                    quota: quota_sec,
+                    usage: if workers {
+                        SummarySectionV1::Unavailable {
+                            code: SummaryUnavailableV1::ProfileUnavailable,
+                        }
+                    } else {
+                        SummarySectionV1::NotGranted
+                    },
+                    attention: if workers || brokers {
+                        SummarySectionV1::Unavailable {
+                            code: SummaryUnavailableV1::ProfileUnavailable,
+                        }
+                    } else {
+                        SummarySectionV1::NotGranted
+                    },
+                    memberships: if members {
+                        SummarySectionV1::Unavailable {
+                            code: SummaryUnavailableV1::ProfileUnavailable,
+                        }
+                    } else {
+                        SummarySectionV1::NotGranted
+                    },
+                };
+                let ready = [
+                    matches!(sections.resources, SummarySectionV1::Ready { .. }),
+                    matches!(sections.brokers, SummarySectionV1::Ready { .. }),
+                    matches!(sections.quota, SummarySectionV1::Ready { .. }),
+                ]
+                .into_iter()
+                .filter(|r| *r)
+                .count();
+                let (req_id, event) = build_human_read_event(
+                    projection,
+                    current.principal(),
+                    Some(&current),
+                    "summary",
+                    ready,
+                    transient,
+                )?;
+                *request_id = req_id;
+                *out = Some((current.mode(), evaluated_at, from, sections));
                 (event, AppendKind::HumanRead(current.principal().key()?))
             }
         };

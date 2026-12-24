@@ -332,9 +332,15 @@ fn extract_session_cookies(headers: &HeaderMap) -> Vec<String> {
 fn extract_optional_data_workspace_header(
     headers: &HeaderMap,
 ) -> Result<Option<Uuid>, &'static str> {
-    let Some(val) = headers.get(crate::observability::HEADER_DATA_WORKSPACE_ID) else {
+    let mut vals = headers
+        .get_all(crate::observability::HEADER_DATA_WORKSPACE_ID)
+        .iter();
+    let Some(val) = vals.next() else {
         return Ok(None);
     };
+    if vals.next().is_some() {
+        return Err("duplicate_data_workspace_id");
+    }
     let raw = val
         .to_str()
         .map_err(|_| "invalid_data_workspace_id")?
@@ -343,6 +349,96 @@ fn extract_optional_data_workspace_header(
         return Err("invalid_data_workspace_id");
     };
     Ok(Some(parsed))
+}
+
+fn shared_proxy_http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
+                .timeout(UPSTREAM_HTTP_TIMEOUT)
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+fn decode_form_component(raw: &str) -> Result<String, ()> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(());
+                }
+                let hi = (bytes[i + 1] as char).to_digit(16).ok_or(())?;
+                let lo = (bytes[i + 2] as char).to_digit(16).ok_or(())?;
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn parse_exchange_form_body(bytes: &[u8]) -> Result<ExchangeTicketBody, ()> {
+    let raw = std::str::from_utf8(bytes).map_err(|_| ())?;
+    let mut ticket: Option<String> = None;
+    let mut data_workspace_id: Option<Uuid> = None;
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k_raw, v_raw) = pair.split_once('=').ok_or(())?;
+        let key = decode_form_component(k_raw)?;
+        let value = decode_form_component(v_raw)?;
+        match key.as_str() {
+            "ticket" => {
+                if ticket.is_some() {
+                    return Err(());
+                }
+                ticket = Some(value);
+            }
+            "data_workspace_id" => {
+                if data_workspace_id.is_some() {
+                    return Err(());
+                }
+                if !value.trim().is_empty() {
+                    let parsed = parse_workspace_id(value.trim()).ok_or(())?;
+                    data_workspace_id = Some(parsed);
+                }
+            }
+            _ => return Err(()),
+        }
+    }
+    let ticket = ticket.filter(|t| !t.is_empty()).ok_or(())?;
+    Ok(ExchangeTicketBody {
+        ticket,
+        data_workspace_id,
+    })
+}
+
+fn spawn_touch_workspace_activity(
+    service: &Arc<crate::aifm::AifmService>,
+    session: &VerifiedUiProxySessionV1,
+) {
+    let svc = Arc::clone(service);
+    let sess = session.clone();
+    tokio::task::spawn_blocking(move || {
+        svc.touch_persistent_workspace_activity_now(&sess);
+    });
 }
 
 async fn exchange_ticket_post(
@@ -370,12 +466,37 @@ async fn exchange_ticket_post(
         )
             .into_response();
     };
-    let Ok(req): Result<ExchangeTicketBody, _> = serde_json::from_slice(&bytes) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "invalid_request" })),
-        )
-            .into_response();
+    let is_form = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| {
+            raw.split(';').next().is_some_and(|mime| {
+                mime.trim()
+                    .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+            })
+        });
+    let req: ExchangeTicketBody = if is_form {
+        match parse_exchange_form_body(&bytes) {
+            Ok(parsed) => parsed,
+            Err(()) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "invalid_request" })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        match serde_json::from_slice(&bytes) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "invalid_request" })),
+                )
+                    .into_response();
+            }
+        }
     };
     if let (Some(body_id), Some(hdr_id)) = (req.data_workspace_id, header_dws)
         && body_id != hdr_id
@@ -425,7 +546,15 @@ async fn exchange_ticket_post(
     if let Some(slug) = &verified.data_workspace_slug {
         payload["data_workspace_slug"] = json!(slug);
     }
-    let mut resp = (StatusCode::OK, Json(payload)).into_response();
+    let mut resp = if is_form {
+        let redirect_target = format!("{UI_PROXY_PATH_PREFIX}/{}/", verified.workspace_id);
+        let Ok(location) = HeaderValue::from_str(&redirect_target) else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        (StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response()
+    } else {
+        (StatusCode::OK, Json(payload)).into_response()
+    };
     resp.headers_mut().insert(header::SET_COOKIE, cookie);
     resp.extensions_mut()
         .insert(crate::observability::ResponseLogMeta {
@@ -793,12 +922,7 @@ async fn proxy_http_or_sse(
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
 
-    let Ok(client) = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(UPSTREAM_CONNECT_TIMEOUT)
-        .timeout(UPSTREAM_HTTP_TIMEOUT)
-        .build()
-    else {
+    let Some(client) = shared_proxy_http_client() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
 
@@ -868,7 +992,7 @@ async fn proxy_http_or_sse(
                         let now = service.now_unix();
                         if now != last_touch_unix {
                             last_touch_unix = now;
-                            service.touch_persistent_workspace_activity_now(&activity_session);
+                            spawn_touch_workspace_activity(&service, &activity_session);
                         }
                     }
                     let sent = tokio::select! {

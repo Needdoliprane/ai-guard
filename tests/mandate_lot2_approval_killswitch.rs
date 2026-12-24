@@ -428,6 +428,7 @@ impl Lot2Harness {
                 runner_token: None,
                 viewer_token: None,
                 mtls_allowed_identities: Vec::new(),
+                peer_credentials: Vec::new(),
                 rules: guard_rules.clone(),
             },
         );
@@ -442,6 +443,7 @@ impl Lot2Harness {
                 runner_token: None,
                 viewer_token: None,
                 mtls_allowed_identities: Vec::new(),
+                peer_credentials: Vec::new(),
                 rules: guard_rules,
             },
         );

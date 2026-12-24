@@ -65,10 +65,9 @@ pub(super) async fn integrity(
     let selected = headers.clone();
     run_human(&state, &proof, Some(&selected), move |state, proof| {
         let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
-        let store = tenant.store.sqlite_api()?;
         let body = if let Some(owned) = &state.owned_human {
             let source = owned_context_source(&state, &proof, &tenant)?;
-            owned.audit_integrity(source, store, &scope, &proof.redactor)?
+            owned.audit_integrity_tenant(source, &tenant.store, &scope, &proof.redactor)?
         } else {
             return Err(super::super::human_sources::unavailable());
         };
@@ -99,18 +98,18 @@ pub(super) async fn quota(
         let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
         let frame = HumanUsageFrameV1::new(&context.id, &context.authorization_version)
             .map_err(store_failure)?;
-        let store = tenant.store.sqlite_api()?;
         let body = if let Some(owned) = &state.owned_human {
             let source = owned_context_source(&state, &proof, &tenant)?;
-            owned.quota(
+            owned.quota_tenant(
                 source,
-                store,
+                &tenant.store,
                 &scope,
                 &frame,
                 &tenant.worker_quota,
                 &proof.redactor,
             )?
         } else {
+            let store = tenant.store.sqlite_api()?;
             store
                 .human_quota(&scope, &frame, &tenant.worker_quota, &proof.redactor)
                 .map_err(store_failure)?
@@ -269,11 +268,11 @@ pub(super) async fn configuration(
     let selected = headers.clone();
     run_human(&state, &proof, Some(&selected), move |state, proof| {
         let (context, tenant, scope) = selected_context(&state, &proof, &headers)?;
-        let store = tenant.store.sqlite_api()?;
         let facts = if let Some(owned) = &state.owned_human {
             let source = owned_context_source(&state, &proof, &tenant)?;
-            owned.configuration_facts(source, store, &scope, &proof.redactor)?
+            owned.configuration_facts_tenant(source, &tenant.store, &scope, &proof.redactor)?
         } else {
+            let store = tenant.store.sqlite_api()?;
             store
                 .human_configuration_facts(&scope, &proof.redactor)
                 .map_err(store_failure)?
@@ -341,8 +340,22 @@ pub(super) async fn configuration(
                     P::Default
                 },
             ),
-            entry(A::Storage, "backend", "sqlite", P::Configured),
-            entry(A::Storage, "tls_profile", "not_applicable", P::Derived),
+            entry(
+                A::Storage,
+                "backend",
+                tenant.store.backend_name(),
+                P::Configured,
+            ),
+            entry(
+                A::Storage,
+                "tls_profile",
+                if tenant.store.backend_name() == "mysql" {
+                    "tls_required"
+                } else {
+                    "not_applicable"
+                },
+                P::Derived,
+            ),
             entry(
                 A::Storage,
                 "store_format",
@@ -381,8 +394,30 @@ pub(super) async fn configuration(
                 },
                 P::Configured,
             ),
-            entry(A::Egress, "mode", "unknown", P::Unknown),
-            entry(A::Providers, "availability", "unknown", P::Unknown),
+            entry(
+                A::Egress,
+                "mode",
+                if state
+                    .aifm
+                    .as_ref()
+                    .is_some_and(|svc| svc.web_egress_mediator_configured())
+                {
+                    "mediated_web_and_default_deny"
+                } else {
+                    "default_deny"
+                },
+                P::Derived,
+            ),
+            entry(
+                A::Providers,
+                "availability",
+                if state.ai_assistant.is_some() || state.jev.is_some() {
+                    "configured"
+                } else {
+                    "deterministic_only"
+                },
+                P::Derived,
+            ),
         ];
         // The owned OIDC close debt of this gateway process: counts, an age
         // and a reason, never a session or a person. The anonymous CLI

@@ -43,6 +43,16 @@ export function sessionStopAvailable(context: HumanContext | null, item: HumanRe
     (item.permissions.metadata && holds(context, "stop_session"));
 }
 
+/** Mode 2 workspace pause/kill and persistent-session stop require StopSession in the selected context (AUD-P5-AIGUARD-022). */
+export function workspaceStopAvailable(context: HumanContext | null): boolean {
+  return context !== null && holds(context, "stop_session");
+}
+
+/** Tenant-wide data-workspace Kill-Switch requires Administration mode + StopSession (AUD-P5-AIGUARD-022). */
+export function dataWorkspaceKillSwitchAvailable(context: HumanContext | null): boolean {
+  return context !== null && context.mode === "administration" && holds(context, "stop_session");
+}
+
 export interface CapabilityChoice {
   capability: Capability; label: string;
   /** Carried by the membership now: it can always be kept or removed. */

@@ -82,6 +82,15 @@ const STATES = new Set<PersistentWorkspaceStateV1>([
 
 const RUNTIMES = new Set<PersistentWorkspaceRuntimeKindV1>(["docker", "kubernetes"]);
 
+export interface PersistentWorkspaceUiTicketResponseV1 {
+  schema_version: string;
+  workspace_id: string;
+  ticket: string;
+  expires_at: number;
+  ui_base_path: string;
+  ui_origin?: string;
+}
+
 export const persistentWorkspaceUrls = {
   list: (dataWorkspaceId?: string) => {
     if (dataWorkspaceId !== undefined) {
@@ -90,7 +99,7 @@ export const persistentWorkspaceUrls = {
     }
     return "/api/v1/human/persistent-workspaces";
   },
-  action: (workspaceId: string, action: "pause" | "kill") => {
+  action: (workspaceId: string, action: "pause" | "kill" | "ui-ticket") => {
     if (!uuid(workspaceId)) throw new HumanContractError();
     return `/api/v1/human/persistent-workspaces/${workspaceId}/${action}`;
   },
@@ -285,6 +294,33 @@ export function parseDataWorkspaceKillSwitchResponse(
     ),
     ui_sessions_revoked: value.ui_sessions_revoked,
     cleanup_confirmed: value.cleanup_confirmed,
+  };
+}
+
+export function parsePersistentWorkspaceUiTicketResponse(
+  value: unknown,
+): PersistentWorkspaceUiTicketResponseV1 {
+  if (
+    !object(value) ||
+    value.schema_version !== "aifm.persistent-workspace.v1" ||
+    typeof value.workspace_id !== "string" ||
+    !uuid(value.workspace_id) ||
+    typeof value.ticket !== "string" ||
+    value.ticket.length === 0 ||
+    typeof value.expires_at !== "number" ||
+    typeof value.ui_base_path !== "string" ||
+    !value.ui_base_path.startsWith("/ui-proxy/workspaces/")
+  ) {
+    throw new HumanContractError();
+  }
+  const ui_origin = parseOptionalUiOrigin(value.ui_origin);
+  return {
+    schema_version: value.schema_version,
+    workspace_id: value.workspace_id,
+    ticket: value.ticket,
+    expires_at: value.expires_at,
+    ui_base_path: value.ui_base_path,
+    ...(ui_origin ? { ui_origin } : {}),
   };
 }
 

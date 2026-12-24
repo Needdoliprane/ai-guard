@@ -152,6 +152,8 @@ function statusTone(status: string): BadgeTone {
   return "neutral";
 }
 
+const EMPTY_PENDING_SET: ReadonlySet<string> = new Set<string>();
+
 export function EgressView({
   api,
   context,
@@ -199,7 +201,6 @@ export function EgressView({
   const [attemptsHasMore, setAttemptsHasMore] = useState(false);
   const [attemptsNextCursor, setAttemptsNextCursor] = useState<string | null>(null);
   const [simResult, setSimResult] = useState<EgressSimulateResultV1 | null>(null);
-  const [dismissedPendingIds, setDismissedPendingIds] = useState<Set<string>>(() => new Set());
   const [sessions, setSessions] = useState<{ id: string; label: string }[]>([]);
 
   const [loading, setLoading] = useState(true);
@@ -212,6 +213,9 @@ export function EgressView({
   const [revokeTarget, setRevokeTarget] = useState<RevokeTarget | null>(null);
   const [inspectDetail, setInspectDetail] = useState<InspectDetail | null>(null);
   const [mutating, setMutating] = useState(false);
+  const mutatingRef = useRef(false);
+  const revokeOpIdRef = useRef<string | null>(null);
+  const keepDeniedInFlightRef = useRef<Set<string>>(new Set());
 
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardDraft, setWizardDraft] = useState<EgressWizardInitialDraft | null>(null);
@@ -236,7 +240,6 @@ export function EgressView({
     setAttemptsHasMore(false);
     setAttemptsNextCursor(null);
     setSimResult(null);
-    setDismissedPendingIds(new Set());
     setSessions([]);
     setRevokeTarget(null);
     setInspectDetail(null);
@@ -408,8 +411,11 @@ export function EgressView({
   };
 
   const handleRevoke = async () => {
-    if (!revokeTarget || mutating || !canRevokeEgress) return;
+    if (!revokeTarget || mutating || mutatingRef.current || !canRevokeEgress) return;
+    mutatingRef.current = true;
     setMutating(true);
+    const operationId = revokeOpIdRef.current ?? crypto.randomUUID();
+    revokeOpIdRef.current = operationId;
     try {
       const inspection = await api.inspectEgressPolicy(revokeTarget.selector);
       if (inspection.head.presence !== "present") {
@@ -418,17 +424,19 @@ export function EgressView({
             ? "Aucune règle active à révoquer sur ce périmètre."
             : "No active rule remains to revoke on this scope.",
         );
+        revokeOpIdRef.current = null;
         setRevokeTarget(null);
         await reloadAll();
         return;
       }
       await api.revokeEgressPolicy({
-        operation_id: crypto.randomUUID(),
+        operation_id: operationId,
         expected_scope: inspection.scope,
         selector: revokeTarget.selector,
         expected_revision: inspection.head.revision,
         expected_epoch: inspection.head.epoch,
       });
+      revokeOpIdRef.current = null;
       toast.success(
         locale === "fr"
           ? "Demande de révocation enregistrée et auditée (application en cours)."
@@ -444,6 +452,7 @@ export function EgressView({
         toast.error(err instanceof Error ? err.message : t("unavailable"));
       }
     } finally {
+      mutatingRef.current = false;
       setMutating(false);
     }
   };
@@ -480,13 +489,27 @@ export function EgressView({
     setWizardOpen(true);
   };
 
-  const handleKeepDenied = (attempt: EgressAttemptItemV1) => {
-    setDismissedPendingIds((prev) => {
-      const next = new Set(prev);
-      next.add(attempt.attempt_id);
-      return next;
-    });
-    toast.info(t("egressKeptDeniedToast"));
+  const handleKeepDenied = async (attempt: EgressAttemptItemV1) => {
+    if (!canApproveEgress || keepDeniedInFlightRef.current.has(attempt.attempt_id)) return;
+    keepDeniedInFlightRef.current.add(attempt.attempt_id);
+    try {
+      await api.keepEgressAttemptDenied(
+        attempt.attempt_id,
+        crypto.randomUUID(),
+        "operator_kept_denied",
+      );
+      toast.success(t("egressKeptDeniedToast"));
+      await reloadAll();
+    } catch (err) {
+      if (isAuthRefusal(err)) {
+        clearAllEgressData();
+        setError(err instanceof Error ? err.message : t("unavailable"));
+      } else {
+        toast.error(err instanceof Error ? err.message : t("unavailable"));
+      }
+    } finally {
+      keepDeniedInFlightRef.current.delete(attempt.attempt_id);
+    }
   };
 
   const handleRevokeGrant = (grant: EgressGrantItemV1) => {
@@ -534,9 +557,9 @@ export function EgressView({
   const destSearchTerm = destSearch.trim().toLowerCase();
 
   const pendingBadgeCount = useMemo(() => {
-    if (summary) return Math.max(0, summary.pending_reviews - dismissedPendingIds.size);
-    return attempts.filter((a) => a.outcome === "review" && !dismissedPendingIds.has(a.attempt_id)).length;
-  }, [attempts, dismissedPendingIds, summary]);
+    if (summary) return Math.max(0, summary.pending_reviews);
+    return attempts.filter((a) => a.outcome === "review").length;
+  }, [attempts, summary]);
 
   const revokingBadgeCount = summary?.revoking_policies ?? 0;
 
@@ -1206,7 +1229,7 @@ export function EgressView({
                   hasMore={attemptsHasMore}
                   loadingMore={loadingMoreAttempts}
                   canApprove={canApproveEgress}
-                  dismissedPendingIds={dismissedPendingIds}
+                  dismissedPendingIds={EMPTY_PENDING_SET}
                   onLoadMore={() => void handleLoadMoreAttempts()}
                   onApproveAttempt={handleApproveAttempt}
                   onKeepDenied={handleKeepDenied}
@@ -1272,7 +1295,7 @@ export function EgressView({
                   hasMore={attemptsHasMore}
                   loadingMore={loadingMoreAttempts}
                   canApprove={canApproveEgress}
-                  dismissedPendingIds={dismissedPendingIds}
+                  dismissedPendingIds={EMPTY_PENDING_SET}
                   onLoadMore={() => void handleLoadMoreAttempts()}
                   onApproveAttempt={handleApproveAttempt}
                   onKeepDenied={handleKeepDenied}
@@ -1294,7 +1317,7 @@ export function EgressView({
                   hasMore={attemptsHasMore}
                   loadingMore={loadingMoreAttempts}
                   canApprove={canApproveEgress}
-                  dismissedPendingIds={dismissedPendingIds}
+                  dismissedPendingIds={EMPTY_PENDING_SET}
                   onLoadMore={() => void handleLoadMoreAttempts()}
                   onApproveAttempt={handleApproveAttempt}
                   onKeepDenied={handleKeepDenied}

@@ -349,9 +349,29 @@ struct StoredWireDestination {
 
 #[derive(Deserialize)]
 struct StoredWirePolicyView {
+    #[serde(default)]
+    not_before_ms: u64,
     expires_at_ms: u64,
     #[serde(default)]
     destinations: Vec<StoredWireDestination>,
+}
+
+fn load_kept_denied_attempt_ids(tx: &Connection) -> anyhow::Result<HashSet<String>> {
+    let mut kept = HashSet::new();
+    let mut stmt = tx.prepare(
+        "SELECT json_extract(payload, '$.data.attempt_id')
+           FROM events
+          WHERE kind = ?1
+          ORDER BY seq DESC
+          LIMIT 4096",
+    )?;
+    let mut rows = stmt.query([crate::audit::guard_v1::EGRESS_REVIEW_KEPT_DENIED_KIND])?;
+    while let Some(row) = rows.next()? {
+        if let Ok(Some(id)) = row.get::<_, Option<String>>(0) {
+            kept.insert(id);
+        }
+    }
+    Ok(kept)
 }
 
 fn table_exists(tx: &Connection, name: &str) -> anyhow::Result<bool> {
@@ -525,6 +545,9 @@ fn event_data_workspace(data: &serde_json::Value) -> (Option<&str>, Option<&str>
         .and_then(|v| v.as_str());
     (dws_id, dws_slug)
 }
+
+pub(crate) type DataWorkspaceVisibilityPredicate<'a> =
+    &'a dyn Fn(Option<&str>, Option<&str>) -> bool;
 
 impl Store {
     #[allow(clippy::too_many_arguments)]
@@ -1216,6 +1239,7 @@ impl Store {
         &self,
         access: &HumanSourceAccess<'_>,
         scope: &AuthorizedScopeV1,
+        egress_visible: Option<DataWorkspaceVisibilityPredicate<'_>>,
         redactor: &Redactor,
     ) -> anyhow::Result<HumanEgressPoliciesResponseV1> {
         self.with_modern_read(access, |tx| {
@@ -1237,7 +1261,7 @@ impl Store {
             {
                 let mut stmt = tx.prepare(
                     "SELECT h.scope_kind, h.scope_id, h.revision, h.state,
-                            r.policy_json, e.received_at
+                            r.policy_json, e.received_at, e.payload
                        FROM egress_policy_heads h
                        JOIN egress_policy_revisions r
                          ON r.scope_kind = h.scope_kind
@@ -1255,6 +1279,19 @@ impl Store {
                     let state: String = row.get(3)?;
                     let policy_json: String = row.get(4)?;
                     let updated_at: String = row.get(5)?;
+                    let event_payload: String = row.get(6)?;
+                    if let Some(visible) = egress_visible {
+                        let (dws_id, dws_slug) = serde_json::from_str::<Event>(&event_payload)
+                            .ok()
+                            .map(|ev| {
+                                let (i, s) = event_data_workspace(&ev.data);
+                                (i.map(str::to_owned), s.map(str::to_owned))
+                            })
+                            .unwrap_or((None, None));
+                        if !visible(dws_id.as_deref(), dws_slug.as_deref()) {
+                            continue;
+                        }
+                    }
 
                     let (policy_id, session_id, session_label, owner_display_name) =
                         if scope_kind == "tenant" {
@@ -1378,12 +1415,14 @@ impl Store {
         access: &HumanSourceAccess<'_>,
         scope: &AuthorizedScopeV1,
         query: &HumanEgressAttemptsQueryV1,
+        egress_visible: Option<DataWorkspaceVisibilityPredicate<'_>>,
         redactor: &Redactor,
     ) -> anyhow::Result<HumanEgressAttemptsResponseV1> {
         self.with_modern_read(access, |tx| {
             identity::require_human_read(tx)?;
             let current = identity::revalidate_scope_checked(tx, scope, &self.tenant_id)?;
             require_metadata(&current)?;
+            let kept_denied_ids = load_kept_denied_attempt_ids(tx)?;
 
             let evaluated_at = Utc::now();
             let is_admin = current.mode() == ContextModeV1::Administration;
@@ -1509,6 +1548,12 @@ impl Store {
                 let Ok(event) = serde_json::from_str::<Event>(&payload) else {
                     continue;
                 };
+                if let Some(visible) = egress_visible {
+                    let (dws_id, dws_slug) = event_data_workspace(&event.data);
+                    if !visible(dws_id, dws_slug) {
+                        continue;
+                    }
+                }
 
                 let session_id = event.session_id.clone().or_else(|| {
                     event
@@ -1599,20 +1644,30 @@ impl Store {
                         .and_then(|v| v.as_str())
                         .unwrap_or("unknown");
                     let (host, port) = split_authority_host_port(authority);
-                    let outcome = event
+                    let raw_outcome = event
                         .data
                         .pointer("/decision/outcome")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("deny")
-                        .to_owned();
-                    let reason = truncate_chars(
-                        event
-                            .data
-                            .pointer("/decision/reason")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("not_in_policy"),
-                        128,
-                    );
+                        .unwrap_or("deny");
+                    let was_kept_denied =
+                        raw_outcome == "review" && kept_denied_ids.contains(&event.id);
+                    let outcome = if was_kept_denied {
+                        "deny".to_owned()
+                    } else {
+                        raw_outcome.to_owned()
+                    };
+                    let reason = if was_kept_denied {
+                        "review_kept_denied".to_owned()
+                    } else {
+                        truncate_chars(
+                            event
+                                .data
+                                .pointer("/decision/reason")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("not_in_policy"),
+                            128,
+                        )
+                    };
                     let decision_id = event
                         .data
                         .pointer("/decision/decision_id")
@@ -1724,6 +1779,7 @@ impl Store {
         access: &HumanSourceAccess<'_>,
         scope: &AuthorizedScopeV1,
         query: &HumanEgressGrantsQueryV1,
+        egress_visible: Option<DataWorkspaceVisibilityPredicate<'_>>,
         redactor: &Redactor,
     ) -> anyhow::Result<HumanEgressGrantsResponseV1> {
         self.with_modern_read(access, |tx| {
@@ -1749,7 +1805,7 @@ impl Store {
             {
                 let mut stmt = tx.prepare(
                     "SELECT h.scope_kind, h.scope_id, h.revision, h.epoch, h.state,
-                            r.policy_json, e.received_at
+                            r.policy_json, e.received_at, e.payload
                        FROM egress_policy_heads h
                        JOIN egress_policy_revisions r
                          ON r.scope_kind = h.scope_kind
@@ -1768,6 +1824,19 @@ impl Store {
                     let state: String = row.get(4)?;
                     let policy_json: String = row.get(5)?;
                     let issued_at: String = row.get(6)?;
+                    let event_payload: String = row.get(7)?;
+                    if let Some(visible) = egress_visible {
+                        let (dws_id, dws_slug) = serde_json::from_str::<Event>(&event_payload)
+                            .ok()
+                            .map(|ev| {
+                                let (i, s) = event_data_workspace(&ev.data);
+                                (i.map(str::to_owned), s.map(str::to_owned))
+                            })
+                            .unwrap_or((None, None));
+                        if !visible(dws_id.as_deref(), dws_slug.as_deref()) {
+                            continue;
+                        }
+                    }
 
                     let (grant_id, session_id, session_label) = if scope_kind == "tenant" {
                         if !admin_org_view {
@@ -1898,6 +1967,12 @@ impl Store {
                         grant_session_id.as_deref(),
                     )? {
                         continue;
+                    }
+                    if let Some(visible) = egress_visible {
+                        let (dws_id, dws_slug) = event_data_workspace(&event.data);
+                        if !visible(dws_id, dws_slug) {
+                            continue;
+                        }
                     }
                     let not_before = grant_obj
                         .get("not_before_ms")
@@ -2159,8 +2234,8 @@ impl Store {
                         "not_configured".to_owned()
                     },
                     revocation_latency_max_seconds: 30,
-                    enforces_pinned_ip_dial: true,
-                    enforces_ssrf_block: true,
+                    enforces_pinned_ip_dial: mediator_configured,
+                    enforces_ssrf_block: mediator_configured,
                 },
                 direct_attempt_sensor: HumanEgressDirectSensorCoverageV1 {
                     status: sensor_status,
@@ -2177,8 +2252,8 @@ impl Store {
                         .to_owned(),
                 },
                 remote_tools: HumanEgressRemoteToolsCoverageV1 {
-                    web_tools_mediated: true,
-                    mcp_remote_mediated: true,
+                    web_tools_mediated: mediator_configured,
+                    mcp_remote_mediated: mediator_configured,
                     uncovered_paths,
                 },
                 read_receipt,
@@ -2191,12 +2266,14 @@ impl Store {
         access: &HumanSourceAccess<'_>,
         scope: &AuthorizedScopeV1,
         live_kill_switches: &[KillSwitchRecord],
+        egress_visible: Option<DataWorkspaceVisibilityPredicate<'_>>,
         redactor: &Redactor,
     ) -> anyhow::Result<HumanEgressSummaryResponseV1> {
         self.with_modern_read(access, |tx| {
             identity::require_human_read(tx)?;
             let current = identity::revalidate_scope_checked(tx, scope, &self.tenant_id)?;
             require_metadata(&current)?;
+            let kept_denied_ids = load_kept_denied_attempt_ids(tx)?;
 
             let evaluated_at = Utc::now();
             let now_ms_i64 = evaluated_at.timestamp_millis();
@@ -2212,12 +2289,13 @@ impl Store {
                 && table_exists(tx, "egress_policy_revisions")?
             {
                 let mut stmt = tx.prepare(
-                    "SELECT h.scope_kind, h.scope_id, h.state, r.policy_json
+                    "SELECT h.scope_kind, h.scope_id, h.state, r.policy_json, e.payload
                        FROM egress_policy_heads h
                        JOIN egress_policy_revisions r
                          ON r.scope_kind = h.scope_kind
                         AND r.scope_id = h.scope_id
                         AND r.revision = h.revision
+                       JOIN events e ON e.seq = h.event_seq
                       LIMIT 512",
                 )?;
                 let mut rows = stmt.query([])?;
@@ -2226,6 +2304,19 @@ impl Store {
                     let scope_id: String = row.get(1)?;
                     let state: String = row.get(2)?;
                     let policy_json: String = row.get(3)?;
+                    let event_payload: String = row.get(4)?;
+                    if let Some(visible) = egress_visible {
+                        let (dws_id, dws_slug) = serde_json::from_str::<Event>(&event_payload)
+                            .ok()
+                            .map(|ev| {
+                                let (i, s) = event_data_workspace(&ev.data);
+                                (i.map(str::to_owned), s.map(str::to_owned))
+                            })
+                            .unwrap_or((None, None));
+                        if !visible(dws_id.as_deref(), dws_slug.as_deref()) {
+                            continue;
+                        }
+                    }
                     let permitted = if scope_kind == "tenant" {
                         admin_org_view
                     } else {
@@ -2238,6 +2329,7 @@ impl Store {
                         revoking_policies += 1;
                     } else if let Ok(parsed) =
                         serde_json::from_str::<StoredWirePolicyView>(&policy_json)
+                        && parsed.not_before_ms <= now_ms
                         && parsed.expires_at_ms > now_ms
                     {
                         active_policies += 1;
@@ -2264,6 +2356,12 @@ impl Store {
                     let Ok(event) = serde_json::from_str::<Event>(&payload) else {
                         continue;
                     };
+                    if let Some(visible) = egress_visible {
+                        let (dws_id, dws_slug) = event_data_workspace(&event.data);
+                        if !visible(dws_id, dws_slug) {
+                            continue;
+                        }
+                    }
                     let session_id = event.session_id.clone().or_else(|| {
                         event
                             .data
@@ -2300,7 +2398,9 @@ impl Store {
                             .unwrap_or("deny")
                         {
                             "allow" => allowed_attempts += 1,
-                            "review" => pending_reviews += 1,
+                            "review" if !kept_denied_ids.contains(&event.id) => {
+                                pending_reviews += 1
+                            }
                             _ => denied_attempts += 1,
                         }
                     }
@@ -2327,6 +2427,12 @@ impl Store {
                         continue;
                     };
                     if kind == crate::audit::egress_decisions::GRANT_ISSUED_KIND {
+                        if let Some(visible) = egress_visible {
+                            let (dws_id, dws_slug) = event_data_workspace(&event.data);
+                            if !visible(dws_id, dws_slug) {
+                                continue;
+                            }
+                        }
                         let grant_obj = event.data.get("grant").unwrap_or(&event.data);
                         let Some(gid) = grant_obj.get("grant_id").and_then(|v| v.as_str()) else {
                             continue;
@@ -2368,11 +2474,16 @@ impl Store {
                     .iter()
                     .filter(|ks| {
                         ks.scope.tenant_id() == self.tenant_id
-                            && matches!(
-                                ks.scope,
-                                KillSwitchScope::Tenant { .. }
-                                    | KillSwitchScope::WorkerEgress { .. }
-                            )
+                            && match &ks.scope {
+                                KillSwitchScope::Tenant { .. } => true,
+                                KillSwitchScope::DataWorkspace {
+                                    data_workspace_id, ..
+                                } => egress_visible.is_none_or(|visible| {
+                                    visible(Some(&data_workspace_id.to_string()), None)
+                                }),
+                                KillSwitchScope::WorkerEgress { .. } => egress_visible.is_none(),
+                                _ => false,
+                            }
                     })
                     .count() as u64
             } else {
@@ -2466,7 +2577,9 @@ impl Store {
                 }) {
                     ("deny", "kill_switch_revoked", None, None, false)
                 } else {
-                    // Pure read-only check against active tenant/session policy & temporary grants.
+                    // Pure read-only check against active tenant/session policy & temporary grants
+                    // matching `src/egress/policy.rs::Policy::evaluate` (`tenant ∩ session` + `not_before_ms <= now_ms < expires_at_ms`).
+                    let mut tenant_policy_present = false;
                     let mut tenant_active: Option<(String, Vec<StoredWireDestination>)> = None;
                     let mut session_active: Option<(String, Vec<StoredWireDestination>)> = None;
                     let mut any_inactive_policy = false;
@@ -2505,7 +2618,11 @@ impl Store {
                         };
 
                         if let Some((id, state, parsed)) = load_scope("tenant", "")? {
-                            if state == "active" && parsed.expires_at_ms > now_ms {
+                            tenant_policy_present = true;
+                            if state == "active"
+                                && parsed.not_before_ms <= now_ms
+                                && now_ms < parsed.expires_at_ms
+                            {
                                 tenant_active = Some((id, parsed.destinations));
                             } else {
                                 any_inactive_policy = true;
@@ -2514,7 +2631,10 @@ impl Store {
                         if let Some(sid) = input.session_id.as_deref()
                             && let Some((id, state, parsed)) = load_scope("session", sid)?
                         {
-                            if state == "active" && parsed.expires_at_ms > now_ms {
+                            if state == "active"
+                                && parsed.not_before_ms <= now_ms
+                                && now_ms < parsed.expires_at_ms
+                            {
                                 session_active = Some((id, parsed.destinations));
                             } else {
                                 any_inactive_policy = true;
@@ -2596,7 +2716,11 @@ impl Store {
                         }
                     }
 
-                    if let Some(gid) = matched_grant {
+                    // AUD-P5-AIGUARD-017: An expired, not-yet-active, or revoked tenant ceiling
+                    // ALWAYS denies fail-closed (never bypassed by a session policy or grant).
+                    if tenant_policy_present && tenant_active.is_none() {
+                        ("deny", "policy_inactive", None, None, false)
+                    } else if let Some(gid) = matched_grant {
                         ("allow", "allowed_by_grant", None, Some(gid), false)
                     } else if let Some((ref tid, ref tdests)) = tenant_active {
                         if !matches_dest(tdests) {
@@ -2613,20 +2737,10 @@ impl Store {
                             } else {
                                 ("deny", "not_in_policy", Some(sid_pid.clone()), None, false)
                             }
+                        } else if input.session_id.is_some() && any_inactive_policy {
+                            ("deny", "policy_inactive", Some(tid.clone()), None, false)
                         } else {
                             ("allow", "allowed_by_policy", Some(tid.clone()), None, false)
-                        }
-                    } else if let Some((ref sid_pid, ref sdests)) = session_active {
-                        if matches_dest(sdests) {
-                            (
-                                "allow",
-                                "allowed_by_policy",
-                                Some(sid_pid.clone()),
-                                None,
-                                false,
-                            )
-                        } else {
-                            ("deny", "not_in_policy", Some(sid_pid.clone()), None, false)
                         }
                     } else if any_inactive_policy {
                         ("deny", "policy_inactive", None, None, false)

@@ -491,11 +491,40 @@ impl GuardEvaluateRequestV1_1 {
             &subject.agent_id,
             &subject.mission_id,
             &subject.role_id,
+            &subject.data_workspace_id,
+            &subject.data_workspace_slug,
         ]
         .into_iter()
         .flatten()
         {
             validate_non_empty_wire_field(value, MAX_WIRE_STR_LEN)?;
+        }
+        if let Some(raw_id) = subject.data_workspace_id.as_deref()
+            && (raw_id.trim() != raw_id
+                || uuid::Uuid::parse_str(raw_id)
+                    .ok()
+                    .is_none_or(|id| id.is_nil() || id.to_string() != raw_id))
+        {
+            return Err(WireValidationError::InvalidRequest(
+                "subject.data_workspace_id must be a canonical non-nil UUID without whitespace",
+            ));
+        }
+        if let Some(raw_slug) = subject.data_workspace_slug.as_deref() {
+            let valid_slug = raw_slug.trim() == raw_slug
+                && !raw_slug.is_empty()
+                && raw_slug.len() <= 63
+                && raw_slug
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                && raw_slug
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            if !valid_slug {
+                return Err(WireValidationError::InvalidRequest(
+                    "subject.data_workspace_slug must match ^[a-z0-9][a-z0-9-]{0,62}$ without whitespace",
+                ));
+            }
         }
         if subject.role_version == Some(0) {
             return Err(WireValidationError::InvalidRequest(

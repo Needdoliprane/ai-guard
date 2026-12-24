@@ -143,7 +143,7 @@ spec:
         - name: data
           persistentVolumeClaim: null
           emptyDir:
-            sizeLimit: 512Mi
+            sizeLimit: 1Gi
         - name: jev-secret
           $patch: delete
         - name: mtls-server-tls

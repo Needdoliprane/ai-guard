@@ -91,18 +91,25 @@ export function UsersView({
 
   const activeCount = items.filter((m) => m.active).length;
 
+  const savingRef = useRef(false);
+  const saveOpIdRef = useRef<string | null>(null);
+
   const handleSave = async () => {
-    if (!editing || saving) return;
+    if (!editing || saving || savingRef.current) return;
     const problems = membershipProblems(context, editing.member, editing.draft);
     if (problems.length > 0) return;
+    savingRef.current = true;
     setSaving(true);
+    const operationId = saveOpIdRef.current ?? crypto.randomUUID();
+    saveOpIdRef.current = operationId;
     try {
       await api.changeMembership(editing.member.membership_id, {
-        operation_id: crypto.randomUUID(),
+        operation_id: operationId,
         expected_revision: editing.member.revision,
         capabilities: editing.draft.capabilities,
         active: editing.draft.active,
       });
+      saveOpIdRef.current = null;
       toast.success(locale === "fr" ? "Droits mis à jour et audités." : "Permissions updated and audited.");
       setEditing(null);
       await load();
@@ -110,6 +117,7 @@ export function UsersView({
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("unavailable"));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
