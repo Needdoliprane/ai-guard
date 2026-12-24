@@ -306,7 +306,7 @@ fn router(upstream: &str, timeouts: Timeouts) -> anyhow::Result<Router> {
 async fn ingress_livez() -> Response {
     let mut response = (
         StatusCode::OK,
-        Json(json!({"status": "alive", "service": "ai-guard-ingress"})),
+        Json(json!({"status": "ok", "liveness": true, "service": "ai-guard-ingress"})),
     )
         .into_response();
     response.headers_mut().insert(

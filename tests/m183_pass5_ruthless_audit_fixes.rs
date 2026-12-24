@@ -347,6 +347,75 @@ async fn aud_p5_aiguard_018_ingress_livez_stays_200_when_upstream_is_unreachable
         StatusCode::OK,
         "AUD-P5-AIGUARD-018: /livez must stay 200 OK even when upstream gateway is down"
     );
+    let body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        doc["status"], "ok",
+        "AUD-P5-AIGUARD-018: /livez must emit status=='ok' compatible with `agentsandbox healthcheck`"
+    );
+    assert_eq!(doc["liveness"], true);
+}
+
+#[tokio::test]
+async fn aud_p5_aiguard_015_016_dashboard_proxy_routes_ui_ticket_and_keep_denied() {
+    let tmp = TempDir::new().unwrap();
+    let front = tmp.path().join("front");
+    std::fs::create_dir_all(&front).unwrap();
+    std::fs::write(front.join("index.html"), "<!doctype html>").unwrap();
+
+    // Start a lightweight stub upstream gateway that records every proxied POST path.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stub =
+        axum::Router::new().fallback(axum::routing::post(|uri: axum::http::Uri| async move {
+            (
+                StatusCode::CREATED,
+                axum::Json(serde_json::json!({ "proxied_path": uri.path() })),
+            )
+        }));
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, stub).await;
+    });
+
+    let dashboard = agentsandbox::api::dashboard_router_with_human_mode(
+        &format!("http://{addr}"),
+        None,
+        front,
+        None,
+        true,
+    )
+    .unwrap();
+
+    let ws_id = uuid::Uuid::new_v4();
+    for path in [
+        format!("/api/v1/human/persistent-workspaces/{ws_id}/ui-ticket"),
+        "/api/v1/human/egress/attempts/att-m183-001/keep-denied".to_owned(),
+    ] {
+        let resp = dashboard
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(&path)
+                    .header("authorization", "Bearer test-human-token-0123456789abcdef")
+                    .header("x-aiguard-context", "ctx-admin-1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"reason":"m183"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::CREATED,
+            "dashboard_proxy must forward POST {path} (never 404/405)"
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(doc["proxied_path"], path);
+    }
+
+    server.abort();
 }
 
 #[tokio::test]
