@@ -2045,11 +2045,16 @@ impl AifmStore {
 
         // Monotonic state guard inside IMMEDIATE transaction: a stale async reconcile
         // must never resurrect a concurrently cancelled, removed, revoked, suspended, or
-        // confirmed-terminal operation back to `accepted = 1`.
+        // confirmed-terminal operation back to `accepted = 1`. Allow a late explicit
+        // `POST /remove` to advance an already-reconciled terminal operation into `Removed`.
+        let late_remove_transition = previous.remove_requested
+            && update.state == MissionOperationStateV1::Removed
+            && previous.state != MissionOperationStateV1::Removed;
         if previous.terminal
             && previous.cleanup_confirmed
             && previous.resources_absent
             && !previous.quota_held
+            && !late_remove_transition
         {
             tx.commit()
                 .map_err(|_| AifmStoreError::Unavailable("commit reconcile no-op failed".into()))?;
@@ -4720,6 +4725,56 @@ impl AifmStore {
         Ok(ops)
     }
 
+    /// M183: List all mission operations for `(installation_id, tenant_id)` currently holding a
+    /// tenant quota slot (`quota_held = 1`) so startup, periodic, and pre-429 reconciliation can
+    /// detect terminal (`Failed`/`Succeeded`), expired, cancelled-absent, or vanished (`404`)
+    /// Kubernetes Jobs and release stale quota slots fail-safely.
+    pub fn list_quota_held_operations(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+    ) -> Result<Vec<MissionOperationRow>, AifmStoreError> {
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|_| AifmStoreError::Unavailable("begin quota-held ops query tx".into()))?;
+        let op_ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT operation_id FROM mission_operations
+                     WHERE installation_id = ?1
+                       AND tenant_id = ?2
+                       AND quota_held = 1
+                     ORDER BY observed_at ASC
+                     LIMIT 256",
+                )
+                .map_err(|_| AifmStoreError::Unavailable("prepare quota-held ops failed".into()))?;
+            let rows = stmt
+                .query_map(
+                    params![installation_id.to_string(), tenant_id.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|_| AifmStoreError::Unavailable("query quota-held ops failed".into()))?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item.map_err(|_| {
+                    AifmStoreError::Unavailable("read quota-held op failed".into())
+                })?);
+            }
+            out
+        };
+        let mut ops = Vec::with_capacity(op_ids.len());
+        for op_id in op_ids {
+            if let Some(row) = load_operation_tx(&tx, &op_id)? {
+                ops.push(row);
+            }
+        }
+        Ok(ops)
+    }
+
     /// List recent Mode 2 ephemeral mission operations for one `(installation_id, tenant_id)` pair,
     /// optionally filtered by business `data_workspace_id`.
     pub fn list_mission_operations_for_tenant(
@@ -5670,6 +5725,34 @@ impl AifmStore {
                 |row| row.get(0),
             )
             .map_err(|_| AifmStoreError::Unavailable("query quota count failed".into()))?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
+    pub fn active_quota_count_for_data_workspace(
+        &self,
+        installation_id: Uuid,
+        tenant_id: Uuid,
+        data_workspace_id: Uuid,
+    ) -> Result<u32, AifmStoreError> {
+        let conn = self
+            .db
+            .lock()
+            .map_err(|_| AifmStoreError::Unavailable("AIFM store mutex poisoned".into()))?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM mission_operations
+                 WHERE installation_id = ?1 AND tenant_id = ?2
+                   AND data_workspace_id = ?3 AND quota_held = 1",
+                params![
+                    installation_id.to_string(),
+                    tenant_id.to_string(),
+                    data_workspace_id.to_string(),
+                ],
+                |row| row.get(0),
+            )
+            .map_err(|_| {
+                AifmStoreError::Unavailable("query data workspace quota count failed".into())
+            })?;
         Ok(u32::try_from(count).unwrap_or(u32::MAX))
     }
 
