@@ -628,13 +628,55 @@ fn read_projected_compose_secret_in(parent_dir: &Path, path: &Path) -> Result<St
 }
 
 #[cfg(unix)]
+fn gateway_secret_policy(
+    path: &Path,
+    container_listen: bool,
+) -> agentsandbox::secret_reload::SecretFilePolicy {
+    if container_listen
+        && absolute_path(path)
+            .ok()
+            .is_some_and(|abs| abs.starts_with(Path::new("/run/secrets")))
+    {
+        agentsandbox::secret_reload::SecretFilePolicy::ContainerProjectedSecretOrK8sAtomicData
+    } else {
+        agentsandbox::secret_reload::SecretFilePolicy::PrivateOrK8sAtomicData
+    }
+}
+
+#[cfg(unix)]
 fn read_gateway_secret_file(path: &Path, container_listen: bool) -> Result<String> {
     if container_listen
         && absolute_path(path)
             .ok()
             .is_some_and(|abs| abs.parent() == Some(Path::new("/run/secrets")))
     {
+        if std::fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            let read = agentsandbox::secret_reload::read_secret_file(
+                path,
+                1025,
+                agentsandbox::secret_reload::SecretFilePolicy::ContainerProjectedSecretOrK8sAtomicData,
+            )?;
+            return agentsandbox::human_authority::private_input::parse_private_token_file(
+                read.bytes(),
+            );
+        }
         return read_projected_compose_secret_in(Path::new("/run/secrets"), path);
+    }
+    if std::fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        let read = agentsandbox::secret_reload::read_secret_file(
+            path,
+            1025,
+            gateway_secret_policy(path, container_listen),
+        )?;
+        return agentsandbox::human_authority::private_input::parse_private_token_file(
+            read.bytes(),
+        );
     }
     read_token(path)
 }
@@ -820,8 +862,7 @@ async fn serve_owned_human_gateway(
         Some(path) => {
             let mut cfg = agentsandbox::guard_v1::policy::GuardV1Config::load_from_file(path)?;
             if let Some(prefix) = &args.guard_v1_prefix {
-                cfg.path_prefix = Some(prefix.clone());
-                cfg.validate()?;
+                cfg.set_path_prefix_override(prefix.clone())?;
             }
             Some(cfg)
         }
@@ -1312,27 +1353,37 @@ async fn run(matches: clap::ArgMatches) -> Result<()> {
             let jev = match selected_jev {
                 SelectedJev::Disabled => None,
                 SelectedJev::TypeSafe(source) => {
-                    let key = read_gateway_secret_file(
-                        args.jev_key_file
-                            .as_deref()
-                            .context("TypeSafe key file required")?,
-                        args.container_listen,
-                    )?;
+                    let key_path = args
+                        .jev_key_file
+                        .as_deref()
+                        .context("TypeSafe key file required")?;
+                    let key = read_gateway_secret_file(key_path, args.container_listen)?;
                     validate_credential_separation(&key, secrets.iter().map(String::as_str))?;
-                    secrets.push(key.clone());
-                    Some(JevBackend::typesafe(
-                        JevClient::new_with_trust(
-                            args.jev_url.as_deref().context("TypeSafe URL required")?,
-                            key,
-                            args.jev_model
-                                .clone()
-                                .context("TypeSafe requested model required")?,
-                            args.jev_min_confidence.unwrap_or(0.85),
-                            args.jev_allow_local_http,
-                            jev_trust.clone(),
-                        )?,
-                        source,
-                    ))
+                    secrets.push(key);
+                    #[cfg(unix)]
+                    let client = JevClient::new_with_key_file(
+                        args.jev_url.as_deref().context("TypeSafe URL required")?,
+                        key_path,
+                        gateway_secret_policy(key_path, args.container_listen),
+                        args.jev_model
+                            .clone()
+                            .context("TypeSafe requested model required")?,
+                        args.jev_min_confidence.unwrap_or(0.85),
+                        args.jev_allow_local_http,
+                        jev_trust.clone(),
+                    )?;
+                    #[cfg(not(unix))]
+                    let client = JevClient::new_with_trust(
+                        args.jev_url.as_deref().context("TypeSafe URL required")?,
+                        secrets.last().cloned().unwrap_or_default(),
+                        args.jev_model
+                            .clone()
+                            .context("TypeSafe requested model required")?,
+                        args.jev_min_confidence.unwrap_or(0.85),
+                        args.jev_allow_local_http,
+                        jev_trust.clone(),
+                    )?;
+                    Some(JevBackend::typesafe(client, source))
                 }
                 SelectedJev::RustRules(source) => {
                     let catalogue = args

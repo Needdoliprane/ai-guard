@@ -16,12 +16,16 @@ use crate::guard_v1::{
 };
 use crate::policy::Policy;
 use crate::redaction::Redactor;
+use crate::secret_reload::{
+    FileStamp, SecretFilePolicy, probe_secret_file_stamp, read_secret_file,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     net::{IpAddr, Ipv6Addr},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub const DEFAULT_SERVER_BUDGET_MS: u64 = 1_800;
@@ -250,6 +254,15 @@ pub struct GuardV1HmacKeyEntry {
     pub key: Vec<u8>,
 }
 
+impl fmt::Debug for GuardV1HmacKeyEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuardV1HmacKeyEntry")
+            .field("key_id", &self.key_id)
+            .field("key", &"<redacted>")
+            .finish()
+    }
+}
+
 impl Drop for GuardV1HmacKeyEntry {
     fn drop(&mut self) {
         use zeroize::Zeroize as _;
@@ -274,6 +287,18 @@ pub struct GuardV1PeerCredentialConfig {
     pub token: String,
     pub mtls_allowed_identities: Vec<String>,
     pub required_contract_version: Option<ContractVersion>,
+}
+
+impl fmt::Debug for GuardV1PeerCredentialConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuardV1PeerCredentialConfig")
+            .field("peer_id", &self.peer_id)
+            .field("role", &self.role)
+            .field("token", &"<redacted>")
+            .field("mtls_allowed_identities", &self.mtls_allowed_identities)
+            .field("required_contract_version", &self.required_contract_version)
+            .finish()
+    }
 }
 
 impl Drop for GuardV1PeerCredentialConfig {
@@ -326,6 +351,25 @@ impl Default for GuardV1TenantConfig {
             peer_credentials: Vec::new(),
             rules: GuardV1PolicyRules::default(),
         }
+    }
+}
+
+impl fmt::Debug for GuardV1TenantConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuardV1TenantConfig")
+            .field("hmac_key_configured", &self.hmac_key.is_some())
+            .field("hmac_key_id", &self.hmac_key_id)
+            .field("hmac_previous_keys_count", &self.hmac_previous_keys.len())
+            .field("allow_unsigned_responses", &self.allow_unsigned_responses)
+            .field(
+                "require_local_human_approval",
+                &self.require_local_human_approval,
+            )
+            .field("runner_token_configured", &self.runner_token.is_some())
+            .field("viewer_token_configured", &self.viewer_token.is_some())
+            .field("mtls_allowed_identities", &self.mtls_allowed_identities)
+            .field("peer_credentials", &self.peer_credentials)
+            .finish_non_exhaustive()
     }
 }
 
@@ -521,12 +565,33 @@ impl GuardV1TenantConfig {
     }
 }
 
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct GuardV1ReloadSource {
+    config_path: PathBuf,
+    path_prefix_override: Option<String>,
+    watched_files: Vec<(PathBuf, FileStamp, [u8; 32])>,
+}
+
 /// Gateway-wide GuardPort v1 configuration.
 #[derive(Clone, Default)]
 pub struct GuardV1Config {
     pub default_tenant: GuardV1TenantConfig,
     pub tenants: BTreeMap<String, GuardV1TenantConfig>,
     pub path_prefix: Option<String>,
+    #[doc(hidden)]
+    pub reload_source: Option<GuardV1ReloadSource>,
+}
+
+impl fmt::Debug for GuardV1Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuardV1Config")
+            .field("default_tenant", &self.default_tenant)
+            .field("tenants", &self.tenants)
+            .field("path_prefix", &self.path_prefix)
+            .field("hot_reload_enabled", &self.reload_source.is_some())
+            .finish()
+    }
 }
 
 impl GuardV1Config {
@@ -622,22 +687,80 @@ impl GuardV1Config {
         secrets
     }
 
-    /// Load configuration from a private JSON file (`--guard-v1-config`).
+    /// Override `path_prefix` (e.g. from `--guard-v1-prefix`) and preserve it across hot-reloads.
+    pub fn set_path_prefix_override(&mut self, prefix: String) -> Result<()> {
+        self.path_prefix = Some(prefix.clone());
+        if let Some(src) = &mut self.reload_source {
+            src.path_prefix_override = Some(prefix);
+        }
+        self.validate()
+    }
+
+    /// Fast metadata stamp check across `guard-v1-config.json` and every referenced secret file.
+    pub(crate) fn watched_files_unchanged(&self) -> bool {
+        let Some(src) = &self.reload_source else {
+            return true;
+        };
+        src.watched_files
+            .iter()
+            .all(|(path, stamp, _)| probe_secret_file_stamp(path).as_ref() == Some(stamp))
+    }
+
+    pub(crate) fn watched_digests(&self) -> Vec<[u8; 32]> {
+        self.reload_source
+            .as_ref()
+            .map(|src| src.watched_files.iter().map(|(_, _, h)| *h).collect())
+            .unwrap_or_default()
+    }
+
+    /// Reload configuration and all referenced HMAC/token files from disk fail-closed.
+    /// Returns `Ok(None)` when constructed programmatically (no backing file).
+    pub fn reload_from_source(&self) -> Result<Option<Self>> {
+        let Some(src) = &self.reload_source else {
+            return Ok(None);
+        };
+        let mut reloaded = Self::load_from_file(&src.config_path)?;
+        if let Some(prefix) = &src.path_prefix_override {
+            reloaded.set_path_prefix_override(prefix.clone())?;
+        }
+        Ok(Some(reloaded))
+    }
+
+    /// Load configuration from a private JSON file (`--guard-v1-config`), supporting both
+    /// regular projected files and verified Kubernetes `..data` volume mounts for hot-reload.
     pub fn load_from_file(path: &Path) -> Result<Self> {
-        let bytes = crate::control_fs::read_trusted_projected_file(path, 256 * 1024)
-            .with_context(|| format!("cannot read guard_v1 config {}", path.display()))?;
-        let val = crate::json::decode_unique(&bytes, 16)
+        let abs_cfg = crate::control_fs::absolute_path(path)
+            .with_context(|| format!("invalid guard_v1 config path {}", path.display()))?;
+        let cfg_read = read_secret_file(
+            &abs_cfg,
+            256 * 1024,
+            SecretFilePolicy::ProjectedConfigOrK8sAtomicData,
+        )
+        .with_context(|| format!("cannot read guard_v1 config {}", path.display()))?;
+        let mut watched_files = vec![(
+            abs_cfg.clone(),
+            cfg_read.stamp().clone(),
+            *cfg_read.sha256(),
+        )];
+        let val = crate::json::decode_unique(cfg_read.bytes(), 16)
             .context("guard_v1 config JSON invalid or contains duplicate keys")?;
         let wire: GuardV1ConfigFile =
             serde_json::from_value(val).context("guard_v1 config schema invalid")?;
         let mut cfg = Self {
-            default_tenant: wire.default_tenant.into_runtime()?,
+            default_tenant: wire.default_tenant.into_runtime(&mut watched_files)?,
             tenants: BTreeMap::new(),
             path_prefix: wire.path_prefix,
+            reload_source: None,
         };
         for (tenant_id, t_wire) in wire.tenants {
-            cfg.tenants.insert(tenant_id, t_wire.into_runtime()?);
+            cfg.tenants
+                .insert(tenant_id, t_wire.into_runtime(&mut watched_files)?);
         }
+        cfg.reload_source = Some(GuardV1ReloadSource {
+            config_path: abs_cfg,
+            path_prefix_override: None,
+            watched_files,
+        });
         cfg.validate()?;
         Ok(cfg)
     }
@@ -716,24 +839,29 @@ impl Default for GuardV1TenantConfigFile {
 }
 
 impl GuardV1TenantConfigFile {
-    fn read_private_secret(path: &Path, label: &str) -> Result<Vec<u8>> {
+    fn read_private_secret(
+        path: &Path,
+        label: &str,
+        watched_files: &mut Vec<(PathBuf, FileStamp, [u8; 32])>,
+    ) -> Result<Vec<u8>> {
         let abs = crate::control_fs::absolute_path(path)
             .with_context(|| format!("invalid {label} path {}", path.display()))?;
-        let private = crate::control_fs::PrivateFile::open(&abs, 4096).with_context(|| {
-            format!(
-                "{label} must be a private 0600 regular file owned by the current user: {}",
-                path.display()
-            )
-        })?;
-        let bytes = private.bytes().to_vec();
-        private
-            .revalidate()
-            .with_context(|| format!("{label} changed while reading {}", path.display()))?;
-        Ok(bytes)
+        let read = read_secret_file(&abs, 4096, SecretFilePolicy::PrivateOrK8sAtomicData)
+            .with_context(|| {
+                format!(
+                    "{label} must be a private 0600 regular file or verified Kubernetes ..data projection: {}",
+                    path.display()
+                )
+            })?;
+        watched_files.push((abs, read.stamp().clone(), *read.sha256()));
+        Ok(read.bytes().to_vec())
     }
 
-    fn read_token_file(path: &Path) -> Result<String> {
-        let raw = Self::read_private_secret(path, "GuardPort v1 token file")?;
+    fn read_token_file(
+        path: &Path,
+        watched_files: &mut Vec<(PathBuf, FileStamp, [u8; 32])>,
+    ) -> Result<String> {
+        let raw = Self::read_private_secret(path, "GuardPort v1 token file", watched_files)?;
         let text = std::str::from_utf8(&raw)
             .context("GuardPort v1 token file must be UTF-8")?
             .trim()
@@ -742,10 +870,14 @@ impl GuardV1TenantConfigFile {
         Ok(text)
     }
 
-    fn into_runtime(self) -> Result<GuardV1TenantConfig> {
+    fn into_runtime(
+        self,
+        watched_files: &mut Vec<(PathBuf, FileStamp, [u8; 32])>,
+    ) -> Result<GuardV1TenantConfig> {
         let hmac_key = match self.hmac_key_file {
             Some(path) => {
-                let raw = Self::read_private_secret(&path, "GuardPort v1 HMAC key file")?;
+                let raw =
+                    Self::read_private_secret(&path, "GuardPort v1 HMAC key file", watched_files)?;
                 let trimmed = std::str::from_utf8(&raw)
                     .map(|s| s.trim_end_matches(['\r', '\n']).as_bytes().to_vec())
                     .unwrap_or(raw);
@@ -758,6 +890,7 @@ impl GuardV1TenantConfigFile {
             let raw = Self::read_private_secret(
                 &entry.hmac_key_file,
                 "GuardPort v1 previous HMAC key file",
+                watched_files,
             )?;
             let trimmed = std::str::from_utf8(&raw)
                 .map(|s| s.trim_end_matches(['\r', '\n']).as_bytes().to_vec())
@@ -770,16 +903,16 @@ impl GuardV1TenantConfigFile {
         let runner_token = self
             .runner_token_file
             .as_deref()
-            .map(Self::read_token_file)
+            .map(|p| Self::read_token_file(p, watched_files))
             .transpose()?;
         let viewer_token = self
             .viewer_token_file
             .as_deref()
-            .map(Self::read_token_file)
+            .map(|p| Self::read_token_file(p, watched_files))
             .transpose()?;
         let mut peer_credentials = Vec::with_capacity(self.peer_credentials.len());
         for entry in self.peer_credentials {
-            let token = Self::read_token_file(&entry.token_file)?;
+            let token = Self::read_token_file(&entry.token_file, watched_files)?;
             let required_contract_version = match entry.required_contract_version {
                 Some(raw) => Some(ContractVersion::parse(&raw).ok_or_else(|| {
                     anyhow::anyhow!(

@@ -46,6 +46,7 @@ use crate::{
     model::Outcome,
     tls::PeerClientCert,
 };
+use arc_swap::ArcSwap;
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -260,12 +261,19 @@ struct GuardCredentialBinding {
     required_contract_version: Option<ContractVersion>,
 }
 
+#[derive(Default)]
+struct GuardV1LiveState {
+    config: GuardV1Config,
+    credential_index: Vec<([u8; 32], GuardCredentialBinding)>,
+}
+
 /// Runtime state for `/v1/*` GuardPort endpoints inside `GatewayState`.
 #[derive(Default)]
 pub(super) struct GuardV1Runtime {
-    config: GuardV1Config,
+    live: ArcSwap<GuardV1LiveState>,
+    tenant_order: Vec<String>,
+    reload_lock: Mutex<()>,
     explicit_enabled: bool,
-    credential_index: Vec<([u8; 32], GuardCredentialBinding)>,
     rates: Mutex<HashMap<String, (Instant, u32)>>,
     kill_switch: Arc<KillSwitchCoordinator>,
     consumed_approvals: Mutex<HashMap<(String, String), String>>,
@@ -277,99 +285,110 @@ pub(super) struct GuardV1Runtime {
     revocation_debt_saturated: Mutex<std::collections::HashSet<String>>,
 }
 
+fn build_guard_v1_credential_index(
+    config: &GuardV1Config,
+    tenant_order: &[String],
+) -> anyhow::Result<Vec<([u8; 32], GuardCredentialBinding)>> {
+    config.validate()?;
+    let mut tenant_positions = HashMap::new();
+    for (idx, tenant_id) in tenant_order.iter().enumerate() {
+        tenant_positions.insert(tenant_id.as_str(), idx);
+    }
+    for tenant_id in config.tenants.keys() {
+        anyhow::ensure!(
+            tenant_positions.contains_key(tenant_id.as_str()),
+            "guard_v1 tenant '{}' is not registered on this gateway",
+            tenant_id
+        );
+    }
+
+    let mut credential_index: Vec<([u8; 32], GuardCredentialBinding)> = Vec::new();
+    let mut register_token = |tenant_index: usize,
+                              role: CredentialRole,
+                              token: &str,
+                              mtls_allowed_identities: Vec<String>,
+                              required_contract_version: Option<ContractVersion>|
+     -> anyhow::Result<()> {
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        anyhow::ensure!(
+            !credential_index
+                .iter()
+                .any(|(existing, _)| crate::audit::constant_time_eq(existing, &digest)),
+            "ambiguous or duplicate guard_v1 machine token"
+        );
+        credential_index.push((
+            digest,
+            GuardCredentialBinding {
+                tenant_index,
+                role,
+                mtls_allowed_identities,
+                required_contract_version,
+            },
+        ));
+        Ok(())
+    };
+
+    let mut register_tenant_cfg = |tenant_index: usize,
+                                   cfg: &crate::guard_v1::policy::GuardV1TenantConfig|
+     -> anyhow::Result<()> {
+        if let Some(tok) = &cfg.runner_token {
+            register_token(tenant_index, CredentialRole::Runner, tok, Vec::new(), None)?;
+        }
+        if let Some(tok) = &cfg.viewer_token {
+            register_token(tenant_index, CredentialRole::Viewer, tok, Vec::new(), None)?;
+        }
+        for peer in &cfg.peer_credentials {
+            let role = match peer.role {
+                GuardV1PeerRole::Runner => CredentialRole::Runner,
+                GuardV1PeerRole::Viewer => CredentialRole::Viewer,
+            };
+            register_token(
+                tenant_index,
+                role,
+                &peer.token,
+                peer.mtls_allowed_identities.clone(),
+                peer.required_contract_version,
+            )?;
+        }
+        Ok(())
+    };
+
+    for (tenant_id, cfg) in &config.tenants {
+        let tenant_index = tenant_positions[tenant_id.as_str()];
+        register_tenant_cfg(tenant_index, cfg)?;
+    }
+    if tenant_order.len() == 1 && !config.tenants.contains_key(&tenant_order[0]) {
+        register_tenant_cfg(0, &config.default_tenant)?;
+    }
+    // AUD-P5-AIGUARD-001: Fail closed at startup if GuardPort is configured with
+    // default_tenant tokens on a multi-tenant gateway without explicit per-tenant
+    // `tenants` bindings (which would otherwise leave `credential_index` silently empty).
+    let default_has_creds = config.default_tenant.runner_token.is_some()
+        || config.default_tenant.viewer_token.is_some()
+        || !config.default_tenant.peer_credentials.is_empty();
+    anyhow::ensure!(
+        !(tenant_order.len() > 1 && credential_index.is_empty() && default_has_creds),
+        "guard_v1 multi-tenant gateway ({} tenants) has default_tenant credentials but empty `tenants` map; configure explicit per-tenant credentials",
+        tenant_order.len()
+    );
+    Ok(credential_index)
+}
+
 impl GuardV1Runtime {
     pub(super) fn new(
         config: GuardV1Config,
         tenant_order: &[String],
         kill_switch: Arc<KillSwitchCoordinator>,
     ) -> anyhow::Result<Self> {
-        config.validate()?;
-        let mut tenant_positions = HashMap::new();
-        for (idx, tenant_id) in tenant_order.iter().enumerate() {
-            tenant_positions.insert(tenant_id.as_str(), idx);
-        }
-        for tenant_id in config.tenants.keys() {
-            anyhow::ensure!(
-                tenant_positions.contains_key(tenant_id.as_str()),
-                "guard_v1 tenant '{}' is not registered on this gateway",
-                tenant_id
-            );
-        }
-
-        let mut credential_index: Vec<([u8; 32], GuardCredentialBinding)> = Vec::new();
-        let mut register_token = |tenant_index: usize,
-                                  role: CredentialRole,
-                                  token: &str,
-                                  mtls_allowed_identities: Vec<String>,
-                                  required_contract_version: Option<ContractVersion>|
-         -> anyhow::Result<()> {
-            let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-            anyhow::ensure!(
-                !credential_index
-                    .iter()
-                    .any(|(existing, _)| crate::audit::constant_time_eq(existing, &digest)),
-                "ambiguous or duplicate guard_v1 machine token"
-            );
-            credential_index.push((
-                digest,
-                GuardCredentialBinding {
-                    tenant_index,
-                    role,
-                    mtls_allowed_identities,
-                    required_contract_version,
-                },
-            ));
-            Ok(())
-        };
-
-        let mut register_tenant_cfg = |tenant_index: usize,
-                                       cfg: &crate::guard_v1::policy::GuardV1TenantConfig|
-         -> anyhow::Result<()> {
-            if let Some(tok) = &cfg.runner_token {
-                register_token(tenant_index, CredentialRole::Runner, tok, Vec::new(), None)?;
-            }
-            if let Some(tok) = &cfg.viewer_token {
-                register_token(tenant_index, CredentialRole::Viewer, tok, Vec::new(), None)?;
-            }
-            for peer in &cfg.peer_credentials {
-                let role = match peer.role {
-                    GuardV1PeerRole::Runner => CredentialRole::Runner,
-                    GuardV1PeerRole::Viewer => CredentialRole::Viewer,
-                };
-                register_token(
-                    tenant_index,
-                    role,
-                    &peer.token,
-                    peer.mtls_allowed_identities.clone(),
-                    peer.required_contract_version,
-                )?;
-            }
-            Ok(())
-        };
-
-        for (tenant_id, cfg) in &config.tenants {
-            let tenant_index = tenant_positions[tenant_id.as_str()];
-            register_tenant_cfg(tenant_index, cfg)?;
-        }
-        if tenant_order.len() == 1 && !config.tenants.contains_key(&tenant_order[0]) {
-            register_tenant_cfg(0, &config.default_tenant)?;
-        }
-        // AUD-P5-AIGUARD-001: Fail closed at startup if GuardPort is configured with
-        // default_tenant tokens on a multi-tenant gateway without explicit per-tenant
-        // `tenants` bindings (which would otherwise leave `credential_index` silently empty).
-        let default_has_creds = config.default_tenant.runner_token.is_some()
-            || config.default_tenant.viewer_token.is_some()
-            || !config.default_tenant.peer_credentials.is_empty();
-        anyhow::ensure!(
-            !(tenant_order.len() > 1 && credential_index.is_empty() && default_has_creds),
-            "guard_v1 multi-tenant gateway ({} tenants) has default_tenant credentials but empty `tenants` map; configure explicit per-tenant credentials",
-            tenant_order.len()
-        );
-
+        let credential_index = build_guard_v1_credential_index(&config, tenant_order)?;
         Ok(Self {
-            config,
+            live: ArcSwap::from_pointee(GuardV1LiveState {
+                config,
+                credential_index,
+            }),
+            tenant_order: tenant_order.to_vec(),
+            reload_lock: Mutex::new(()),
             explicit_enabled: true,
-            credential_index,
             rates: Mutex::new(HashMap::new()),
             kill_switch,
             consumed_approvals: Mutex::new(HashMap::new()),
@@ -377,6 +396,42 @@ impl GuardV1Runtime {
             revocation_debt_spool_dirs: Mutex::new(HashMap::new()),
             revocation_debt_saturated: Mutex::new(std::collections::HashSet::new()),
         })
+    }
+
+    /// Force a fail-closed hot-reload of `guard-v1-config.json` and all referenced
+    /// HMAC keys and Bearer token files. Preserves the last known-good snapshot on error.
+    pub(super) fn reload_now(&self) -> anyhow::Result<bool> {
+        let _guard = self
+            .reload_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("guard_v1 reload lock poisoned"))?;
+        let current = self.live.load();
+        let Some(reloaded) = current.config.reload_from_source()? else {
+            return Ok(false);
+        };
+        let credential_index = build_guard_v1_credential_index(&reloaded, &self.tenant_order)?;
+        let changed = reloaded.watched_digests() != current.config.watched_digests()
+            || !current.config.watched_files_unchanged();
+        self.live.store(Arc::new(GuardV1LiveState {
+            config: reloaded,
+            credential_index,
+        }));
+        Ok(changed)
+    }
+
+    fn current_live(&self) -> Arc<GuardV1LiveState> {
+        let current = self.live.load();
+        if current.config.watched_files_unchanged() {
+            return Arc::clone(&current);
+        }
+        if self.reload_now().is_err() {
+            crate::observability::gateway_warn_with(
+                "guard_v1.secret_hot_reload_rejected",
+                None,
+                None,
+            );
+        }
+        Arc::clone(&self.live.load())
     }
 
     /// PNC-G1: Register a tenant's SQLite directory for durable catch-up spooling
@@ -609,21 +664,26 @@ impl GuardV1Runtime {
         &self,
         tenant_id: &str,
     ) -> crate::guard_v1::policy::GuardV1PolicyRules {
-        self.config.for_tenant(tenant_id).rules.clone()
+        self.current_live()
+            .config
+            .for_tenant(tenant_id)
+            .rules
+            .clone()
     }
 
-    pub(super) fn path_prefix(&self) -> Option<&str> {
-        self.config.path_prefix.as_deref()
+    pub(super) fn path_prefix(&self) -> Option<String> {
+        self.live.load().config.path_prefix.clone()
     }
 
     fn has_dedicated_credentials(&self) -> bool {
-        !self.credential_index.is_empty()
+        !self.current_live().credential_index.is_empty()
     }
 
     fn lookup_dedicated_token(&self, token: &str) -> Option<GuardCredentialBinding> {
+        let live = self.current_live();
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         let mut matched = None;
-        for (stored, binding) in &self.credential_index {
+        for (stored, binding) in &live.credential_index {
             if crate::audit::constant_time_eq(stored, &digest) {
                 matched = Some(binding.clone());
             }
@@ -684,7 +744,7 @@ impl FromRequestParts<GatewayState> for GuardCallContext {
             && match state.guard_v1.path_prefix() {
                 Some(prefix) => {
                     parts.uri.path() == "/v1/capabilities"
-                        || parts.uri.path().strip_prefix(prefix) == Some("/v1/capabilities")
+                        || parts.uri.path().strip_prefix(&prefix) == Some("/v1/capabilities")
                 }
                 None => parts.uri.path() == "/v1/capabilities",
             };
@@ -1227,7 +1287,8 @@ fn authenticate_guard_request(
         ));
     }
 
-    let tenant_cfg = state.guard_v1.config.for_tenant(&tenant.tenant_id);
+    let guard_live = state.guard_v1.current_live();
+    let tenant_cfg = guard_live.config.for_tenant(&tenant.tenant_id);
     let effective_mtls_allowed: &[String] = if !binding.mtls_allowed_identities.is_empty() {
         &binding.mtls_allowed_identities
     } else {
@@ -1672,7 +1733,8 @@ async fn health(State(state): State<GatewayState>, ctx: GuardCallContext) -> Res
         .unwrap_or(false)
     };
 
-    let tenant_cfg = state.guard_v1.config.for_tenant(&ctx.tenant.tenant_id);
+    let guard_live = state.guard_v1.current_live();
+    let tenant_cfg = guard_live.config.for_tenant(&ctx.tenant.tenant_id);
     let rules = &tenant_cfg.rules;
     let status = if store_ok {
         if state
@@ -1787,7 +1849,8 @@ async fn health(State(state): State<GatewayState>, ctx: GuardCallContext) -> Res
 }
 
 async fn capabilities(State(state): State<GatewayState>, ctx: GuardCallContext) -> Response {
-    let tenant_cfg = state.guard_v1.config.for_tenant(&ctx.tenant.tenant_id);
+    let guard_live = state.guard_v1.current_live();
+    let tenant_cfg = guard_live.config.for_tenant(&ctx.tenant.tenant_id);
     let body = capabilities_body(state.aifm.is_some());
     let mut resp = GuardCapabilitiesResponseV1 {
         schema_version: ctx.contract.as_str().to_owned(),
@@ -2117,6 +2180,7 @@ async fn evaluate(
 
     let tenant_cfg = state
         .guard_v1
+        .current_live()
         .config
         .for_tenant(&ctx.tenant.tenant_id)
         .clone();
@@ -3601,6 +3665,7 @@ async fn create_revocation(
 
     let tenant_cfg = state
         .guard_v1
+        .current_live()
         .config
         .for_tenant(&ctx.tenant.tenant_id)
         .clone();
@@ -4269,7 +4334,8 @@ async fn get_revocation(
     })
     .await;
 
-    let tenant_cfg = state.guard_v1.config.for_tenant(&ctx.tenant.tenant_id);
+    let guard_live = state.guard_v1.current_live();
+    let tenant_cfg = guard_live.config.for_tenant(&ctx.tenant.tenant_id);
     let (row, audit_unavailable) = match found {
         Ok(Some(row)) => (row, false),
         Ok(None) => {
@@ -4327,7 +4393,8 @@ async fn policy_summary(State(state): State<GatewayState>, ctx: GuardCallContext
         Err(resp) => return *resp,
     };
 
-    let tenant_cfg = state.guard_v1.config.for_tenant(&ctx.tenant.tenant_id);
+    let guard_live = state.guard_v1.current_live();
+    let tenant_cfg = guard_live.config.for_tenant(&ctx.tenant.tenant_id);
     let rules = &tenant_cfg.rules;
     let Ok(policy_digest) = rules.policy_digest() else {
         return error_response(
@@ -4519,7 +4586,8 @@ async fn get_audit_reference(
         },
     };
 
-    let tenant_cfg = state.guard_v1.config.for_tenant(&ctx.tenant.tenant_id);
+    let guard_live = state.guard_v1.current_live();
+    let tenant_cfg = guard_live.config.for_tenant(&ctx.tenant.tenant_id);
     if let Some(key) = &tenant_cfg.hmac_key
         && resp.sign_hmac(key).is_err()
     {

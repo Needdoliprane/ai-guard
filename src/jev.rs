@@ -114,7 +114,7 @@ pub fn validate_credential_separation<'a>(
     Ok(())
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct JevClient {
     transport: transport::JsonTransport,
     model: String,
@@ -203,12 +203,57 @@ impl JevClient {
             min_confidence,
         })
     }
+
+    /// Construct a `JevClient` backed by a hot-reloading secret key file
+    /// (compatible with atomic renames and Kubernetes `..data` Secret mounts).
+    pub fn new_with_key_file(
+        endpoint: &str,
+        key_file: &std::path::Path,
+        policy: crate::secret_reload::SecretFilePolicy,
+        model: String,
+        min_confidence: f64,
+        allow_local_http: bool,
+        trust: JevTrust,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !model.trim().is_empty() && model.len() <= 128 && !model.chars().any(char::is_control),
+            "Jev explicit model is required"
+        );
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&min_confidence),
+            "invalid Jev confidence threshold"
+        );
+        let transport = transport::JsonTransport::new_with_key_file(
+            endpoint,
+            key_file,
+            policy,
+            allow_local_http,
+            trust,
+            DEFAULT_JEV_TIMEOUT_SECONDS,
+        )?;
+        Ok(Self {
+            transport,
+            model,
+            min_confidence,
+        })
+    }
+
+    /// Explicitly reload the backing Jev key file fail-closed (preserving the
+    /// last known-good key if the file is empty, invalid, or unsafe).
+    pub fn reload_key(&self) -> anyhow::Result<bool> {
+        self.transport.reload_key()
+    }
+
     /// Validate gateway assembly without exposing the outbound credential.
     pub fn validate_control_credentials<'a>(
         &self,
         control_credentials: impl IntoIterator<Item = &'a str>,
     ) -> anyhow::Result<()> {
-        validate_credential_separation(self.transport.key().unwrap_or(""), control_credentials)
+        let current = self.transport.key();
+        validate_credential_separation(
+            current.as_deref().map_or("", String::as_str),
+            control_credentials,
+        )
     }
     /// Decode a pre-parsed answer. Network bytes first pass the duplicate-key visitor.
     pub fn parse_answer(value: &Value, min_confidence: f64) -> anyhow::Result<JevAnswer> {
@@ -273,7 +318,7 @@ impl JevClient {
         let redactor = redactor.union(&Redactor::new(
             self.transport
                 .key()
-                .map(str::to_owned)
+                .map(|k| k.as_str().to_owned())
                 .into_iter()
                 .collect(),
         ));
@@ -312,7 +357,7 @@ impl JevClient {
         let redactor = redactor.union(&Redactor::new(
             self.transport
                 .key()
-                .map(str::to_owned)
+                .map(|k| k.as_str().to_owned())
                 .into_iter()
                 .collect(),
         ));

@@ -1229,6 +1229,11 @@ pub fn build_kubernetes_workspace_pod_with_ids(
     if run_as_user == 0 || run_as_group == 0 {
         return Err("workspace pod run_as_user and run_as_group must be non-root (> 0)".into());
     }
+    let mut secret_refs = vec![proxy_key_secret_name];
+    if let Some(mtls_secret) = mtls_secret_name {
+        secret_refs.push(mtls_secret);
+    }
+    crate::secret_reload::ensure_zero_secret_worker_bindings(service_account_name, &secret_refs)?;
     if runtime_class_name.trim().is_empty()
         || !(runtime_class_name.eq_ignore_ascii_case("gvisor")
             || runtime_class_name.starts_with("kata"))

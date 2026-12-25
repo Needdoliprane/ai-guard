@@ -665,6 +665,17 @@ impl JobLaunchSpec {
             false,
         )
         .map_err(|msg| KubernetesJobError::InvalidSpec(msg.to_owned()))?;
+        let worker_secrets: Vec<&str> = self
+            .worker_mtls_identity
+            .as_ref()
+            .map(|id| id.secret_name.as_str())
+            .into_iter()
+            .collect();
+        crate::secret_reload::ensure_zero_secret_worker_bindings(
+            &self.service_account_name,
+            &worker_secrets,
+        )
+        .map_err(KubernetesJobError::InvalidSpec)?;
         Ok(())
     }
 
