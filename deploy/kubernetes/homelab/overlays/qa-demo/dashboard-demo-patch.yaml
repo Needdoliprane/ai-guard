@@ -1,0 +1,53 @@
+# M173 / M184: Switch Cloud QA dashboard web origin to `https://ai-guard.cloud.demo.ovpt.ai`
+# and consume non-secret OIDC metadata from `ConfigMap/ovtp-demo-identity-config`
+# (public PKCE client `ai-guard-web`: NEVER reference `ovtp-demo-identity-oidc-secret`).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dashboard
+  namespace: ai-guard
+spec:
+  template:
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: dashboard
+          args:
+            - "dashboard"
+            - "--listen"
+            - "0.0.0.0:4000"
+            - "--container-listen"
+            - "--upstream"
+            - "http://gateway:8787"
+            - "--human-source-mode"
+            - "owned_sources"
+            - "--shared-tenants"
+            - "--oidc-web-origin"
+            - "https://ai-guard.cloud.demo.ovpt.ai"
+            - "--trust-ingress-client-key"
+            - "--front-dir"
+            - "/app/front"
+          env:
+            - name: DEMO_PUBLIC_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: ovtp-demo-identity-config
+                  key: DEMO_PUBLIC_URL
+            - name: OIDC_ISSUER
+              valueFrom:
+                configMapKeyRef:
+                  name: ovtp-demo-identity-config
+                  key: OIDC_ISSUER
+            - name: OIDC_CLIENT_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: ovtp-demo-identity-config
+                  key: OIDC_CLIENT_ID
+            - name: OIDC_REALM
+              valueFrom:
+                configMapKeyRef:
+                  name: ovtp-demo-identity-config
+                  key: OIDC_REALM
+          resources:
+            limits:
+              ephemeral-storage: "128Mi"

@@ -140,7 +140,7 @@ test("a mismatch arriving before its peer is announced when both readings settle
   assert.deepEqual(messages, ["Versions différentes", "Version concordante · build inconnu"], "a changed settled result remains observable");
 });
 
-test("public reads use fixed routes, no session credential, no redirect/cache, and preserve the actual component", async () => {
+test("public reads use fixed routes, same-origin credentials for forward_auth proxies, no redirect/cache, and preserve the actual component", async () => {
   const calls = [];
   const request = async function (path, options) {
     assert.equal(this, undefined); calls.push({ path, options });
@@ -150,7 +150,7 @@ test("public reads use fixed routes, no session credential, no redirect/cache, a
   assert.equal((await readBuildStatus("gateway", request)).identity.component, "gateway");
   assert.deepEqual(calls.map((call) => call.path), ["/api/v1/status", "/api/v1/gateway/status"]);
   for (const { options } of calls) {
-    assert.equal(options.method, "GET"); assert.equal(options.credentials, "omit");
+    assert.equal(options.method, "GET"); assert.equal(options.credentials, "same-origin");
     assert.equal(options.cache, "no-store"); assert.equal(options.redirect, "error");
     assert.equal(options.referrerPolicy, "no-referrer"); assert.deepEqual(options.headers, { Accept: "application/json" });
     assert.ok(options.signal instanceof AbortSignal); assert.equal(options.body, undefined);
@@ -224,4 +224,21 @@ test("refresh is explicit and serialized; delayed identity reads never publish a
   const last = store.refresh(); const count = publications.length; store.close();
   for (const item of pending.slice(2)) item.resolve(Response.json(status(item.path.includes("gateway") ? "gateway" : "dashboard")));
   await last; assert.equal(publications.length, count, "closed view cannot republish a late response");
+});
+
+test("M173: readBuildStatus sends credentials same-origin to pass forward_auth reverse proxies", async () => {
+  const seen = [];
+  const gatedRequest = async (path, options) => {
+    seen.push({ path, credentials: options.credentials });
+    if (options.credentials !== "same-origin") {
+      return Response.json({ error: "demo_access_required" }, { status: 401 });
+    }
+    return Response.json(status(path.includes("gateway") ? "gateway" : "dashboard", "0.0.2"));
+  };
+  assert.equal((await readBuildStatus("dashboard", gatedRequest)).kind, "available");
+  assert.equal((await readBuildStatus("gateway", gatedRequest)).kind, "available");
+  assert.deepEqual(seen, [
+    { path: "/api/v1/status", credentials: "same-origin" },
+    { path: "/api/v1/gateway/status", credentials: "same-origin" },
+  ]);
 });

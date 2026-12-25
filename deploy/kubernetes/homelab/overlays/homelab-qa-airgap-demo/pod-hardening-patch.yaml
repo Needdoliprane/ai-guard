@@ -1,0 +1,16 @@
+# Satisfy QA ValidatingAdmissionPolicy `ovpt-pod-runtime-hardening` with 0 warnings:
+# `enableServiceLinks: false` and explicit `resources.limits.ephemeral-storage`.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ingress
+  namespace: ai-guard-airgap
+spec:
+  template:
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: ingress
+          resources:
+            limits:
+              ephemeral-storage: "128Mi"
