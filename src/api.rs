@@ -670,6 +670,9 @@ impl GatewayState {
             let _ = aifm
                 .reconcile_pending_kill_switch_deletions("gateway:reconciler")
                 .await;
+            let _ = aifm
+                .reconcile_terminal_and_orphaned_missions("gateway:reconciler")
+                .await;
             let ks = Arc::clone(self.kill_switch());
             let _ = tokio::task::spawn_blocking(move || {
                 aifm.reap_expired_and_idle_persistent_workspaces(&ks);
