@@ -6,6 +6,8 @@ A truncated receipt or a mismatch in the operation ID, session ID or requested i
 
 ## One coherent user journey
 
+For manual entry, supply the target identifier and revision together. The catalog selection and its channel are separate. Confirmation shows a catalog name only when both the identifier and revision match the receipt.
+
 When a preparation or launch reply is lost, retry the same step without changing the request. The dashboard keeps the original preparation deadline and each step’s operation ID. Reset is unavailable while the launch outcome is unknown.
 
 The instruction editor opens only for the selected session once its active channel loads. A different session or input epoch hides the previous draft and receipt. A late reply cannot erase a newer edit.

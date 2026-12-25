@@ -52,6 +52,13 @@ class TestSemverAndTags(unittest.TestCase):
         self.assertFalse(cw.is_safe_remediation_path("../outside.txt"))
         self.assertFalse(cw.is_safe_remediation_path("/etc/passwd"))
 
+    def test_current_calendar_version_precedes_the_legacy_train(self) -> None:
+        tags = ["v1.0.2", "v26.12.22.9", "v26.12.23.2", "v26.12.23.10", "v26.12.23.11-rc.1"]
+        for inventory in (tags, list(reversed(tags))):
+            self.assertEqual(cw.select_best_tag(inventory, ["v"]), "v26.12.23.10")
+        self.assertEqual(cw.select_best_tag(["v1.0.2", "v1.0.10"], ["v"]), "v1.0.10")
+        self.assertEqual(cw.select_best_tag(["main-ref", *tags], ["main-", "v"]), "main-ref")
+
     def test_semver_compatibility_rules(self) -> None:
         self.assertTrue(cw.is_semver_compatible("1.2.3", "1.2.4", "rust"))
         self.assertTrue(cw.is_semver_compatible("1.2.3", "1.9.0", "rust"))
@@ -69,6 +76,15 @@ class TestSemverAndTags(unittest.TestCase):
         self.assertEqual((ver, is_major), ("1.2.5", False))
         ver, is_major = cw.choose_fixed_version("1.2.0", ["2.1.0", "3.0.0"], "npm")
         self.assertEqual((ver, is_major), ("2.1.0", True))
+
+    def test_calendar_requires_a_real_base_day(self) -> None:
+        today = dt.date(2026, 12, 23)
+        for tag in ("v26.02.29.4", "v26.04.31.0", "v00.02.30.0"):
+            with self.subTest(tag=tag):
+                self.assertEqual(cw.compute_next_tag([tag], today_utc=today), "NO_BASE_TAG")
+                self.assertIsNone(cw.select_best_tag([tag], ["v"]))
+        self.assertEqual(cw.compute_next_tag(["v24.02.29.7"], today_utc=dt.date(2024, 2, 29)), "v24.02.29.8")
+        self.assertEqual(cw.compute_next_tag(["v26.02.29.4", "v1.0.2"], today_utc=today), "v26.12.23.0")
 
     def test_next_refresh_epoch(self) -> None:
         fixed_now = dt.datetime(2026, 12, 17, 12, 0, tzinfo=dt.timezone.utc)

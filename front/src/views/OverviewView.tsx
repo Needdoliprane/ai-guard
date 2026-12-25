@@ -91,7 +91,7 @@ export function OverviewView({
   api,
   context,
   refreshSignal,
-  systemHealthy = true,
+  versionsMatched = false,
   onboardingDismissed = false,
   onDismissOnboarding,
   onOpenSimulator,
@@ -104,7 +104,7 @@ export function OverviewView({
   api: HumanApiClient;
   context: HumanContext;
   refreshSignal: number;
-  systemHealthy?: boolean;
+  versionsMatched?: boolean;
   onboardingDismissed?: boolean;
   onDismissOnboarding?: () => void;
   onOpenSimulator?: () => void;
@@ -397,7 +397,7 @@ export function OverviewView({
       {/* First-Run Onboarding Guide (shown cleanly on fresh/empty workspaces, dismissible) */}
       {!onboardingDismissed && !loading && totalVerdicts === 0 && onDismissOnboarding && onOpenHealth && onOpenSimulator && onOpenEgressWizard ? (
         <OnboardingGuide
-          systemHealthy={systemHealthy}
+          versionsMatched={versionsMatched}
           hasEgressRules={(telemetry?.egress.active_grants ?? 0) > 0}
           canManageEgress={can(context, "egress_grant_approve")}
           onOpenHealth={onOpenHealth}

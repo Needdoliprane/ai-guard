@@ -121,7 +121,7 @@ where
     }
 
     // Measure worst-case empty envelope overhead with two full-length placeholder cursors.
-    let placeholder_cursor = "0".repeat(cursor_wire_len_hint);
+    let placeholder_cursor = "0".repeat(cursor_wire_len_hint.max(3));
     let empty_with_cursors = HttpPersistentSessionPageResponseV2 {
         version: 2,
         max_bytes,
@@ -139,11 +139,9 @@ where
     let base_overhead = serde_json::to_vec(&empty_with_cursors)
         .map_err(|e| PersistentSessionError::Store(format!("measure page envelope: {e}")))?
         .len();
-    if base_overhead >= max_bytes {
-        return Err(PersistentSessionError::InvalidConfig(
-            "max_bytes too small for paginated envelope and cursors".into(),
-        ));
-    }
+    // A quoted cursor replaces null (+len-2 bytes) and true replaces false (-1).
+    let cursor_cost = cursor_wire_len_hint.saturating_sub(3);
+    let base_overhead = base_overhead - 2 * cursor_cost;
 
     let active_sizes: Vec<usize> = snapshot
         .active
@@ -166,50 +164,33 @@ where
         })
         .collect::<Result<_, _>>()?;
 
-    let mut used = base_overhead;
-    // Reserve space for at least 1 history item when history is non-empty so active never starves
-    // history into an un-advanceable empty page with `has_more = true`.
-    let history_reserve = history_sizes.first().copied().unwrap_or(0);
-    let active_ceiling = max_bytes.saturating_sub(history_reserve);
-
-    let mut active_take = 0usize;
-    for &sz in &active_sizes {
-        if used.saturating_add(sz) <= active_ceiling {
-            used = used.saturating_add(sz);
-            active_take += 1;
-        } else {
-            break;
+    // Finishing a segment can cost less than a shorter prefix that still needs a cursor.
+    // Charge commas between rows only, and forbid an empty prefix of a nonempty segment.
+    let costs = |sizes: &[usize], more: bool| {
+        let mut result = Vec::with_capacity(sizes.len() + 1);
+        result.push(if sizes.is_empty() { 0 } else { usize::MAX });
+        let mut used = 0;
+        for (i, &size) in sizes.iter().enumerate() {
+            used += size;
+            let continues = more || i + 1 < sizes.len();
+            result.push(used - 1 + if continues { cursor_cost } else { 0 });
         }
-    }
-    if active_take == 0 && !active_sizes.is_empty() {
-        // Cannot fit even 1 active + 1 history inside max_bytes; try fitting 1 active alone if
-        // history is empty, otherwise fail closed explicitly rather than dropping a cursor.
-        if history_sizes.is_empty() && used.saturating_add(active_sizes[0]) <= max_bytes {
-            used = used.saturating_add(active_sizes[0]);
-            active_take = 1;
-        } else {
-            return Err(PersistentSessionError::InvalidConfig(
-                "page byte budget too small to advance active segment without dropping continuation"
-                    .into(),
-            ));
-        }
-    }
-
-    let mut history_take = 0usize;
-    for &sz in &history_sizes {
-        if used.saturating_add(sz) <= max_bytes {
-            used = used.saturating_add(sz);
-            history_take += 1;
-        } else {
-            break;
-        }
-    }
-    if history_take == 0 && !history_sizes.is_empty() {
-        return Err(PersistentSessionError::InvalidConfig(
-            "page byte budget too small to advance history segment without dropping continuation"
-                .into(),
-        ));
-    }
+        result
+    };
+    let active = costs(&active_sizes, snapshot.active.has_more);
+    let history = costs(&history_sizes, snapshot.history.has_more);
+    let budget = max_bytes.saturating_sub(base_overhead);
+    let too_small = || PersistentSessionError::InvalidConfig("page byte budget too small".into());
+    let reserve = history.iter().copied().min().ok_or_else(too_small)?;
+    let active_take = active
+        .iter()
+        .rposition(|&n| n.saturating_add(reserve) <= budget)
+        .ok_or_else(too_small)?;
+    let history_take = history
+        .iter()
+        .rposition(|&n| n <= budget - active[active_take])
+        .ok_or_else(too_small)?;
+    let mut used = base_overhead + active[active_take] + history[history_take];
 
     let mut active_items: Vec<PersistentSessionRecordV1> = snapshot
         .active

@@ -16,6 +16,7 @@ export function createSseParser(
   let retry: number | undefined;
   let size = 0;
   let first = true;
+  let afterCR = false;
   function line(value: string) {
     if (value === "") {
       if (data.length)
@@ -51,12 +52,15 @@ export function createSseParser(
         chunk = chunk.replace(/^\uFEFF/, "");
         first = false;
       }
+      // CR already completed the line. Consume only a following LF split across chunks.
+      if (afterCR && chunk[0] === "\n") chunk = chunk.slice(1);
+      afterCR = false;
       buffer += chunk;
       let start = 0;
       for (let index = 0; index < buffer.length; index++) {
         const char = buffer[index];
         if (char !== "\r" && char !== "\n") continue;
-        if (char === "\r" && index === buffer.length - 1) break;
+        afterCR = char === "\r" && index === buffer.length - 1;
         line(buffer.slice(start, index));
         if (char === "\r" && buffer[index + 1] === "\n") index++;
         start = index + 1;

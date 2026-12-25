@@ -149,7 +149,7 @@ function WorkspaceApp() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [simulatorOpen, setSimulatorOpen] = useState(false);
   const [healthOpen, setHealthOpen] = useState(false);
-  const [systemHealthy, setSystemHealthy] = useState(true);
+  const [versionsMatched, setVersionsMatched] = useState(false);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const [egressAutoDraft, setEgressAutoDraft] = useState<EgressWizardInitialDraft | null>(null);
   const [sessionAutoWizard, setSessionAutoWizard] = useState(false);
@@ -662,7 +662,7 @@ function WorkspaceApp() {
 
       list.push({
         id: "open-health",
-        label: t("systemHealth"),
+        label: t("serviceVersions"),
         group: locale === "fr" ? "Diagnostic" : "Diagnostics",
         keywords: "santé status gateway version mode",
         icon: <Activity className="h-4 w-4" aria-hidden="true" />,
@@ -814,13 +814,12 @@ function WorkspaceApp() {
               </DropdownMenu.Portal>
             </DropdownMenu.Root>
 
-            {/* Real-Time Health & Mode Indicator */}
             <HealthStatusPill
               capabilities={runtimeCaps}
               authMethod={identity.authentication.method === "oidc_access_token" ? "oidc" : "local"}
               openExternal={healthOpen}
               onOpenExternalChange={setHealthOpen}
-              onHealthReady={setSystemHealthy}
+              onVersionsChecked={setVersionsMatched}
             />
           </div>
 
@@ -1125,7 +1124,7 @@ function WorkspaceApp() {
             api={api}
             context={context}
             refreshSignal={refreshSignal}
-            systemHealthy={systemHealthy}
+            versionsMatched={versionsMatched}
             onboardingDismissed={onboardingDismissed}
             onDismissOnboarding={() => setOnboardingDismissed(true)}
             onOpenSimulator={() => setSimulatorOpen(true)}

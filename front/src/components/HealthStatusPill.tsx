@@ -20,13 +20,13 @@ export function HealthStatusPill({
   authMethod,
   openExternal,
   onOpenExternalChange,
-  onHealthReady,
+  onVersionsChecked,
 }: {
   capabilities: HumanCapabilitiesV1 | null;
   authMethod?: "oidc" | "local";
   openExternal?: boolean;
   onOpenExternalChange?: (open: boolean) => void;
-  onHealthReady?: (healthy: boolean) => void;
+  onVersionsChecked?: (versionsMatch: boolean) => void;
 }) {
   const { t, locale } = useI18n();
   const storeRef = useRef<BuildIdentityStore | null>(null);
@@ -57,19 +57,19 @@ export function HealthStatusPill({
   const rows = identityRows(FRONTEND_IDENTITY, state, locale);
   const loading = state.dashboard.kind === "loading" || state.gateway.kind === "loading";
   const allReachable = state.dashboard.kind === "available" && state.gateway.kind === "available";
-  const healthy = allReachable && !summary.mismatch;
+  const versionsMatch = allReachable && !summary.mismatch;
 
   useEffect(() => {
-    if (!loading) onHealthReady?.(healthy);
-  }, [healthy, loading, onHealthReady]);
+    onVersionsChecked?.(versionsMatch);
+  }, [versionsMatch, onVersionsChecked]);
 
-  const effectiveMode: DeploymentMode =
+  const effectiveMode: DeploymentMode | undefined =
     capabilities?.deployment_mode ??
     (state.gateway.kind === "available" ? state.gateway.identity.deployment_mode : undefined) ??
-    (state.dashboard.kind === "available" ? state.dashboard.identity.deployment_mode : undefined) ??
-    "local_compose";
+    (state.dashboard.kind === "available" ? state.dashboard.identity.deployment_mode : undefined);
 
-  const modeLabel = humanDeploymentModeLabel(effectiveMode, locale);
+  const modeLabel = effectiveMode ? humanDeploymentModeLabel(effectiveMode, locale) : t("unavailable");
+  const result = loading ? t("healthChecking") : versionsMatch ? t("versionsAgree") : t("versionsUnconfirmed");
 
   return (
     <>
@@ -77,7 +77,7 @@ export function HealthStatusPill({
         type="button"
         onClick={() => setOpen(true)}
         data-testid="header-health-pill"
-        aria-label={`${t("systemHealth")} · ${modeLabel}`}
+        aria-label={`${t("serviceVersions")} · ${modeLabel}`}
         className="inline-flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink-secondary)] shadow-[var(--shadow-xs)] hover:border-[var(--border-strong)] hover:text-[var(--ink)] transition-colors cursor-pointer shrink-0"
       >
         <span
@@ -86,21 +86,21 @@ export function HealthStatusPill({
             "h-2 w-2 rounded-full shrink-0",
             loading
               ? "bg-[var(--ink-muted)] ag-pulse"
-              : healthy
+              : versionsMatch
                 ? "bg-[var(--emerald-solid)]"
                 : "bg-[var(--amber-solid)]",
           )}
         />
         <span className="hidden sm:inline font-semibold text-[var(--ink)]">{modeLabel}</span>
         <span className="hidden xl:inline text-[var(--ink-muted)]">
-          · {loading ? t("healthChecking") : healthy ? t("healthHealthy") : t("healthDegraded")}
+          · {result}
         </span>
       </button>
 
       <NativeDialog
         open={open}
         onClose={() => setOpen(false)}
-        title={t("systemHealth")}
+        title={t("serviceVersions")}
         subtitle={`${modeLabel} · ${summary.message}`}
         dataTestId="health-diagnostic-dialog"
         footer={
@@ -120,20 +120,20 @@ export function HealthStatusPill({
           <div
             className={cn(
               "flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs",
-              healthy
+              versionsMatch
                 ? "border-[var(--emerald-border)] bg-[var(--emerald-bg)] text-[var(--emerald-ink)]"
                 : "border-[var(--amber-border)] bg-[var(--amber-bg)] text-[var(--amber-ink)]",
             )}
           >
             <span className="flex items-center gap-2 font-semibold">
-              {healthy ? (
+              {versionsMatch ? (
                 <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
               ) : (
                 <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
               )}
-              <span>{healthy ? t("healthHealthy") : t("healthDegraded")}</span>
+              <span>{result}</span>
             </span>
-            <Badge tone={healthy ? "emerald" : "amber"}>{modeLabel}</Badge>
+            <Badge tone={versionsMatch ? "emerald" : "amber"}>{modeLabel}</Badge>
           </div>
 
           {/* Runtime & Security Posture */}
@@ -155,8 +155,7 @@ export function HealthStatusPill({
                 {locale === "fr" ? "Moteur de décision" : "Decision engine"}
               </p>
               <p className="mt-1 font-semibold text-[var(--ink)]">
-                {capabilities?.decision_engine.label ??
-                  (locale === "fr" ? "Moteur Rust déterministe" : "Deterministic Rust engine")}
+                {capabilities?.decision_engine.label ?? t("unavailable")}
               </p>
             </div>
           </div>

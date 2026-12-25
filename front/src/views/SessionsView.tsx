@@ -1156,18 +1156,22 @@ export function SessionsView({
       : "Reply lost. Retry without changing the request to reconcile the same operation."
     : launchJourney.error?.message ?? t("unavailable");
 
+  // A manual reference is one pair. Never complete it from a different catalog selection.
+  const manual = showAdvanced && Boolean(manualTargetId.trim() || manualRevision.trim());
+  const targetId = manual ? manualTargetId.trim() : selectedTargetId;
+  const revStr = manual ? manualRevision.trim() : selectedTarget?.revision ?? "";
+  const preparedTarget = prepareReceipt && targets.find(target =>
+    target.launch_target_id === prepareReceipt.launch_target_id &&
+    target.revision === String(prepareReceipt.target_revision),
+  );
+
   const handlePrepare = async () => {
-    const targetId = showAdvanced && manualTargetId.trim() ? manualTargetId.trim() : selectedTargetId;
-    const revStr =
-      showAdvanced && manualRevision.trim()
-        ? manualRevision.trim()
-        : selectedTarget?.revision ?? "";
     if (!targetId || !revStr || launchBusy || launchJourney.sending) return;
     setLaunchBusy(true);
     setLaunchError(null);
     try {
       const revision = BigInt(revStr);
-      const channel = useConversation ? selectedTarget?.conversation : null;
+      const channel = !manual && useConversation ? selectedTarget?.conversation : null;
       const intent = JSON.stringify([targetId, revision.toString(), channel]);
       const phase = await launchJourney.prepare(intent, id => {
         if (deadline.current?.id !== id) {
@@ -2063,14 +2067,14 @@ export function SessionsView({
               <div className="space-y-1.5">
                 <span className="block text-xs font-semibold text-[var(--ink)]">{t("chooseTarget")}</span>
                 <Combobox
-                  value={selectedTargetId}
+                  value={manual ? "" : selectedTargetId}
                   onChange={(val) => {
                     setSelectedTargetId(val);
                     setPrepareReceipt(null);
                     setLaunchReceipt(null);
                     setLaunchError(null);
                   }}
-                  disabled={launchBusy || prepareReceipt !== null || targets.length === 0}
+                  disabled={manual || launchBusy || prepareReceipt !== null || targets.length === 0}
                   placeholder={
                     targetsLoading
                       ? t("loading")
@@ -2103,7 +2107,7 @@ export function SessionsView({
                 ) : null}
               </div>
 
-              {selectedTarget?.conversation ? (
+              {!manual && selectedTarget?.conversation ? (
                 <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--bg-subtle)]/60 px-3.5 py-2.5">
                   <div>
                     <label htmlFor="conv-v2-switch" className="text-xs font-medium text-[var(--ink)] cursor-pointer">
@@ -2127,6 +2131,7 @@ export function SessionsView({
                 <button
                   type="button"
                   onClick={() => setShowAdvanced((v) => !v)}
+                  disabled={launchBusy || prepareReceipt !== null}
                   aria-expanded={showAdvanced}
                   data-testid="session-advanced-toggle"
                   className="flex w-full items-center justify-between text-xs font-medium text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer"
@@ -2138,6 +2143,7 @@ export function SessionsView({
                   <div className="mt-3 grid grid-cols-1 sm:grid-cols-3 gap-2">
                     <input
                       type="text"
+                      disabled={launchBusy || prepareReceipt !== null}
                       value={manualTargetId}
                       onChange={(e) => setManualTargetId(e.target.value)}
                       placeholder={t("targetUuidPlaceholder")}
@@ -2147,6 +2153,7 @@ export function SessionsView({
                     <input
                       type="text"
                       inputMode="numeric"
+                      disabled={launchBusy || prepareReceipt !== null}
                       value={manualRevision}
                       onChange={(e) => setManualRevision(e.target.value)}
                       placeholder={t("revisionPlaceholder")}
@@ -2173,7 +2180,7 @@ export function SessionsView({
                   <RelativeTime iso={prepareReceipt.expires_at} className="text-[var(--ink-muted)]" />
                 </div>
                 <p className="text-[var(--ink-secondary)]">
-                  {selectedTarget?.display_name ?? (locale === "fr" ? "Cible vérifiée" : "Verified target")} ·{" "}
+                  {preparedTarget?.display_name ?? (locale === "fr" ? "Cible vérifiée" : "Verified target")} ·{" "}
                   {formatRevision(prepareReceipt.target_revision, locale)}
                 </p>
                 <TechDetailsInline
@@ -2211,7 +2218,7 @@ export function SessionsView({
                   variant="primary"
                   loading={launchBusy}
                   data-testid="session-prepare-btn"
-                  disabled={!offers.prepare || (!selectedTargetId && !(manualTargetId.trim() && manualRevision.trim()))}
+                  disabled={!offers.prepare || !targetId || !revStr}
                   onClick={() => void handlePrepare()}
                 >
                   <Play className="h-4 w-4" aria-hidden="true" />

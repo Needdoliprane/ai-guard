@@ -15,11 +15,7 @@ import {
   humanTenantName,
   relativeTimeFormats,
 } from "../human-display.ts";
-import {
-  collectDataWorkspaceOptions,
-  formatDataWorkspaceLabel,
-} from "../data-workspace-display.ts";
-import { eventCoverageLabel, formatAuditEventsCsv, formatAuditEventsMarkdown, journalResourceIndex } from "../export-format.ts";
+import { eventCoverageLabel, formatAuditEventsCsv, formatAuditEventsMarkdown, journalResourceIndex, journalWorkspaces } from "../export-format.ts";
 import { FILTER_ANNOUNCE_MS } from "../supervision-model.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card, CardHeader } from "../ui/Card.tsx";
@@ -371,26 +367,10 @@ export function JournalView({
     }
   };
 
-  const workspaceOptions = useMemo(() => {
-    const choices = collectDataWorkspaceOptions(events.map((e) => e.metadata), locale);
-    const groups = new Map<string, string[]>();
-    for (const option of choices) {
-      const ids = groups.get(option.label) ?? [];
-      ids.push(option.id);
-      groups.set(option.label, ids);
-    }
-    const names = new Map<string, string>();
-    for (const [label, ids] of groups) {
-      if (ids.length > 1) ids.sort().forEach((id, i) => names.set(id, `${label} #${i + 1}`));
-    }
-    return choices.map((option) => ({ ...option, label: names.get(option.id) ?? option.label }));
-  }, [events, locale]);
-  const workspaceLabel = useMemo(() => {
-    const byId = new Map(workspaceOptions.map(({ id, label }) => [id, label]));
-    return (metadata: HumanEvent["metadata"]) =>
-      byId.get(metadata.data_workspace_id ?? "") ??
-      formatDataWorkspaceLabel(metadata.data_workspace_slug, metadata.data_workspace_id, locale);
-  }, [workspaceOptions, locale]);
+  const { options: workspaceOptions, label: workspaceLabel } = useMemo(
+    () => journalWorkspaces(events, locale),
+    [events, locale],
+  );
 
   const missingWorkspace = !loading && !error && workspaceFilter !== "all" &&
     !workspaceOptions.some((option) => option.id === workspaceFilter);
@@ -493,7 +473,7 @@ export function JournalView({
 
   const handleExportCsv = () => {
     const dateStamp = new Date().toISOString().slice(0, 10);
-    const csv = formatAuditEventsCsv(filtered, locale, resourceIndex);
+    const csv = formatAuditEventsCsv(filtered, locale, resourceIndex, workspaceLabel);
     triggerFileDownload(csv, `ai-guard-journal-${dateStamp}.csv`, "text/csv;charset=utf-8");
     toast.success(locale === "fr" ? "Export CSV propre téléchargé." : "Clean CSV export downloaded.");
   };
@@ -519,6 +499,7 @@ export function JournalView({
       workspaceName: humanTenantName(context, locale),
       exportedAtIso,
       resourceIndex,
+      workspaceLabel,
       filterSummary: filterParts.join(" · "),
     });
     triggerFileDownload(md, `ai-guard-journal-${dateStamp}.md`, "text/markdown;charset=utf-8");
