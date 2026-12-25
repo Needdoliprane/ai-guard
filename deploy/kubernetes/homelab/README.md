@@ -91,3 +91,7 @@ Les deux overlays Kustomize additifs **`overlays/qa-demo`** (Cloud, namespace `a
   source ~/homelab-k8s/env.sh && kubectl --context qa apply --dry-run=server -k deploy/kubernetes/homelab/overlays/homelab-qa-airgap-demo
   ```
 - **Prérequis avant cutover live Phase 2** : (1) provisionner `Secret/ai-guard-demo-setup-manifest` dans `ai-guard` et `ai-guard-airgap` (5 tenants démo + 50 comptes `sub` Keycloak `sso.demo.ovpt.ai` + `ca_bundle_pem` = `homelab-qa-ca.crt` + `web_origin` / `web_redirect_uri` démo), (2) côté `ovtp-ops`, déclarer `sso.demo.ovpt.ai` dans `CiliumClusterwideNetworkPolicy/ovtp-airgap-dns-l7` (Airgap) et déclarer les client roles démo + `clientScopeMappings` sur `ai-guard-api` dans `provision-k8s-demo-keycloak.py`, (3) épingler le digest OCI publié contenant le correctif front `credentials: "same-origin"`.
+
+## Gestion déclarative des secrets OpenBao + ESO (`deploy/k8s/eso/`)
+
+Les manifests déclaratifs OpenBao + External Secrets Operator (Phase 1 miroirs `*-eso-staging` et Phase 2 cutover `Merge` → `Owner`, Cloud `7` secrets & Airgap `6` secrets, `0` `ClusterRole`, exclusion du jeton éphémère `k8s.token` `OPUS-176`, invariant `Zero-Secret worker` préservé sur `worker-v2` et les ateliers persistants gVisor, rechargement à chaud Rust compatible symlink Kubernetes `..data` `<= 60 s`) sont documentés dans [`deploy/k8s/eso/README.md`](../../k8s/eso/README.md) et [`docs/setup/kubernetes/OPENBAO_ESO.fr.md`](../../../docs/setup/kubernetes/OPENBAO_ESO.fr.md) ([EN](../../../docs/setup/kubernetes/OPENBAO_ESO.md)).

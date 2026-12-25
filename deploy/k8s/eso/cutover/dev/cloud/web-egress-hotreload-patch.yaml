@@ -1,0 +1,33 @@
+# ==============================================================================
+# PHASE 2 READY-TO-APPLY HOT-RELOAD PATCH — DEV Cloud `Deployment/ai-guard-web-egress`
+# DO NOT APPLY DURING PHASE 1! (Cloud only — never exists in Airgap.)
+# ==============================================================================
+# Purpose:
+#   Replaces the startup-only `initContainer/stage-private` copy into `emptyDir`
+#   (`mediator-private`) for `/run/mediator` with a direct read-only directory
+#   mount of `Secret/ai-guard-web-egress-config` (`mediator-config-raw`).
+#   Kubelet atomically rotates `/run/mediator/..data` whenever ESO syncs
+#   `egress-mediator.token` from OpenBao, enabling `<= 60 s` zero-restart reload.
+#
+# Prerequisite:
+#   `ai-guard` image built with Rust `..data` symlink-compatible hot-reload for
+#   `web-egress-mediator`.
+#
+# Dry-run validation:
+#   source ~/homelab-k8s/env.sh && kubectl --context dev -n ai-guard patch deploy ai-guard-web-egress \
+#     --type=strategic --dry-run=server \
+#     --patch-file deploy/k8s/eso/cutover/dev/cloud/web-egress-hotreload-patch.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-guard-web-egress
+  namespace: ai-guard
+spec:
+  template:
+    spec:
+      containers:
+        - name: web-egress-mediator
+          volumeMounts:
+            - name: mediator-config-raw
+              mountPath: /run/mediator
+              readOnly: true

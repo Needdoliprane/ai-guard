@@ -3103,7 +3103,7 @@ pub(super) async fn route_gate(
         }
         return next.run(request).await;
     }
-    if guard_v1::is_guard_v1_template(template, state.guard_v1.path_prefix()) {
+    if guard_v1::is_guard_v1_template(template, state.guard_v1.path_prefix().as_deref()) {
         if !state.guard_v1.explicit_enabled() {
             return StatusCode::NOT_FOUND.into_response();
         }

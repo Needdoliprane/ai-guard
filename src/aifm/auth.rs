@@ -3,18 +3,31 @@
 //! Tokens are compared in constant time via SHA-256 digests without
 //! short-circuiting, duplicate `Authorization` headers are rejected, and every
 //! configured token is registered into the gateway `Redactor`.
-use crate::{control_fs, redaction::Redactor};
+//! Mounted token files support atomic hot-reload (including Kubernetes `..data`
+//! symlink swaps) with fail-closed preservation on empty or corrupted rotations.
+use crate::{
+    control_fs,
+    redaction::Redactor,
+    secret_reload::{FileStamp, SecretFilePolicy, probe_secret_file_stamp, read_secret_file},
+};
 use anyhow::{Context, Result, ensure};
+use arc_swap::ArcSwap;
 use axum::http::{HeaderMap, header};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, fmt, path::PathBuf};
+use std::{
+    collections::HashSet,
+    fmt,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const MAX_AIFM_TOKEN_BYTES: usize = 4096;
 const MIN_AIFM_TOKEN_BYTES: usize = 16;
 const MAX_AIFM_CREDENTIALS: usize = 256;
+const MAX_RETAINED_REDACTION_TOKENS: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -112,15 +125,28 @@ struct StoredCredential {
     identity: AifmMachineIdentity,
 }
 
-pub struct AifmAuthenticator {
+struct AifmCredentialSource {
+    identity: AifmMachineIdentity,
+    token_file: PathBuf,
+}
+
+struct AifmAuthSnapshot {
     entries: Vec<StoredCredential>,
     tokens_for_redaction: Vec<Zeroizing<String>>,
+    stamps: Vec<FileStamp>,
+    sha256s: Vec<[u8; 32]>,
+}
+
+pub struct AifmAuthenticator {
+    sources: Vec<AifmCredentialSource>,
+    snapshot: ArcSwap<AifmAuthSnapshot>,
+    reload_lock: Mutex<()>,
 }
 
 impl fmt::Debug for AifmAuthenticator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AifmAuthenticator")
-            .field("credential_count", &self.entries.len())
+            .field("credential_count", &self.sources.len())
             .finish()
     }
 }
@@ -164,9 +190,7 @@ impl AifmAuthenticator {
             "AIFM machine credentials must contain between 1 and {MAX_AIFM_CREDENTIALS} entries"
         );
         let mut seen_ids = HashSet::new();
-        let mut seen_digests = HashSet::new();
-        let mut entries = Vec::with_capacity(configs.len());
-        let mut tokens_for_redaction = Vec::with_capacity(configs.len());
+        let mut sources = Vec::with_capacity(configs.len());
 
         for config in configs {
             ensure!(
@@ -206,20 +230,9 @@ impl AifmAuthenticator {
                 );
             }
 
-            let token = Zeroizing::new(resolve_token(config)?);
-            ensure!(
-                valid_bearer_token(&token),
-                "AIFM bearer token must be {MIN_AIFM_TOKEN_BYTES}..={MAX_AIFM_TOKEN_BYTES} printable ASCII characters without whitespace"
-            );
-            let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-            ensure!(
-                seen_digests.insert(digest),
-                "AIFM machine credentials must have distinct bearer tokens"
-            );
-
-            tokens_for_redaction.push(token);
-            entries.push(StoredCredential {
-                digest: Zeroizing::new(digest),
+            let abs_path = control_fs::absolute_path(&config.token_file)
+                .context("AIFM credential token_file path is invalid")?;
+            sources.push(AifmCredentialSource {
                 identity: AifmMachineIdentity {
                     credential_id: config.credential_id.clone(),
                     principal_id: config.principal_id,
@@ -228,39 +241,84 @@ impl AifmAuthenticator {
                     role: config.role,
                     mtls_allowed_identities: config.mtls_allowed_identities.clone(),
                 },
+                token_file: abs_path,
             });
         }
 
+        let initial_snapshot = load_snapshot_from_sources(&sources, &[])?;
+
         Ok(Self {
-            entries,
-            tokens_for_redaction,
+            sources,
+            snapshot: ArcSwap::from_pointee(initial_snapshot),
+            reload_lock: Mutex::new(()),
         })
     }
 
     pub fn credential_ids(&self) -> impl Iterator<Item = &str> {
-        self.entries
+        self.sources
             .iter()
-            .map(|entry| entry.identity.credential_id.as_str())
+            .map(|source| source.identity.credential_id.as_str())
     }
 
     pub fn credential_roles(&self) -> impl Iterator<Item = (&str, AifmMachineRole)> {
-        self.entries
+        self.sources
             .iter()
-            .map(|entry| (entry.identity.credential_id.as_str(), entry.identity.role))
+            .map(|source| (source.identity.credential_id.as_str(), source.identity.role))
     }
 
     pub fn extend_redactor(&self, base: &Redactor) -> Redactor {
+        let snap = self.snapshot.load();
         base.with_secrets(
-            self.tokens_for_redaction
+            snap.tokens_for_redaction
                 .iter()
                 .map(|s| s.as_str().to_owned()),
         )
+    }
+
+    /// Force a fail-closed reload of all configured AIFM machine token files.
+    ///
+    /// Returns `Ok(true)` if any token rotated and was atomically swapped in,
+    /// `Ok(false)` if unchanged, or `Err(_)` fail-closed while preserving the
+    /// last known-good snapshot intact.
+    pub fn reload_now(&self) -> Result<bool> {
+        let _guard = self
+            .reload_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("AIFM authenticator reload lock poisoned"))?;
+        let current = self.snapshot.load();
+        let next = load_snapshot_from_sources(&self.sources, &current.tokens_for_redaction)?;
+        if next.stamps == current.stamps && next.sha256s == current.sha256s {
+            return Ok(false);
+        }
+        let changed = next.sha256s != current.sha256s || next.stamps != current.stamps;
+        self.snapshot.store(Arc::new(next));
+        Ok(changed)
+    }
+
+    fn refresh_if_changed(&self) {
+        let current = self.snapshot.load();
+        let unchanged = self
+            .sources
+            .iter()
+            .zip(&current.stamps)
+            .all(|(src, stamp)| probe_secret_file_stamp(&src.token_file).as_ref() == Some(stamp));
+        if unchanged {
+            return;
+        }
+        if self.reload_now().is_err() {
+            crate::observability::gateway_warn_with(
+                "aifm.auth.secret_hot_reload_rejected",
+                None,
+                None,
+            );
+        }
     }
 
     pub fn authenticate_headers(
         &self,
         headers: &HeaderMap,
     ) -> std::result::Result<AifmMachineIdentity, AifmAuthError> {
+        self.refresh_if_changed();
         let mut values = headers.get_all(header::AUTHORIZATION).iter();
         let Some(first) = values.next() else {
             return Err(AifmAuthError::Unauthorized);
@@ -279,8 +337,9 @@ impl AifmAuthenticator {
             return Err(AifmAuthError::Unauthorized);
         }
         let received: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let snapshot = self.snapshot.load();
         let mut matched: Option<&AifmMachineIdentity> = None;
-        for entry in &self.entries {
+        for entry in &snapshot.entries {
             if constant_time_eq_32(&entry.digest, &received) {
                 matched = Some(&entry.identity);
             }
@@ -289,18 +348,75 @@ impl AifmAuthenticator {
     }
 }
 
-fn resolve_token(config: &AifmMachineCredentialConfig) -> Result<String> {
-    let abs = control_fs::absolute_path(&config.token_file)
-        .context("AIFM credential token_file path is invalid")?;
-    let private = control_fs::PrivateFile::open(&abs, (MAX_AIFM_TOKEN_BYTES + 2) as u64)
-        .context("AIFM credential token_file must be a private 0600 regular file")?;
+fn load_snapshot_from_sources(
+    sources: &[AifmCredentialSource],
+    previous_redaction_tokens: &[Zeroizing<String>],
+) -> Result<AifmAuthSnapshot> {
+    let mut seen_digests = HashSet::with_capacity(sources.len());
+    let mut entries = Vec::with_capacity(sources.len());
+    let mut tokens_for_redaction = Vec::with_capacity(sources.len());
+    let mut stamps = Vec::with_capacity(sources.len());
+    let mut sha256s = Vec::with_capacity(sources.len());
+
+    for source in sources {
+        let (token, stamp, file_sha) = resolve_token_path(&source.token_file)?;
+        ensure!(
+            valid_bearer_token(&token),
+            "AIFM bearer token must be {MIN_AIFM_TOKEN_BYTES}..={MAX_AIFM_TOKEN_BYTES} printable ASCII characters without whitespace"
+        );
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        ensure!(
+            seen_digests.insert(digest),
+            "AIFM machine credentials must have distinct bearer tokens"
+        );
+        tokens_for_redaction.push(token);
+        stamps.push(stamp);
+        sha256s.push(file_sha);
+        entries.push(StoredCredential {
+            digest: Zeroizing::new(digest),
+            identity: source.identity.clone(),
+        });
+    }
+
+    // Retain previously active rotated tokens (bounded) for redaction continuity.
+    for prev in previous_redaction_tokens {
+        if tokens_for_redaction.len() >= MAX_RETAINED_REDACTION_TOKENS {
+            break;
+        }
+        if !tokens_for_redaction
+            .iter()
+            .any(|cur| cur.as_str() == prev.as_str())
+        {
+            tokens_for_redaction.push(prev.clone());
+        }
+    }
+
+    Ok(AifmAuthSnapshot {
+        entries,
+        tokens_for_redaction,
+        stamps,
+        sha256s,
+    })
+}
+
+fn resolve_token_path(abs_path: &Path) -> Result<(Zeroizing<String>, FileStamp, [u8; 32])> {
+    let read = read_secret_file(
+        abs_path,
+        (MAX_AIFM_TOKEN_BYTES + 2) as u64,
+        SecretFilePolicy::PrivateOrK8sAtomicData,
+    )
+    .context("AIFM credential token_file must be a private 0600 file or verified Kubernetes ..data projection")?;
     let raw =
-        std::str::from_utf8(private.bytes()).context("AIFM credential token_file must be UTF-8")?;
+        std::str::from_utf8(read.bytes()).context("AIFM credential token_file must be UTF-8")?;
     let trimmed = raw
         .strip_suffix("\r\n")
         .or_else(|| raw.strip_suffix('\n'))
         .unwrap_or(raw);
-    Ok(trimmed.to_owned())
+    Ok((
+        Zeroizing::new(trimmed.to_owned()),
+        read.stamp().clone(),
+        *read.sha256(),
+    ))
 }
 
 fn valid_bearer_token(token: &str) -> bool {

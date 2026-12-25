@@ -1014,6 +1014,29 @@ pub fn read_trusted_projected_file(path: &Path, max_bytes: u64) -> Result<Vec<u8
     Ok(bytes)
 }
 
+/// Walk and validate every ancestor directory from `/` to `parent` with
+/// `O_DIRECTORY | O_NOFOLLOW`, returning the retained parent directory FD.
+pub(crate) fn open_verified_ancestor_dir(parent: &Path) -> Result<File> {
+    let anchor = walk(parent, false, false)?;
+    Ok(anchor.file)
+}
+
+/// Validate a non-private trusted directory descriptor (owned by root or euid,
+/// non-writable by group/other except sticky root, supported local POSIX FS + ACL).
+pub(crate) fn check_trusted_dir_fd(file: &File) -> Result<Metadata> {
+    check_directory_at(file, false, None)
+}
+
+/// Validate extended ACL rules on a trusted descriptor.
+pub(crate) fn check_trusted_file_acl(file: &File, private: bool) -> Result<()> {
+    check_acl(file, private)
+}
+
+/// Compare full file identity and content metadata for TOCTOU detection.
+pub(crate) fn same_metadata_state(left: &Metadata, right: &Metadata) -> bool {
+    same_file_state(left, right)
+}
+
 #[cfg(test)]
 mod projected_tests;
 

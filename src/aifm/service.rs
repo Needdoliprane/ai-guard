@@ -559,6 +559,17 @@ impl AifmConfigV1 {
                 "invalid worker_mtls_secret_name (must be an RFC 1123 DNS subdomain)"
             );
         }
+        let worker_secrets: Vec<&str> = self
+            .kubernetes
+            .worker_mtls_secret_name
+            .as_deref()
+            .into_iter()
+            .collect();
+        crate::secret_reload::ensure_zero_secret_worker_bindings(
+            &self.kubernetes.worker_service_account,
+            &worker_secrets,
+        )
+        .map_err(|msg| anyhow::anyhow!(msg))?;
         ensure!(
             !self.kubernetes.allowed_images.is_empty()
                 && self.kubernetes.allowed_images.len() <= 64,
@@ -598,11 +609,23 @@ impl AifmConfigV1 {
         self.egress_policy.validate()?;
         if let Some(pw) = &self.persistent_workspaces {
             pw.validate()?;
-            if let PersistentWorkspaceBackendConfigV1::Kubernetes { namespace, .. } = pw {
+            if let PersistentWorkspaceBackendConfigV1::Kubernetes {
+                namespace,
+                service_account_name,
+                mtls_secret_name,
+                ..
+            } = pw
+            {
                 ensure!(
                     namespace == self.kubernetes.authority.namespace(),
                     "persistent_workspaces.namespace must match kubernetes.authority.namespace"
                 );
+                let pw_secrets: Vec<&str> = mtls_secret_name.as_deref().into_iter().collect();
+                crate::secret_reload::ensure_zero_secret_worker_bindings(
+                    service_account_name,
+                    &pw_secrets,
+                )
+                .map_err(|msg| anyhow::anyhow!(msg))?;
             }
             // OPUS-033: a workspace UI is never served on the admin/OIDC origin.
             ensure!(

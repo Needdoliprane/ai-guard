@@ -3033,8 +3033,7 @@ fn aud_x_011_hardened_guard_v1_file_refuses_silent_unsigned_mode() {
     .unwrap();
 
     let err = GuardV1Config::load_from_file(&cfg_path)
-        .err()
-        .expect("hardened tenant without hmac_key_file must fail closed");
+        .expect_err("hardened tenant without hmac_key_file must fail closed");
     assert!(
         err.to_string().contains("hmac_key_file"),
         "unexpected error: {err:#}"

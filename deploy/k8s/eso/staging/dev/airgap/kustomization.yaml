@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Phase 1 — Additive staging mirror for DEV Airgap (`ai-guard-airgap`).
+# Creates/reconciles ONLY `-eso-staging` Secrets; zero live Secret overwrite,
+# zero pod restart, zero ClusterRole, zero web-egress, zero Cloud LLM/JEV secrets.
+resources:
+  - serviceaccount.yaml
+  - secretstore.yaml
+  - external-secrets.yaml
