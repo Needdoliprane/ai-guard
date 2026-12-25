@@ -1,0 +1,28 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ai-guard
+resources:
+  - ../qa
+  - demo-routing.yaml
+patches:
+  - path: delete-gateway-pvc.yaml
+  - path: dashboard-demo-patch.yaml
+  - path: gateway-demo-patch.yaml
+  - path: gateway-init-append-patch.yaml
+    target:
+      kind: Deployment
+      name: gateway
+  - path: pod-hardening-patch.yaml
+replacements:
+  # Keep the appended interconnect-prepare initContainer pinned to the exact
+  # immutable @sha256: digest inherited from ../qa/kustomization.yaml.
+  - source:
+      kind: Deployment
+      name: gateway
+      fieldPath: spec.template.spec.containers.[name=gateway].image
+    targets:
+      - select:
+          kind: Deployment
+          name: gateway
+        fieldPaths:
+          - spec.template.spec.initContainers.[name=interconnect-prepare].image

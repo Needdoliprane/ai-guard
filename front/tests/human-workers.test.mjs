@@ -68,7 +68,7 @@ test("le client Workers seul emploie GET humain avec contexte sans appel techniq
     await client.identity(); client.selectContext("context-workers"); await client.workers();
     assert.deepEqual(requests.map(({ path }) => path), ["/api/v1/human/identity", "/api/v1/human/workers?limit=25"]);
     assert.equal(requests[1].options.headers["X-AiGuard-Context"], "context-workers");
-    assert.equal(requests[1].options.credentials, "omit"); assert.equal(requests[1].options.cache, "no-store");
+    assert.equal(requests[1].options.credentials, "same-origin"); assert.equal(requests[1].options.cache, "no-store");
     const url = new URL(humanWorkersUrl("worker-next-cursor"), "http://localhost");
     assert.deepEqual([...url.searchParams.keys()].sort(), ["cursor", "limit"]);
   } finally { client.close(); }

@@ -44,7 +44,7 @@ for (const read of reads) {
       assert.equal(call.path, read.path);
       assert.equal(call.options.headers["X-AiGuard-Context"], adminId);
       assert.equal(call.options.headers.Authorization, "Bearer private-human-bearer-123456789");
-      assert.equal(call.options.credentials, "omit"); assert.equal(call.options.cache, "no-store");
+      assert.equal(call.options.credentials, "same-origin"); assert.equal(call.options.cache, "no-store");
       // An answer for another context is a contract break, never a value of this one.
       foreign = true;
       await assert.rejects(read.invoke(api), HumanContractError);

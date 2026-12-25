@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ai-guard-airgap
+resources:
+  - ../homelab-qa-airgap
+  - demo-routing.yaml
+patches:
+  - path: dashboard-demo-patch.yaml
+  - path: gateway-demo-patch.yaml
+  - path: pod-hardening-patch.yaml

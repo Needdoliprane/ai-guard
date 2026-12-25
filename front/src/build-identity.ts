@@ -133,7 +133,7 @@ export async function readBuildStatus(component: ServiceComponent, request: type
   const operation = async (): Promise<IdentityReading> => {
     let response: Response;
     try {
-      response = await request(paths[component], { method: "GET", credentials: "omit", cache: "no-store", redirect: "error",
+      response = await request(paths[component], { method: "GET", credentials: "same-origin", cache: "no-store", redirect: "error",
         referrerPolicy: "no-referrer", headers: { Accept: "application/json" }, signal: controller.signal });
     } catch { return { kind: "unavailable", reason: expired ? "timeout" : "network" }; }
     if (controller.signal.aborted) { cancel(response.body); return { kind: "unavailable", reason: expired ? "timeout" : "network" }; }

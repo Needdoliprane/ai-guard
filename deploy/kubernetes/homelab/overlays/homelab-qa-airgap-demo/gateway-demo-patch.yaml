@@ -1,0 +1,63 @@
+# M173 / M184: Switch Airgap QA gateway OIDC CA & setup manifest to the isolated demo
+# resources while preserving 100% local-LLM mTLS and zero Internet egress:
+# - `ConfigMap/ovtp-demo-identity-config` (`subPath: ca.crt`, regular file, zero `ELOOP`;
+#   public PKCE client `ai-guard-web`, ZERO reference to `ovtp-demo-identity-oidc-secret`).
+# - Dedicated `Secret/ai-guard-demo-setup-manifest` so LAN QA `ai-guard-setup-manifest`
+#   stays untouched for lossless rollback.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: ai-guard-airgap
+spec:
+  template:
+    spec:
+      enableServiceLinks: false
+      initContainers:
+        - name: mkprivate
+          resources:
+            limits:
+              ephemeral-storage: "64Mi"
+        - name: setup-prepare
+          resources:
+            limits:
+              ephemeral-storage: "128Mi"
+        - name: interconnect-prepare
+          resources:
+            limits:
+              ephemeral-storage: "64Mi"
+      containers:
+        - name: gateway
+          env:
+            - name: DEMO_PUBLIC_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: ovtp-demo-identity-config
+                  key: DEMO_PUBLIC_URL
+            - name: OIDC_ISSUER
+              valueFrom:
+                configMapKeyRef:
+                  name: ovtp-demo-identity-config
+                  key: OIDC_ISSUER
+            - name: OIDC_CLIENT_ID
+              valueFrom:
+                configMapKeyRef:
+                  name: ovtp-demo-identity-config
+                  key: OIDC_CLIENT_ID
+            - name: OIDC_REALM
+              valueFrom:
+                configMapKeyRef:
+                  name: ovtp-demo-identity-config
+                  key: OIDC_REALM
+          resources:
+            limits:
+              ephemeral-storage: "256Mi"
+      volumes:
+        - name: setup-manifest
+          secret:
+            secretName: ai-guard-demo-setup-manifest
+            defaultMode: 292
+        - name: ovtp-ca
+          configMap:
+            name: ovtp-demo-identity-config
+            defaultMode: 292
