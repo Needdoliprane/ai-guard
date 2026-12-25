@@ -66,7 +66,7 @@ test("la synthèse est lue dans le contexte choisi et liée à ce contexte", asy
     const call = requests.at(-1);
     assert.equal(call.path, "/api/v1/human/summary?window=7d");
     assert.equal(call.options.headers["X-AiGuard-Context"], summaryContextId);
-    assert.equal(call.options.credentials, "omit"); assert.equal(call.options.cache, "no-store");
+    assert.equal(call.options.credentials, "same-origin"); assert.equal(call.options.cache, "no-store");
     // A summary answered for another context is a contract break, never a value of this one.
     body = summary("d".repeat(64));
     await assert.rejects(api.summary("7d"), HumanContractError);

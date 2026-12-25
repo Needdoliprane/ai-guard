@@ -72,3 +72,22 @@ Les overlays isolés `overlays/homelab-dev-airgap` et `overlays/homelab-qa-airga
   kubectl --context dev apply --dry-run=server -k deploy/kubernetes/homelab/overlays/homelab-dev-airgap
   kubectl --context qa  apply --dry-run=server -k deploy/kubernetes/homelab/overlays/homelab-qa-airgap
   ```
+
+## Démo Publique QA (`overlays/qa-demo` & `overlays/homelab-qa-airgap-demo`, Mandat 173 / M184)
+
+Les deux overlays Kustomize additifs **`overlays/qa-demo`** (Cloud, namespace `ai-guard`) et **`overlays/homelab-qa-airgap-demo`** (Airgap, namespace `ai-guard-airgap`) héritent directement de `overlays/qa` et `overlays/homelab-qa-airgap` afin de préserver les digests immuables `@sha256:`, le profil HA QA (`replicas: 2`, PDB, `preStop`), l'isolation Airgap zéro egress Internet (`CLD-011`) ainsi que les routes LAN internes (`Ingress/ai-guard-dashboard` sur `*.qa.k8s.home.arpa` et `IngressRoute/ai-guard-ui-proxy` strictement sur `websecure`, **jamais** `demo-websecure`) :
+
+- **Hôtes Démo Publics (Schéma B)** :
+  - Cloud (`ai-guard`) : `https://ai-guard.cloud.demo.ovpt.ai` (`Certificate/ai-guard-demo-dashboard-tls` émis par `ClusterIssuer/homelab-ca` + `IngressRoute/ai-guard-demo-dashboard` sur `entryPoints: [websecure, demo-websecure]` → `ingress:4000`).
+  - Airgap (`ai-guard-airgap`) : `https://ai-guard.airgap.demo.ovpt.ai` (même schéma additif, zéro `ipBlock` public, zéro règle L4 port 53).
+- **Identité OIDC démo (`ovtp-demo-identity-config`, client public PKCE `ai-guard-web`)** :
+  - `dashboard` bascule `--oidc-web-origin` sur `https://ai-guard.{cloud,airgap}.demo.ovpt.ai` et consomme `DEMO_PUBLIC_URL`, `OIDC_ISSUER` (`https://sso.demo.ovpt.ai/realms/ai-guard`), `OIDC_CLIENT_ID` (`ai-guard-web`) et `OIDC_REALM` depuis `ConfigMap/ovtp-demo-identity-config` (aucune référence à `Secret/ovtp-demo-identity-oidc-secret`, volontairement absent pour un client public PKCE).
+  - `gateway` monte la CA publique depuis `ConfigMap/ovtp-demo-identity-config` (`subPath: ca.crt`, zéro `ELOOP`) et lit un manifeste dédié `Secret/ai-guard-demo-setup-manifest` (laissant le Secret LAN `ai-guard-setup-manifest` 100 % intact pour un retour arrière sans perte).
+  - Hardening runtime QA (`VAP/ovpt-pod-runtime-hardening`) : `enableServiceLinks: false` et `resources.limits.ephemeral-storage` posés sur l'ensemble des `Deployment` rendus (`0` erreur, `0` warning).
+  - Compatibilité `forward_auth` (`demo-gate` / cookie `ovpt_demo_session`) : les requêtes front humaines (`/api/v1/human/*`, SSE `/api/v1/human/stream`, `/api/v1/{,gateway/}status`) utilisent `credentials: "same-origin"` tout en maintenant l'authentification stricte par `Authorization: Bearer` et la suppression systématique de l'en-tête `Cookie` côté Rust dans `dashboard_proxy` avant tout relai vers `gateway`.
+- **Contrôle `--dry-run=server` QA (lecture seule, zéro mutation live)** :
+  ```bash
+  source ~/homelab-k8s/env.sh && kubectl --context qa apply --dry-run=server -k deploy/kubernetes/homelab/overlays/qa-demo
+  source ~/homelab-k8s/env.sh && kubectl --context qa apply --dry-run=server -k deploy/kubernetes/homelab/overlays/homelab-qa-airgap-demo
+  ```
+- **Prérequis avant cutover live Phase 2** : (1) provisionner `Secret/ai-guard-demo-setup-manifest` dans `ai-guard` et `ai-guard-airgap` (5 tenants démo + 50 comptes `sub` Keycloak `sso.demo.ovpt.ai` + `ca_bundle_pem` = `homelab-qa-ca.crt` + `web_origin` / `web_redirect_uri` démo), (2) côté `ovtp-ops`, déclarer `sso.demo.ovpt.ai` dans `CiliumClusterwideNetworkPolicy/ovtp-airgap-dns-l7` (Airgap) et déclarer les client roles démo + `clientScopeMappings` sur `ai-guard-api` dans `provision-k8s-demo-keycloak.py`, (3) épingler le digest OCI publié contenant le correctif front `credentials: "same-origin"`.

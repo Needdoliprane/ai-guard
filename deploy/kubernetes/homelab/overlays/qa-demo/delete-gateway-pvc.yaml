@@ -1,0 +1,9 @@
+# QA Cloud currently has no POSIX-ACL block CSI StorageClass (`ai-guard-block-rwo`
+# does not exist; NFS is rejected fail-closed by `src/control_fs.rs`). Match live QA
+# `deploy/gateway` by using a bounded `emptyDir` (`1Gi`) instead of an unbound PVC.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: gateway-data
+  namespace: ai-guard
+$patch: delete

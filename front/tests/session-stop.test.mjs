@@ -90,7 +90,7 @@ test("HumanApiClient.sessionStop émet POST /api/v1/human/owned/sessions/{id}/st
   const call = requests.at(-1);
   assert.equal(call.path, `/api/v1/human/owned/sessions/${secondUuid}/stop`);
   assert.equal(call.options.method, "POST");
-  assert.equal(call.options.credentials, "omit");
+  assert.equal(call.options.credentials, "same-origin");
   assert.equal(call.options.cache, "no-store");
   assert.equal(call.options.headers["X-AiGuard-Context"], "ctx-stop");
   assert.deepEqual(JSON.parse(call.options.body), { version: 1, operation_id: opId });

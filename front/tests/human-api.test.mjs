@@ -80,7 +80,7 @@ test("le client broker seul ne lit que l’identité et le registre humain GET",
     assert.equal(page.profile, "human_broker_registry_owned_v1");
     assert.deepEqual(requests.map(({ path }) => path), ["/api/v1/human/identity", "/api/v1/human/owned/brokers?limit=25"]);
     assert.equal(requests[1].options.method, "GET"); assert.equal(requests[1].options.headers["X-AiGuard-Context"], "context-brokers");
-    assert.equal(requests[1].options.credentials, "omit");
+    assert.equal(requests[1].options.credentials, "same-origin");
   } finally { client.close(); }
 });
 
@@ -152,7 +152,7 @@ test("les credentials humains n’utilisent que les routes humaines et les conte
     await client.identity(); assert.throws(() => client.selectContext("invented-tenant"), /proposé/);
     client.selectContext("context-a"); await client.resources();
     assert.equal(requests.length, 2);
-    assert.ok(requests.every(({ path, options }) => path.startsWith("/api/v1/human/") && options.credentials === "omit" && options.cache === "no-store" && options.redirect === "error" && options.method === "GET"));
+    assert.ok(requests.every(({ path, options }) => path.startsWith("/api/v1/human/") && options.credentials === "same-origin" && options.cache === "no-store" && options.redirect === "error" && options.method === "GET"));
     assert.equal(requests[1].options.headers["X-AiGuard-Context"], "context-a");
     assert.ok(requests.every(({ path }) => !path.includes("private-human") && !path.includes("tenant_id")));
   } finally { client.close(); }
@@ -704,6 +704,76 @@ test("P2-CONC-01 : HumanApiClient réessaie un GET 503 identity_unavailable (ret
       (err) => err instanceof HumanApiError && err.status === 503 && err.code === "audit_unavailable",
     );
     assert.equal(auditCalls, 1, "aucun retry sur audit_unavailable");
+  } finally {
+    client.close();
+  }
+});
+
+test("M173: les requêtes humaines (GET, POST, SSE) transmettent credentials same-origin pour traverser un reverse-proxy forward_auth", async () => {
+  const seen = [];
+  const { client, notifications } = make(async (path, options) => {
+    seen.push({ path, method: options.method, credentials: options.credentials });
+    if (options.credentials !== "same-origin") {
+      return Response.json(
+        { error: "demo_access_required" },
+        { status: 401, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (identityRoute(path)) return Response.json(identity());
+    if (path.startsWith("/api/v1/human/stream")) {
+      const payload = JSON.stringify(page("context-a", [event()], { view: "metadata" }));
+      return new Response(`id: opaque-cursor\nevent: human_audit\ndata: ${payload}\n\n`, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    }
+    if (path === "/api/v1/human/policy/simulate") {
+      return Response.json({
+        version: 1,
+        kind: "action",
+        dry_run: true,
+        valid: true,
+        evaluated_at: "2026-12-25T18:00:00Z",
+        verdict: "allow",
+        reason_code: "ok",
+        summary_fr: "Autorisé",
+        summary_en: "Allowed",
+        checks: [],
+        conflicts: [],
+        normalized_destinations: [],
+        read_receipt: page("context-a", []).read_receipt,
+      });
+    }
+    return Response.json(page("context-a", [resource("context-a")]));
+  });
+  try {
+    await client.identity();
+    client.selectContext("context-a");
+    await client.resources(null);
+    await client.simulatePolicy({
+      kind: "action",
+      action_kind: "network_connect",
+      target: "api.github.com:443",
+      isolation_mode: "strict",
+    });
+    let batches = 0;
+    const stopStream = new AbortController();
+    await client.listen(
+      { view: "metadata" },
+      stopStream.signal,
+      () => {
+        batches++;
+        stopStream.abort();
+      },
+      () => {},
+    );
+    assert.equal(batches, 1);
+    assert.deepEqual(notifications, []);
+    assert.equal(seen.length, 4);
+    assert.ok(seen.some((entry) => entry.method === "GET" && entry.path === "/api/v1/human/identity"));
+    assert.ok(seen.some((entry) => entry.method === "POST" && entry.path === "/api/v1/human/policy/simulate"));
+    assert.ok(seen.some((entry) => entry.path.startsWith("/api/v1/human/stream")));
+    assert.ok(seen.every((entry) => entry.credentials === "same-origin"));
   } finally {
     client.close();
   }

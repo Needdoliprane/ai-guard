@@ -509,7 +509,7 @@ test("un changement d’appartenance est un POST fermé dans le contexte choisi,
     assert.equal(call.path, `/api/v1/human/admin/memberships/${membershipId}`);
     assert.equal(call.options.method, "POST"); assert.equal(call.options.headers["Content-Type"], "application/json");
     assert.equal(call.options.headers["X-AiGuard-Context"], adminId);
-    assert.equal(call.options.credentials, "omit"); assert.equal(call.options.cache, "no-store"); assert.equal(call.options.redirect, "error");
+    assert.equal(call.options.credentials, "same-origin"); assert.equal(call.options.cache, "no-store"); assert.equal(call.options.redirect, "error");
     assert.deepEqual(call.body, { operation_id: operation, expected_revision: "3", capabilities: ["read_metadata"], active: true });
   } finally { api.close(); }
 });

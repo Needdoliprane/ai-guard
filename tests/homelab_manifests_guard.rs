@@ -1586,3 +1586,173 @@ fn m183_pods_exec_rbac_grants_get_and_create_without_wildcards() {
         "M183 RBAC guard: expected exactly 3 pods/exec RBAC rules across homelab manifests"
     );
 }
+
+#[test]
+fn m173_qa_demo_public_overlays_preserve_lan_routes_hardening_and_airgap_isolation() {
+    fn strip_comments(raw: &str) -> String {
+        raw.lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    let cases = [
+        (
+            "deploy/kubernetes/homelab/overlays/qa-demo",
+            "../qa",
+            "ai-guard",
+            "ai-guard.cloud.demo.ovpt.ai",
+            false,
+        ),
+        (
+            "deploy/kubernetes/homelab/overlays/homelab-qa-airgap-demo",
+            "../homelab-qa-airgap",
+            "ai-guard-airgap",
+            "ai-guard.airgap.demo.ovpt.ai",
+            true,
+        ),
+    ];
+
+    for (dir, parent, expected_ns, demo_host, is_airgap) in cases {
+        let kust = strip_comments(&read_manifest(&format!("{dir}/kustomization.yaml")));
+        assert!(
+            kust.contains(&format!("namespace: {expected_ns}")),
+            "{dir}: must pin namespace {expected_ns}"
+        );
+        assert!(
+            kust.contains(&format!("- {parent}")),
+            "{dir}: must inherit parent QA overlay `{parent}` to preserve @sha256: digests and LAN routes"
+        );
+        assert!(
+            kust.contains("- demo-routing.yaml"),
+            "{dir}: must include additive demo-routing.yaml"
+        );
+        assert!(
+            !kust.contains(":latest"),
+            "{dir}: mutable :latest tag forbidden"
+        );
+
+        let routing = strip_comments(&read_manifest(&format!("{dir}/demo-routing.yaml")));
+        assert!(
+            routing.contains("kind: Certificate")
+                && routing.contains("name: ai-guard-demo-dashboard-tls")
+                && routing.contains("name: homelab-ca")
+                && routing.contains("kind: ClusterIssuer")
+                && routing.contains(&format!("commonName: {demo_host}"))
+                && routing.contains(&format!("- {demo_host}"))
+                && routing.contains("secretName: ai-guard-demo-dashboard-tls"),
+            "{dir}/demo-routing.yaml must define homelab-ca Certificate with exact SAN `{demo_host}`"
+        );
+        assert!(
+            routing.contains("apiVersion: traefik.io/v1alpha1")
+                && routing.contains("kind: IngressRoute")
+                && routing.contains("name: ai-guard-demo-dashboard")
+                && routing.contains("- websecure")
+                && routing.contains("- demo-websecure")
+                && routing.contains(&format!("match: Host(`{demo_host}`)"))
+                && routing.contains("name: ingress")
+                && routing.contains("port: 4000")
+                && routing.contains("secretName: ai-guard-demo-dashboard-tls"),
+            "{dir}/demo-routing.yaml must route `{demo_host}` on [websecure, demo-websecure] to ingress:4000 with matching TLS secret"
+        );
+        assert!(
+            !routing.contains("qa.k8s.home.arpa"),
+            "{dir}/demo-routing.yaml must never attach internal *.qa.k8s.home.arpa hosts to demo-websecure"
+        );
+
+        let dash = strip_comments(&read_manifest(&format!("{dir}/dashboard-demo-patch.yaml")));
+        assert!(
+            dash.contains(&format!("\"https://{demo_host}\""))
+                && dash.contains("\"--oidc-web-origin\"")
+                && dash.contains("\"--trust-ingress-client-key\"")
+                && dash.contains("name: ovtp-demo-identity-config")
+                && dash.contains("key: DEMO_PUBLIC_URL")
+                && dash.contains("key: OIDC_ISSUER")
+                && dash.contains("key: OIDC_CLIENT_ID")
+                && dash.contains("key: OIDC_REALM")
+                && dash.contains("enableServiceLinks: false")
+                && dash.contains("ephemeral-storage:"),
+            "{dir}/dashboard-demo-patch.yaml must set demo --oidc-web-origin, OPUS-028 relay trust, ovtp-demo-identity-config refs, and VAP hardening"
+        );
+
+        let gw = strip_comments(&read_manifest(&format!("{dir}/gateway-demo-patch.yaml")));
+        assert!(
+            gw.contains("name: ovtp-demo-identity-config")
+                && gw.contains("secretName: ai-guard-demo-setup-manifest")
+                && gw.contains("enableServiceLinks: false")
+                && gw.contains("ephemeral-storage:"),
+            "{dir}/gateway-demo-patch.yaml must wire ovtp-demo-identity-config, dedicated ai-guard-demo-setup-manifest, and VAP hardening"
+        );
+
+        let hardening = strip_comments(&read_manifest(&format!("{dir}/pod-hardening-patch.yaml")));
+        assert!(
+            hardening.contains("enableServiceLinks: false")
+                && hardening.contains("ephemeral-storage:"),
+            "{dir}/pod-hardening-patch.yaml must satisfy ovpt-pod-runtime-hardening"
+        );
+
+        // Public PKCE client `ai-guard-web`: NEVER reference the intentionally absent
+        // `ovtp-demo-identity-oidc-secret` or expose `console.demo.ovpt.ai`.
+        let combined = format!("{kust}\n{routing}\n{dash}\n{gw}\n{hardening}");
+        assert!(
+            !combined.contains("ovtp-demo-identity-oidc-secret"),
+            "{dir}: public PKCE client must NEVER reference ovtp-demo-identity-oidc-secret"
+        );
+        assert!(
+            !combined.contains("console.demo.ovpt.ai"),
+            "{dir}: must NEVER expose ovtp-ops-console"
+        );
+        assert!(
+            !combined.contains("kind: Role") && !combined.contains("kind: ClusterRole"),
+            "{dir}: must inherit RBAC from parent overlay without duplicating RBAC manifests"
+        );
+
+        if is_airgap {
+            assert!(
+                !combined.contains("0.0.0.0/0")
+                    && !combined.contains("::/0")
+                    && !combined.contains("ipBlock")
+                    && !combined.contains("port: 53")
+                    && !combined.contains("api.typesafe.ai")
+                    && !combined.contains("web-egress-mediator"),
+                "{dir}: Airgap demo overlay must preserve zero Internet egress and CLD-011 zero L4 port 53"
+            );
+            assert!(
+                routing.contains("ovtp.io/stack: airgap"),
+                "{dir}: Airgap demo routing must carry ovtp.io/stack: airgap label"
+            );
+        } else {
+            assert!(
+                kust.contains("replacements:")
+                    && kust.contains("initContainers.[name=interconnect-prepare].image"),
+                "{dir}: Cloud demo overlay must copy gateway's pinned @sha256: image into interconnect-prepare via Kustomize replacements"
+            );
+            assert!(
+                gw.contains("subPath: ca.crt") && gw.contains("mountPath: /run/ovtp-ca/ca.crt"),
+                "{dir}: Cloud demo gateway must mount ovtp-demo-identity-config ca.crt via regular subPath (zero ELOOP)"
+            );
+            let del_pvc = strip_comments(&read_manifest(&format!("{dir}/delete-gateway-pvc.yaml")));
+            assert!(
+                del_pvc.contains("name: gateway-data") && del_pvc.contains("$patch: delete"),
+                "{dir}: Cloud demo overlay must delete unbound gateway-data PVC to match live QA emptyDir"
+            );
+        }
+    }
+
+    // Existing LAN QA routes MUST remain untouched and strictly off `demo-websecure`.
+    let qa_lan_ingress = read_manifest("deploy/kubernetes/homelab/overlays/qa/ingress-patch.yaml");
+    let airgap_lan_ingress =
+        read_manifest("deploy/kubernetes/homelab/overlays/homelab-qa-airgap/ingress-patch.yaml");
+    let airgap_ui_proxy =
+        read_manifest("deploy/kubernetes/homelab/overlays/homelab-qa-airgap/ui-proxy.yaml");
+    for (name, content) in [
+        ("qa/ingress-patch.yaml", qa_lan_ingress),
+        ("homelab-qa-airgap/ingress-patch.yaml", airgap_lan_ingress),
+        ("homelab-qa-airgap/ui-proxy.yaml", airgap_ui_proxy),
+    ] {
+        assert!(
+            !content.contains("demo-websecure"),
+            "{name}: internal *.qa.k8s.home.arpa routes must NEVER attach to demo-websecure"
+        );
+    }
+}

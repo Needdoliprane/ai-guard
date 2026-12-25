@@ -420,7 +420,7 @@ export class HumanApiClient {
             ...(hasNonEmptyBody ? { "Content-Type": "application/json" } : {}) };
           if (snapshot.context) headers["X-AiGuard-Context"] = snapshot.context.id;
           response = await fetcher(path, { method: body === undefined ? "GET" : "POST", headers, ...(hasNonEmptyBody ? { body } : {}),
-            credentials: "omit", cache: "no-store", redirect: "error", signal: combinedSignal });
+            credentials: "same-origin", cache: "no-store", redirect: "error", signal: combinedSignal });
           if (body === undefined && response.ok) {
             const elapsed = Math.max(0, Date.now() - fetchStartedAt);
             this.#observedReadMs = this.#observedReadMs === 0
@@ -456,7 +456,7 @@ export class HumanApiClient {
           ...(hasNonEmptyBody ? { "Content-Type": "application/json" } : {}) };
         if (snapshot.context) headers["X-AiGuard-Context"] = snapshot.context.id;
         response = await fetcher(path, { method: body === undefined ? "GET" : "POST", headers, ...(hasNonEmptyBody ? { body } : {}),
-          credentials: "omit", cache: "no-store", redirect: "error", signal: queueSignal });
+          credentials: "same-origin", cache: "no-store", redirect: "error", signal: queueSignal });
       }
       if (!this.#token || this.#lifetime.signal.aborted) {
         void response.body?.cancel().catch(() => {}); throw new HumanSuperseded();
