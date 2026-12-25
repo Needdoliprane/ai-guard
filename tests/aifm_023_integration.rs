@@ -1620,6 +1620,7 @@ struct TestHarness {
     k8s: MockK8sServer,
     clock: Arc<ManualClock>,
     aifm_service: Arc<AifmService>,
+    gw_state: GatewayState,
     router: Router,
 }
 
@@ -1770,7 +1771,7 @@ impl TestHarness {
         )
         .with_aifm(Arc::clone(&aifm_service), aifm_redactor)
         .expect("attach AIFM to standalone GatewayState");
-        let router = gateway_router(gw_state);
+        let router = gateway_router(gw_state.clone());
 
         Self {
             _root: root,
@@ -1792,6 +1793,7 @@ impl TestHarness {
             k8s,
             clock,
             aifm_service,
+            gw_state,
             router,
         }
     }
@@ -6944,7 +6946,15 @@ async fn worker_v2_profiles_real_tls_k8s_preflight_manifest_mounts_and_aifm023_n
         assert!(env.iter().any(|e| {
             e["name"] == "AIGUARD_WORKER_EGRESS_MODE" && e["value"] == expected_egress_mode
         }));
-        assert_eq!(worker["args"], json!(["worker", "mission"]));
+        assert_eq!(
+            worker["args"],
+            json!([
+                "worker",
+                "mission",
+                "--state-dir",
+                "/dev/shm/unleash-mission"
+            ])
+        );
         assert!(env.iter().any(|e| {
             e["name"] == "AIGUARD_C12_BASE_URL"
                 && e["value"] == "https://aifm-c12.aifm-system.svc.cluster.local:8443"
@@ -8516,4 +8526,351 @@ async fn opus_031_g4_g5a_g5b_mediated_connect_and_role_isolation() {
         .await;
     assert_eq!(st_after_rev, StatusCode::OK);
     assert_eq!(after_rev_body["allowed"], false);
+}
+
+/// M183 Bug #2 regression:
+/// - Fast-failing (`Failed`), succeeded (`Succeeded`), vanished (`404 NotFound`), expired,
+///   and already-cancelled-and-absent Jobs MUST release `quota_held = 0` via startup/periodic
+///   background maintenance AND on-demand before rejecting `429 QuotaExceeded`.
+/// - Genuinely active Jobs (`max_active_missions` reached) and unreachable K8s API (`503`)
+///   MUST remain fail-closed (`429 TOO_MANY_REQUESTS`, active Jobs untouched).
+#[tokio::test]
+async fn m183_quota_reconciliation_releases_terminal_and_absent_jobs_while_preserving_active_429() {
+    let h = TestHarness::new(2, true).await;
+    let pol = h.observe_policy().await;
+    let submit_uri = format!(
+        "/api/v1/installations/{}/mission-operations",
+        h.installation_id
+    );
+
+    async fn submit_mission(
+        h: &TestHarness,
+        submit_uri: &str,
+        pol: &PolicyObservationV1,
+        expires_at: i64,
+    ) -> (StatusCode, Uuid, Value) {
+        let req = h.mission_request(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            &pol.content_sha256,
+            pol.policy_generation,
+            "bootstrap-abc-v1",
+            expires_at,
+        );
+        let (st, val) = h
+            .call(
+                Method::POST,
+                submit_uri,
+                Some(&h.operator_token),
+                Some(serde_json::to_value(&req).unwrap()),
+            )
+            .await;
+        (st, req.operation_id, val)
+    }
+
+    // 1. Fast-failing Job (Pod phase=Failed, Job failed=1 active=0) + Succeeded Job
+    //    both hold quota until background maintenance tick reconciles, deletes finished Jobs,
+    //    and releases `quota_held = 0` while preserving terminal reasons.
+    let (st1, op_fail, val1) = submit_mission(&h, &submit_uri, &pol, BASE_NOW + 600).await;
+    assert_eq!(st1, StatusCode::ACCEPTED);
+    let obs_fail: MissionObservationV1 = serde_json::from_value(val1).unwrap();
+    let uid_fail = obs_fail.job_uid.clone().unwrap();
+
+    let (st2, op_ok, val2) = submit_mission(&h, &submit_uri, &pol, BASE_NOW + 600).await;
+    assert_eq!(st2, StatusCode::ACCEPTED);
+    let obs_ok: MissionObservationV1 = serde_json::from_value(val2).unwrap();
+    let uid_ok = obs_ok.job_uid.clone().unwrap();
+
+    assert_eq!(
+        h.aifm_service
+            .store()
+            .active_quota_count(h.installation_id, h.tenant_id)
+            .unwrap(),
+        2
+    );
+
+    // Mark op_fail as Failed and op_ok as Succeeded in MockK8s.
+    {
+        let mut st = h.k8s.state.lock().unwrap();
+        let j1 = st.jobs.get_mut(&obs_fail.job_name).unwrap();
+        j1.active = 0;
+        j1.failed = 1;
+        j1.conditions = vec![json!({
+            "type": "Failed",
+            "status": "True",
+            "reason": "BackoffLimitExceeded"
+        })];
+        let j2 = st.jobs.get_mut(&obs_ok.job_name).unwrap();
+        j2.active = 0;
+        j2.succeeded = 1;
+        j2.conditions = vec![json!({
+            "type": "Complete",
+            "status": "True"
+        })];
+    }
+    h.k8s.add_pod(MockK8sPod {
+        name: format!("{}-pod", obs_fail.job_name),
+        namespace: K8S_NAMESPACE.into(),
+        uid: Uuid::new_v4().to_string(),
+        owner_job_name: obs_fail.job_name.clone(),
+        owner_job_uid: uid_fail.clone(),
+        owner_controller: true,
+        service_account: WORKER_SA.into(),
+        image: IMAGE_REF.into(),
+        phase: "Failed".into(),
+        reason: None,
+        oom_killed: false,
+        exit_code: Some(1),
+        started_at: Some("2026-12-25T14:00:00Z".into()),
+    });
+    h.k8s.add_pod(MockK8sPod {
+        name: format!("{}-pod", obs_ok.job_name),
+        namespace: K8S_NAMESPACE.into(),
+        uid: Uuid::new_v4().to_string(),
+        owner_job_name: obs_ok.job_name.clone(),
+        owner_job_uid: uid_ok.clone(),
+        owner_controller: true,
+        service_account: WORKER_SA.into(),
+        image: IMAGE_REF.into(),
+        phase: "Succeeded".into(),
+        reason: None,
+        oom_killed: false,
+        exit_code: Some(0),
+        started_at: Some("2026-12-25T14:00:00Z".into()),
+    });
+
+    h.gw_state.run_background_maintenance_tick().await;
+
+    assert_eq!(
+        h.aifm_service
+            .store()
+            .active_quota_count(h.installation_id, h.tenant_id)
+            .unwrap(),
+        0,
+        "terminal Failed and Succeeded Jobs must release quota_held=0 after maintenance tick"
+    );
+    assert!(
+        h.k8s.state.lock().unwrap().jobs.is_empty(),
+        "finished terminal Jobs must be deleted from K8s by UID"
+    );
+    let row_fail = h
+        .aifm_service
+        .store()
+        .get_operation(h.installation_id, h.tenant_id, op_fail)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_fail.state, MissionOperationStateV1::Failed);
+    assert!(row_fail.terminal && row_fail.resources_absent && row_fail.cleanup_confirmed);
+    assert!(!row_fail.quota_held);
+    let row_ok = h
+        .aifm_service
+        .store()
+        .get_operation(h.installation_id, h.tenant_id, op_ok)
+        .unwrap()
+        .unwrap();
+    assert!(row_ok.terminal && row_ok.resources_absent && row_ok.cleanup_confirmed);
+    assert_eq!(row_ok.terminal_reason.as_deref(), Some("succeeded"));
+    assert!(!row_ok.quota_held);
+
+    // 2. Orphaned vanished Job (404 NotFound, 0 Pods) + Cancelled-without-remove Job (live Airgap
+    //    leak classes) MUST both release quota_held=0 during maintenance tick, and subsequent
+    //    POST /remove on the cancelled op still transitions cleanly to Removed.
+    let (st3, op_vanished, val3) = submit_mission(&h, &submit_uri, &pol, BASE_NOW + 600).await;
+    assert_eq!(st3, StatusCode::ACCEPTED);
+    let obs_vanished: MissionObservationV1 = serde_json::from_value(val3).unwrap();
+
+    let (st4, op_cancelled, val4) = submit_mission(&h, &submit_uri, &pol, BASE_NOW + 600).await;
+    assert_eq!(st4, StatusCode::ACCEPTED);
+    let obs_cancelled: MissionObservationV1 = serde_json::from_value(val4).unwrap();
+    let uid_cancelled = obs_cancelled.job_uid.clone().unwrap();
+
+    // Vanish op_vanished directly from K8s without /cancel or /remove (404 NotFound).
+    h.k8s
+        .state
+        .lock()
+        .unwrap()
+        .jobs
+        .remove(&obs_vanished.job_name);
+
+    // Cancel op_cancelled (without calling /remove), matching ovpt-aifm's real cancel flow.
+    let cancel_req = MissionMutationRequestV1 {
+        schema_version: MISSION_CANCEL_REQUEST_V1.into(),
+        request_id: Uuid::new_v4(),
+        expected_generation: 1,
+        job_uid: Some(uid_cancelled.clone()),
+        pod_uid: None,
+        reason: Some("run_cancelled_by_caller".into()),
+        data_workspace_id: None,
+    };
+    let (st_c, _) = h
+        .call(
+            Method::POST,
+            &format!("{submit_uri}/{op_cancelled}/cancel"),
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&cancel_req).unwrap()),
+        )
+        .await;
+    assert_eq!(st_c, StatusCode::ACCEPTED);
+
+    h.gw_state.run_background_maintenance_tick().await;
+
+    assert_eq!(
+        h.aifm_service
+            .store()
+            .active_quota_count(h.installation_id, h.tenant_id)
+            .unwrap(),
+        0,
+        "404-absent and cancelled-absent Jobs must release quota_held=0"
+    );
+    let row_vanished = h
+        .aifm_service
+        .store()
+        .get_operation(h.installation_id, h.tenant_id, op_vanished)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_vanished.state, MissionOperationStateV1::Failed);
+    assert_eq!(
+        row_vanished.terminal_reason.as_deref(),
+        Some("job_not_found")
+    );
+    assert!(
+        row_vanished.terminal && row_vanished.resources_absent && row_vanished.cleanup_confirmed
+    );
+    assert!(!row_vanished.quota_held);
+
+    let row_cancelled = h
+        .aifm_service
+        .store()
+        .get_operation(h.installation_id, h.tenant_id, op_cancelled)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_cancelled.state, MissionOperationStateV1::Cancelled);
+    assert!(
+        row_cancelled.terminal && row_cancelled.resources_absent && row_cancelled.cleanup_confirmed
+    );
+    assert!(!row_cancelled.quota_held);
+
+    // Subsequent POST /remove + GET on already-reconciled cancelled op still yields Removed.
+    let rm_req = MissionMutationRequestV1 {
+        schema_version: MISSION_REMOVE_REQUEST_V1.into(),
+        request_id: Uuid::new_v4(),
+        expected_generation: 1,
+        job_uid: Some(uid_cancelled),
+        pod_uid: None,
+        reason: Some("late_remove".into()),
+        data_workspace_id: None,
+    };
+    let (st_rm, _) = h
+        .call(
+            Method::POST,
+            &format!("{submit_uri}/{op_cancelled}/remove"),
+            Some(&h.operator_token),
+            Some(serde_json::to_value(&rm_req).unwrap()),
+        )
+        .await;
+    assert_eq!(st_rm, StatusCode::ACCEPTED);
+    let (st_rm_get, rm_get_val) = h
+        .call(
+            Method::GET,
+            &format!("{submit_uri}/{op_cancelled}"),
+            Some(&h.read_token),
+            None,
+        )
+        .await;
+    assert_eq!(st_rm_get, StatusCode::OK);
+    assert_eq!(rm_get_val["state"], "removed");
+
+    // 3. On-demand pre-429 reconciliation during bursts (WITHOUT periodic tick):
+    //    Fill both quota slots; vanish 1 Job (404) while keeping the other Active/Running.
+    //    Submitting a 3rd mission MUST succeed (202) instead of false 429!
+    let (st_a1, _op_a1, val_a1) = submit_mission(&h, &submit_uri, &pol, BASE_NOW + 600).await;
+    assert_eq!(st_a1, StatusCode::ACCEPTED);
+    let obs_a1: MissionObservationV1 = serde_json::from_value(val_a1).unwrap();
+    h.k8s.add_pod(MockK8sPod {
+        name: format!("{}-pod", obs_a1.job_name),
+        namespace: K8S_NAMESPACE.into(),
+        uid: Uuid::new_v4().to_string(),
+        owner_job_name: obs_a1.job_name.clone(),
+        owner_job_uid: obs_a1.job_uid.clone().unwrap(),
+        owner_controller: true,
+        service_account: WORKER_SA.into(),
+        image: IMAGE_REF.into(),
+        phase: "Running".into(),
+        reason: None,
+        oom_killed: false,
+        exit_code: None,
+        started_at: Some("2026-12-25T14:00:00Z".into()),
+    });
+
+    let (st_dead, _op_dead, val_dead) = submit_mission(&h, &submit_uri, &pol, BASE_NOW + 600).await;
+    assert_eq!(st_dead, StatusCode::ACCEPTED);
+    let obs_dead: MissionObservationV1 = serde_json::from_value(val_dead).unwrap();
+    // Simulate disappeared Job WITHOUT triggering background maintenance tick.
+    h.k8s.state.lock().unwrap().jobs.remove(&obs_dead.job_name);
+
+    let (st_a2, _op_a2, val_a2) = submit_mission(&h, &submit_uri, &pol, BASE_NOW + 600).await;
+    assert_eq!(
+        st_a2,
+        StatusCode::ACCEPTED,
+        "pre-429 reconciliation must reclaim vanished slot before rejecting"
+    );
+    let obs_a2: MissionObservationV1 = serde_json::from_value(val_a2).unwrap();
+    h.k8s.add_pod(MockK8sPod {
+        name: format!("{}-pod", obs_a2.job_name),
+        namespace: K8S_NAMESPACE.into(),
+        uid: Uuid::new_v4().to_string(),
+        owner_job_name: obs_a2.job_name.clone(),
+        owner_job_uid: obs_a2.job_uid.clone().unwrap(),
+        owner_controller: true,
+        service_account: WORKER_SA.into(),
+        image: IMAGE_REF.into(),
+        phase: "Running".into(),
+        reason: None,
+        oom_killed: false,
+        exit_code: None,
+        started_at: Some("2026-12-25T14:00:00Z".into()),
+    });
+
+    // 4. True active saturation (`2/2` genuinely Running Jobs) MUST still fail closed with 429!
+    let (st_full, err_full) = {
+        let (st, _, v) = submit_mission(&h, &submit_uri, &pol, BASE_NOW + 600).await;
+        (st, v)
+    };
+    assert_eq!(st_full, StatusCode::TOO_MANY_REQUESTS, "body={err_full}");
+    assert_eq!(
+        h.aifm_service
+            .store()
+            .active_quota_count(h.installation_id, h.tenant_id)
+            .unwrap(),
+        2
+    );
+    assert_eq!(h.k8s.state.lock().unwrap().jobs.len(), 2);
+
+    // 5. K8s outage during reconciliation MUST fail closed (never release quota on 503!).
+    h.k8s.state.lock().unwrap().get_job_error_status = Some(StatusCode::SERVICE_UNAVAILABLE);
+    h.gw_state.run_background_maintenance_tick().await;
+    assert_eq!(
+        h.aifm_service
+            .store()
+            .active_quota_count(h.installation_id, h.tenant_id)
+            .unwrap(),
+        2,
+        "unreachable K8s API must never release quota"
+    );
+    h.k8s.state.lock().unwrap().get_job_error_status = None;
+
+    // 6. Advancing clock past expires_at causes background maintenance tick to reap expired
+    //    Jobs and release their held quota slots cleanly.
+    h.clock.advance(601);
+    h.gw_state.run_background_maintenance_tick().await;
+    assert_eq!(
+        h.aifm_service
+            .store()
+            .active_quota_count(h.installation_id, h.tenant_id)
+            .unwrap(),
+        0,
+        "expired Jobs must be reaped and release quota_held=0"
+    );
+    assert!(h.k8s.state.lock().unwrap().jobs.is_empty());
 }

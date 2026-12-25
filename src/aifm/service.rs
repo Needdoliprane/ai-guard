@@ -3639,7 +3639,28 @@ impl AifmService {
         );
 
         // Persist durable intention and enforce tenant/installation quota BEFORE K8s CREATE.
+        // M183: Before rejecting on tenant or data-workspace quota saturation, reconcile any
+        // held slots whose Kubernetes Jobs have already finished, expired, or disappeared (404).
         let dws_limit = self.max_active_missions_for_data_workspace(req.mission.data_workspace_id);
+        let at_tenant_cap = self
+            .store
+            .active_quota_count(self.installation_id, effective_tenant)?
+            >= self.max_active_missions;
+        let at_dws_cap = match (req.mission.data_workspace_id, dws_limit) {
+            (Some(dws_id), Some(limit)) => {
+                self.store.active_quota_count_for_data_workspace(
+                    self.installation_id,
+                    effective_tenant,
+                    dws_id,
+                )? >= limit.min(self.max_active_missions)
+            }
+            _ => false,
+        };
+        if at_tenant_cap || at_dws_cap {
+            let _ = self
+                .reconcile_quota_held_missions_for_tenant(effective_tenant, &identity.credential_id)
+                .await;
+        }
         let reserved = match self.store.reserve_mission_operation(
             self.installation_id,
             effective_tenant,
@@ -4896,6 +4917,25 @@ impl AifmService {
             deterministic_job_name(op1.mission_id, req.resume_attempt_id, next_generation);
 
         let dws_limit = self.max_active_missions_for_data_workspace(op1.data_workspace_id);
+        let at_tenant_cap = self
+            .store
+            .active_quota_count(self.installation_id, effective_tenant)?
+            >= self.max_active_missions;
+        let at_dws_cap = match (op1.data_workspace_id, dws_limit) {
+            (Some(dws_id), Some(limit)) => {
+                self.store.active_quota_count_for_data_workspace(
+                    self.installation_id,
+                    effective_tenant,
+                    dws_id,
+                )? >= limit.min(self.max_active_missions)
+            }
+            _ => false,
+        };
+        if at_tenant_cap || at_dws_cap {
+            let _ = self
+                .reconcile_quota_held_missions_for_tenant(effective_tenant, &identity.credential_id)
+                .await;
+        }
         let reserved_op2 = match self.store.reserve_mission_resume(
             self.installation_id,
             effective_tenant,
@@ -5447,6 +5487,428 @@ impl AifmService {
         mission_ids.dedup();
         self.kill_switch_delete_operations(mission_ids, pending, actor_id)
             .await
+    }
+
+    /// M183: Reconcile all `quota_held = 1` mission operations across every served tenant
+    /// (startup recovery + periodic maintenance tick). Releases quota slots ONLY once
+    /// Kubernetes confirms that terminal (`Failed`/`Succeeded`), expired, cancelled, or
+    /// vanished (`404 NotFound`) Jobs and all their owned Pods are absent.
+    pub async fn reconcile_terminal_and_orphaned_missions(&self, actor_id: &str) -> usize {
+        let mut released = 0usize;
+        for tenant in self.served_tenants() {
+            released += self
+                .reconcile_quota_held_missions_for_tenant(tenant, actor_id)
+                .await;
+        }
+        released
+    }
+
+    /// M183: Reconcile `quota_held = 1` mission operations for a single tenant (invoked by
+    /// periodic/startup maintenance AND on-demand before rejecting `429 QuotaExceeded`).
+    /// Strictly fail-closed: unreachable K8s API, in-flight uncertain CREATE (`ASTRA-008`),
+    /// or genuinely active/pending Jobs retain `quota_held = 1`.
+    pub async fn reconcile_quota_held_missions_for_tenant(
+        &self,
+        tenant_id: Uuid,
+        actor_id: &str,
+    ) -> usize {
+        let Ok(rows) = self
+            .store
+            .list_quota_held_operations(self.installation_id, tenant_id)
+        else {
+            return 0;
+        };
+        let mut released = 0usize;
+        for mut row in rows {
+            self.invalidate_k8s_read_cache(&row.job_name);
+            if row.job_uid.is_none() {
+                match self
+                    .backend
+                    .get_job_for(MissionRequestPurpose::Mutation, &row.job_name)
+                    .await
+                {
+                    Ok(Some(job)) => {
+                        let Ok(updated) = self.store.record_job_created(
+                            row.operation_id,
+                            self.installation_id,
+                            row.tenant_id,
+                            actor_id,
+                            &job.job_uid,
+                            &job.resource_version,
+                            self.clock.now_unix(),
+                        ) else {
+                            continue;
+                        };
+                        row = updated;
+                    }
+                    Ok(None) => {
+                        // ASTRA-008: Never release quota while CREATE is still InFlight.
+                        if row.create_phase == MissionCreatePhaseV1::InFlight {
+                            continue;
+                        }
+                        let now = self.clock.now_unix();
+                        if row.remove_requested
+                            || row.cancel_requested
+                            || row.terminal
+                            || now >= row.expires_at
+                        {
+                            let final_state = if row.remove_requested {
+                                MissionOperationStateV1::Removed
+                            } else if row.cancel_requested {
+                                MissionOperationStateV1::Cancelled
+                            } else {
+                                MissionOperationStateV1::Failed
+                            };
+                            let reason = row.terminal_reason.clone().unwrap_or_else(|| {
+                                if row.remove_requested {
+                                    "removed_before_create".into()
+                                } else if row.cancel_requested {
+                                    "cancelled_before_start".into()
+                                } else if now >= row.expires_at {
+                                    "mission_expired".into()
+                                } else {
+                                    "job_not_found".into()
+                                }
+                            });
+                            if let Ok(updated) =
+                                self.store
+                                    .apply_reconciled_observation(ReconciledMissionUpdate {
+                                        operation_id: row.operation_id,
+                                        installation_id: self.installation_id,
+                                        tenant_id: row.tenant_id,
+                                        actor_id: actor_id.to_owned(),
+                                        now_unix: now,
+                                        state: final_state,
+                                        accepted: false,
+                                        job_uid: None,
+                                        job_resource_version: None,
+                                        pod_name: None,
+                                        pod_uid: None,
+                                        pod_replacement_detected: row.pod_replacement_detected,
+                                        identity: None,
+                                        terminal: true,
+                                        terminal_reason: Some(reason.clone()),
+                                        resources_absent: true,
+                                        cleanup_confirmed: true,
+                                        revocation_reason: row.revocation_reason.clone(),
+                                        revoked_at: row.revoked_at,
+                                        quota_held: false,
+                                        audit_kind: Some("mission.quota.released".into()),
+                                        audit_payload: json!({
+                                            "operation_id": row.operation_id,
+                                            "mission_id": row.mission_id,
+                                            "reason": reason,
+                                            "resources_absent": true,
+                                            "cleanup_confirmed": true,
+                                        }),
+                                    })
+                                && !updated.quota_held
+                            {
+                                released += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    Err(_) => continue,
+                }
+            }
+
+            let Some(job_uid) = row.job_uid.clone() else {
+                continue;
+            };
+            let Ok(observed_job) = self
+                .backend
+                .get_job_for(MissionRequestPurpose::Mutation, &row.job_name)
+                .await
+            else {
+                continue;
+            };
+            let Ok(pods) = self
+                .backend
+                .observe_job_pods_for(MissionRequestPurpose::Mutation, &row.job_name, &job_uid)
+                .await
+            else {
+                continue;
+            };
+
+            let exact_job = observed_job.filter(|j| j.job_uid == job_uid);
+            let job_uid_absent = exact_job.is_none();
+            let now = self.clock.now_unix();
+
+            // Case 1: Job UID and all owned Pods are already confirmed absent from K8s.
+            if job_uid_absent && pods.is_empty() {
+                if row.approval_checkpoint.is_some()
+                    && !row.cancel_requested
+                    && !row.remove_requested
+                {
+                    if let Ok(confirmed) = self.store.confirm_suspended_for_approval(
+                        row.operation_id,
+                        self.installation_id,
+                        row.tenant_id,
+                        actor_id,
+                        now,
+                    ) && !confirmed.quota_held
+                    {
+                        released += 1;
+                    }
+                    continue;
+                }
+                if row.remove_requested {
+                    let _ = self.store.mark_delete_accepted(
+                        row.operation_id,
+                        self.installation_id,
+                        row.tenant_id,
+                        actor_id,
+                        now,
+                    );
+                    row.delete_accepted = true;
+                    if self
+                        .reconcile(row, actor_id, MissionRequestPurpose::Mutation, false)
+                        .await
+                        .is_ok_and(|obs| obs.cleanup_confirmed && obs.resources_absent)
+                    {
+                        released += 1;
+                    }
+                    continue;
+                }
+                if row.cancel_requested {
+                    if let Ok(updated) =
+                        self.store
+                            .apply_reconciled_observation(ReconciledMissionUpdate {
+                                operation_id: row.operation_id,
+                                installation_id: self.installation_id,
+                                tenant_id: row.tenant_id,
+                                actor_id: actor_id.to_owned(),
+                                now_unix: now,
+                                state: MissionOperationStateV1::Cancelled,
+                                accepted: false,
+                                job_uid: Some(job_uid.clone()),
+                                job_resource_version: row.job_resource_version.clone(),
+                                pod_name: row.pod_name.clone(),
+                                pod_uid: row.pod_uid.clone(),
+                                pod_replacement_detected: row.pod_replacement_detected,
+                                identity: row.identity.clone(),
+                                terminal: true,
+                                terminal_reason: row
+                                    .terminal_reason
+                                    .clone()
+                                    .or_else(|| Some("cancelled".into())),
+                                resources_absent: true,
+                                cleanup_confirmed: true,
+                                revocation_reason: row
+                                    .revocation_reason
+                                    .clone()
+                                    .or_else(|| Some("cancelled_by_operator".into())),
+                                revoked_at: row.revoked_at.or(Some(now)),
+                                quota_held: false,
+                                audit_kind: Some("mission.cancelled.cleanup_confirmed".into()),
+                                audit_payload: json!({
+                                    "operation_id": row.operation_id,
+                                    "mission_id": row.mission_id,
+                                    "job_uid": job_uid,
+                                    "resources_absent": true,
+                                    "cleanup_confirmed": true,
+                                }),
+                            })
+                        && !updated.quota_held
+                    {
+                        released += 1;
+                    }
+                    continue;
+                }
+                // Non-cancelled, non-removed operation whose Job disappeared (404 NotFound).
+                if self
+                    .reconcile(row, actor_id, MissionRequestPurpose::Mutation, false)
+                    .await
+                    .is_ok_and(|obs| obs.cleanup_confirmed && obs.resources_absent)
+                {
+                    released += 1;
+                }
+                continue;
+            }
+
+            // Case 2: Job or Pods still exist in K8s. Only reap when terminal, expired, or
+            // revoked/cancelled; leave genuinely Active/Pending unexpired Jobs untouched!
+            let job_is_terminal = exact_job.as_ref().is_some_and(|j| {
+                j.active == 0 && (j.succeeded > 0 || j.failed > 0 || j.terminal_reason.is_some())
+            });
+            let all_pods_terminal = !pods.is_empty()
+                && pods.iter().all(|p| {
+                    p.phase == "Failed" || p.phase == "Succeeded" || p.oom_killed || p.evicted
+                });
+            let has_live_pod = pods.iter().any(|p| {
+                p.phase != "Failed" && p.phase != "Succeeded" && !p.oom_killed && !p.evicted
+            });
+            let is_expired = now >= row.expires_at;
+            let is_revoked_or_cancelled =
+                row.cancel_requested || row.remove_requested || row.revoked_at.is_some();
+
+            let reapable = ((job_is_terminal || all_pods_terminal) && !has_live_pod)
+                || is_expired
+                || is_revoked_or_cancelled
+                || (row.terminal && !has_live_pod);
+            if !reapable {
+                continue;
+            }
+
+            // Capture truthful terminal classification (`Failed` / `PodObserved:succeeded` /
+            // `oom_killed` / `deadline_exceeded`, etc.) BEFORE deleting the Job from K8s.
+            if !row.terminal {
+                let _ = self
+                    .reconcile(
+                        row.clone(),
+                        actor_id,
+                        MissionRequestPurpose::Mutation,
+                        false,
+                    )
+                    .await;
+                if let Ok(Some(refreshed)) =
+                    self.store
+                        .get_operation(self.installation_id, row.tenant_id, row.operation_id)
+                {
+                    row = refreshed;
+                }
+            }
+
+            // Delete the finished/expired/revoked Job strictly by UID precondition.
+            self.invalidate_k8s_read_cache(&row.job_name);
+            let delete_ok = match self
+                .backend
+                .delete_job_with_uid(&row.job_name, &job_uid)
+                .await
+            {
+                Ok(DeleteJobOutcome::Deleted | DeleteJobOutcome::AlreadyAbsent) => true,
+                Ok(DeleteJobOutcome::PreconditionConflict) => {
+                    // Only proceed if the original UID and its owned Pods are actually gone.
+                    matches!(
+                        (
+                            self.backend
+                                .get_job_for(MissionRequestPurpose::Mutation, &row.job_name)
+                                .await,
+                            self.backend
+                                .observe_job_pods_for(
+                                    MissionRequestPurpose::Mutation,
+                                    &row.job_name,
+                                    &job_uid,
+                                )
+                                .await,
+                        ),
+                        (Ok(cur_job), Ok(cur_pods))
+                            if cur_job.as_ref().is_none_or(|j| j.job_uid != job_uid)
+                                && cur_pods.is_empty()
+                    )
+                }
+                Err(_) => false,
+            };
+            if !delete_ok {
+                continue;
+            }
+
+            // Confirm absence in K8s before sealing cleanup_confirmed & releasing quota.
+            let confirmed_absent = matches!(
+                (
+                    self.backend
+                        .get_job_for(MissionRequestPurpose::Mutation, &row.job_name)
+                        .await,
+                    self.backend
+                        .observe_job_pods_for(
+                            MissionRequestPurpose::Mutation,
+                            &row.job_name,
+                            &job_uid,
+                        )
+                        .await,
+                ),
+                (Ok(cur_job), Ok(cur_pods))
+                    if cur_job.as_ref().is_none_or(|j| j.job_uid != job_uid)
+                        && cur_pods.is_empty()
+            );
+            if !confirmed_absent {
+                continue;
+            }
+
+            let confirm_now = self.clock.now_unix();
+            let (final_state, final_reason) = if row.remove_requested {
+                (
+                    MissionOperationStateV1::Removed,
+                    row.terminal_reason
+                        .clone()
+                        .or_else(|| Some("removed".into())),
+                )
+            } else if row.cancel_requested {
+                (
+                    MissionOperationStateV1::Cancelled,
+                    row.terminal_reason
+                        .clone()
+                        .or_else(|| Some("cancelled".into())),
+                )
+            } else if row.terminal {
+                (
+                    row.state,
+                    row.terminal_reason
+                        .clone()
+                        .or_else(|| Some("reconciled_terminal".into())),
+                )
+            } else if is_expired {
+                (
+                    MissionOperationStateV1::Failed,
+                    Some("mission_expired".into()),
+                )
+            } else {
+                (
+                    MissionOperationStateV1::Failed,
+                    Some("reconciled_terminal".into()),
+                )
+            };
+            let final_rev_reason = if is_expired && row.revocation_reason.is_none() {
+                Some("mission_expired".into())
+            } else {
+                row.revocation_reason.clone()
+            };
+            let final_rev_at = if is_expired {
+                row.revoked_at.or(Some(confirm_now))
+            } else {
+                row.revoked_at
+            };
+            if let Ok(updated) = self
+                .store
+                .apply_reconciled_observation(ReconciledMissionUpdate {
+                    operation_id: row.operation_id,
+                    installation_id: self.installation_id,
+                    tenant_id: row.tenant_id,
+                    actor_id: actor_id.to_owned(),
+                    now_unix: confirm_now,
+                    state: final_state,
+                    accepted: false,
+                    job_uid: Some(job_uid.clone()),
+                    job_resource_version: row.job_resource_version.clone(),
+                    pod_name: row.pod_name.clone(),
+                    pod_uid: row.pod_uid.clone(),
+                    pod_replacement_detected: row.pod_replacement_detected,
+                    identity: row.identity.clone(),
+                    terminal: true,
+                    terminal_reason: final_reason.clone(),
+                    resources_absent: true,
+                    cleanup_confirmed: true,
+                    revocation_reason: final_rev_reason,
+                    revoked_at: final_rev_at,
+                    quota_held: false,
+                    audit_kind: Some("mission.quota.released".into()),
+                    audit_payload: json!({
+                        "operation_id": row.operation_id,
+                        "mission_id": row.mission_id,
+                        "job_uid": job_uid,
+                        "state": final_state.as_str(),
+                        "terminal_reason": final_reason,
+                        "resources_absent": true,
+                        "cleanup_confirmed": true,
+                    }),
+                })
+                && !updated.quota_held
+            {
+                released += 1;
+            }
+        }
+        released
     }
 
     async fn kill_switch_delete_operations(
@@ -6592,7 +7054,12 @@ impl AifmService {
         purpose: MissionRequestPurpose,
         use_read_cache: bool,
     ) -> std::result::Result<MissionObservationV1, AifmServiceError> {
-        if row.terminal && row.cleanup_confirmed && row.resources_absent && !row.quota_held {
+        if row.terminal
+            && row.cleanup_confirmed
+            && row.resources_absent
+            && !row.quota_held
+            && !(row.remove_requested && row.state != MissionOperationStateV1::Removed)
+        {
             return Ok(self.redact_observation(row.to_observation(self.clock.now_unix())));
         }
         if row.state == MissionOperationStateV1::SuspendedForApproval
@@ -6983,6 +7450,29 @@ impl AifmService {
                 next_state = MissionOperationStateV1::PodObserved;
                 terminal = true;
                 terminal_reason = Some("succeeded".into());
+            } else if exact_job
+                .as_ref()
+                .is_some_and(|j| j.active == 0 && (j.failed > 0 || j.terminal_reason.is_some()))
+            {
+                let job_ref = exact_job.as_ref();
+                let is_complete = job_ref.is_some_and(|j| {
+                    j.succeeded > 0 || j.terminal_reason.as_deref() == Some("complete")
+                });
+                next_accepted = false;
+                terminal = true;
+                if is_complete {
+                    next_state = MissionOperationStateV1::PodObserved;
+                    if terminal_reason.is_none() {
+                        terminal_reason = Some("succeeded".into());
+                    }
+                } else {
+                    next_state = MissionOperationStateV1::Failed;
+                    if terminal_reason.is_none() {
+                        terminal_reason = job_ref
+                            .and_then(|j| j.terminal_reason.clone())
+                            .or_else(|| Some("job_failed".into()));
+                    }
+                }
             } else if row.cancel_requested || row.remove_requested {
                 next_accepted = false;
             } else if now >= row.expires_at {
@@ -7007,15 +7497,32 @@ impl AifmService {
             }
         } else {
             // Zero Pods observed for this Job UID.
-            if let Some(reason) = exact_job
-                .as_ref()
-                .and_then(|j| j.terminal_reason.as_deref())
-                && reason == "deadline_exceeded"
+            if let Some(job) = &exact_job
+                && job.active == 0
             {
-                next_accepted = false;
-                next_state = MissionOperationStateV1::Failed;
-                terminal = true;
-                terminal_reason = Some("deadline_exceeded".into());
+                if job.succeeded > 0 || job.terminal_reason.as_deref() == Some("complete") {
+                    next_accepted = false;
+                    next_state = MissionOperationStateV1::PodObserved;
+                    terminal = true;
+                    if terminal_reason.is_none() {
+                        terminal_reason = Some("succeeded".into());
+                    }
+                } else if job.failed > 0 || job.terminal_reason.is_some() {
+                    let reason = job
+                        .terminal_reason
+                        .clone()
+                        .unwrap_or_else(|| "job_failed".into());
+                    next_accepted = false;
+                    next_state = MissionOperationStateV1::Failed;
+                    terminal = true;
+                    if terminal_reason.is_none() {
+                        terminal_reason = Some(reason.clone());
+                    }
+                    if reason == "deadline_exceeded" && revocation_reason.is_none() {
+                        revocation_reason = Some("deadline_exceeded".into());
+                        revoked_at = Some(now);
+                    }
+                }
             }
             if row.cancel_requested && (job_uid_absent || terminal) {
                 next_state = MissionOperationStateV1::Cancelled;
@@ -7046,6 +7553,39 @@ impl AifmService {
         let mut effective_resources_absent = job_uid_absent && pods.is_empty();
         let mut effective_cleanup_confirmed = row.cleanup_confirmed && effective_resources_absent;
         let mut effective_quota_held = row.quota_held;
+
+        // M183: If a previously created Job (`job_uid.is_some()`) and all its owned Pods are
+        // confirmed absent (`404 NotFound`) without a pending cancel/remove/approval flow,
+        // classify it as terminal and release its stale quota slot fail-safely.
+        if job_uid_absent
+            && pods.is_empty()
+            && !row.cancel_requested
+            && !row.remove_requested
+            && row.approval_checkpoint.is_none()
+        {
+            next_accepted = false;
+            if !terminal {
+                next_state = MissionOperationStateV1::Failed;
+                terminal = true;
+                if terminal_reason.is_none() {
+                    terminal_reason = Some("job_not_found".into());
+                }
+            }
+            if audit_kind.is_none() {
+                audit_kind = Some("mission.job.absent_reconciled".into());
+                audit_payload = json!({
+                    "operation_id": row.operation_id,
+                    "mission_id": row.mission_id,
+                    "job_uid": job_uid,
+                    "terminal_reason": terminal_reason,
+                    "resources_absent": true,
+                    "cleanup_confirmed": true,
+                });
+            }
+            effective_resources_absent = true;
+            effective_cleanup_confirmed = true;
+            effective_quota_held = false;
+        }
 
         // Actively destroy the hostile Job 2 when Pod UID reuse across resume is detected,
         // releasing quota only once Kubernetes confirms deletion/absence.

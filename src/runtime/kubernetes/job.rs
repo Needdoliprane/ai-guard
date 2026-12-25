@@ -976,14 +976,27 @@ impl JobLaunchSpec {
             ]
         });
 
-        // OPUS-027 : le CMD `auto-entrypoint` de l'image Unleash refuse toute mission (exit 2).
+        // OPUS-027 + M183 : le CMD `auto-entrypoint` de l'image Unleash refuse toute mission (exit 2).
+        // Sous gVisor (`runsc`), tout `emptyDir` Kubernetes (y compris `medium: Memory`) passe par
+        // le gofer `9p` (`v9fs`, refusé par `unleash-platform::fs_qualify` pour SQLite WAL) et sa
+        // racine appartient à `0:1000` (`chmod 0700` → `EPERM`). `/dev/shm` est le `tmpfs` natif
+        // in-sentry (`TMPFS_MAGIC`, comptabilisé dans `resources.limits.memory`), où UID `1000:1000`
+        // crée et détient `--state-dir /dev/shm/unleash-mission`.
         if self.profile.is_worker_v2()
             && let Some(worker) = pod_spec
                 .get_mut("containers")
                 .and_then(|containers| containers.get_mut(0))
                 .and_then(Value::as_object_mut)
         {
-            worker.insert("args".into(), json!(["worker", "mission"]));
+            worker.insert(
+                "args".into(),
+                json!([
+                    "worker",
+                    "mission",
+                    "--state-dir",
+                    "/dev/shm/unleash-mission"
+                ]),
+            );
         }
 
         if let Some(init_containers) = bootstrap_init
@@ -2350,8 +2363,13 @@ mod tests {
             let worker = &manifest["spec"]["template"]["spec"]["containers"][0];
             assert_eq!(
                 worker["args"],
-                json!(["worker", "mission"]),
-                "worker-v2 (resume={resume}) doit invoquer `unleash worker mission`, pas le CMD auto-entrypoint"
+                json!([
+                    "worker",
+                    "mission",
+                    "--state-dir",
+                    "/dev/shm/unleash-mission"
+                ]),
+                "worker-v2 (resume={resume}) doit invoquer `unleash worker mission --state-dir /dev/shm/unleash-mission`, pas le CMD auto-entrypoint"
             );
             assert!(
                 worker.get("command").is_none(),
@@ -2503,5 +2521,76 @@ mod tests {
                 && v["projected"]["sources"][0]["serviceAccountToken"]["audience"]
                     == "ai-guard-web-egress"
         }));
+    }
+
+    #[test]
+    fn m183_worker_v2_uses_dev_shm_state_dir_for_gvisor_tmpfs_and_preserves_pss_restricted() {
+        for profile in [
+            MissionResourceProfileV1::WorkerV2,
+            MissionResourceProfileV1::WorkerV2J05,
+            MissionResourceProfileV1::WorkerV2Web,
+        ] {
+            for resume in [false, true] {
+                let mut spec = opus_027_worker_v2_spec(resume);
+                spec.profile = profile;
+                spec.active_deadline_seconds = profile.active_deadline_seconds();
+                spec.web_egress_proxy_url = (profile == MissionResourceProfileV1::WorkerV2Web)
+                    .then(|| {
+                        "http://ai-guard-web-egress.ai-guard.svc.cluster.local:3128".to_owned()
+                    });
+                let manifest = spec
+                    .render_job_manifest()
+                    .expect("worker-v2* manifest must render");
+                let pod_spec = &manifest["spec"]["template"]["spec"];
+                let worker = &pod_spec["containers"][0];
+
+                // Under gVisor (`runsc`), Kubernetes `emptyDir` volumes (even `medium: Memory`)
+                // are exposed via gofer as `9p` (`v9fs`, rejected by Unleash `fs_qualify` for
+                // SQLite WAL), and their mount root is owned by `0:1000` (failing `chmod 0700`
+                // with `EPERM`). Using `--state-dir /dev/shm/unleash-mission` places SQLite on
+                // gVisor's native in-sentry `tmpfs` (bounded by container memory limit) in a
+                // subdirectory owned by UID `1000:1000`.
+                assert_eq!(
+                    worker["args"],
+                    json!([
+                        "worker",
+                        "mission",
+                        "--state-dir",
+                        "/dev/shm/unleash-mission"
+                    ]),
+                    "worker-v2 profile={profile:?} resume={resume} must pass --state-dir /dev/shm/unleash-mission"
+                );
+                let mounts = worker["volumeMounts"].as_array().unwrap();
+                assert!(
+                    !mounts.iter().any(|m| m["mountPath"] == "/dev/shm"),
+                    "must not overlay /dev/shm with an emptyDir (would downgrade gVisor tmpfs to 9p)"
+                );
+                assert!(
+                    mounts
+                        .iter()
+                        .any(|m| { m["name"] == "workspace" && m["mountPath"] == "/workspace" })
+                );
+
+                // Strict PSS restricted invariants preserved.
+                assert_eq!(pod_spec["securityContext"]["runAsNonRoot"], true);
+                assert_eq!(pod_spec["securityContext"]["runAsUser"], 1000);
+                assert_eq!(pod_spec["securityContext"]["runAsGroup"], 1000);
+                assert_eq!(
+                    pod_spec["securityContext"]["seccompProfile"]["type"],
+                    "RuntimeDefault"
+                );
+                assert_eq!(worker["securityContext"]["runAsNonRoot"], true);
+                assert_eq!(worker["securityContext"]["allowPrivilegeEscalation"], false);
+                assert_eq!(worker["securityContext"]["readOnlyRootFilesystem"], true);
+                assert_eq!(
+                    worker["securityContext"]["capabilities"]["drop"],
+                    json!(["ALL"])
+                );
+                assert_eq!(
+                    worker["securityContext"]["seccompProfile"]["type"],
+                    "RuntimeDefault"
+                );
+            }
+        }
     }
 }
