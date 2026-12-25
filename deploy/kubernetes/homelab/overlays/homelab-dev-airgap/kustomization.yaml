@@ -25,5 +25,5 @@ patches:
 images:
   - name: ghcr.io/ovpt-production/ai-guard-control
     newName: registry.k8s.home.arpa/dev/ai-guard-control
-    newTag: sha-81ca9f37e02e
-    digest: sha256:994ec3a3c76d590c265c35be2b4cb523a73af081d70c25d8b2f197f3cc3113ae
+    newTag: sha-4bfcfac4037b
+    digest: sha256:dc2a5c43f2d894392527ef7db4acf3355c21a04378504d535ce416697b835b7b
