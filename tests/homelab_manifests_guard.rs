@@ -1423,3 +1423,166 @@ fn mandate_151_cld_011_rust_netpol_generator_enforces_airgap_zero_l4_dns_and_str
         })
     );
 }
+
+/// M183 (`V1D-FIX-AIGUARD`): Kubernetes 1.30+ WebSocket `pods/exec` (`GET .../pods/{pod}/exec`)
+/// requires BOTH `get` and `create` on `pods/exec` for every Role that grants exec access.
+/// At the same time, every Homelab RBAC Role/ClusterRole must stay free of `*` wildcards and
+/// keep `pods/exec` strictly namespace-scoped to `ai-guard` / `ai-guard-airgap`.
+#[test]
+fn m183_pods_exec_rbac_grants_get_and_create_without_wildcards() {
+    use std::collections::BTreeSet;
+
+    fn collect_yaml_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap()).collect();
+        entries.sort_by_key(|e| e.path());
+        for entry in entries {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_yaml_files(&path, out);
+            } else if path
+                .extension()
+                .is_some_and(|ext| ext == "yaml" || ext == "yml")
+            {
+                out.push(path);
+            }
+        }
+    }
+
+    fn parse_inline_yaml_list(line: &str) -> Vec<String> {
+        let after_colon = line
+            .split_once(':')
+            .map(|(_, rhs)| rhs.trim())
+            .unwrap_or("");
+        let inner = after_colon
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or_else(|| panic!("expected inline YAML array in `{line}`"));
+        inner
+            .split(',')
+            .map(|item| item.trim().trim_matches('"').trim_matches('\'').to_owned())
+            .collect()
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/kubernetes/homelab");
+    let mut files = Vec::new();
+    collect_yaml_files(&root, &mut files);
+
+    let mut matched_files: BTreeSet<String> = BTreeSet::new();
+    let mut pods_exec_rules = 0usize;
+
+    for file in &files {
+        let rel = file
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let raw = fs::read_to_string(file).unwrap();
+        let stripped: String = raw
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        for doc in stripped.split("\n---") {
+            let is_role = doc.lines().any(|l| l.trim() == "kind: Role");
+            let is_cluster_role = doc.lines().any(|l| l.trim() == "kind: ClusterRole");
+            if !is_role && !is_cluster_role {
+                continue;
+            }
+
+            // Reject any wildcard '*' in apiGroups, resources, or verbs across all RBAC docs.
+            for line in doc.lines() {
+                let t = line.trim();
+                if t.starts_with("apiGroups:")
+                    || t.starts_with("resources:")
+                    || t.starts_with("verbs:")
+                {
+                    assert!(
+                        !t.contains('*'),
+                        "M183 RBAC guard: wildcard `*` forbidden in {rel}: `{t}`"
+                    );
+                } else if t == "- *" || t == "- \"*\"" || t == "- '*'" {
+                    panic!("M183 RBAC guard: wildcard list item `*` forbidden in {rel}");
+                }
+            }
+
+            if is_cluster_role {
+                assert!(
+                    !doc.contains("pods/exec"),
+                    "M183 RBAC guard: ClusterRole in {rel} must NEVER grant pods/exec"
+                );
+                continue;
+            }
+
+            let namespace = doc
+                .lines()
+                .map(str::trim)
+                .find_map(|l| l.strip_prefix("namespace:"))
+                .map(str::trim)
+                .unwrap_or("");
+
+            let lines: Vec<&str> = doc.lines().collect();
+            for (idx, line) in lines.iter().enumerate() {
+                let t = line.trim();
+                if t.starts_with("resources:") && t.contains("pods/exec") {
+                    pods_exec_rules += 1;
+                    matched_files.insert(rel.clone());
+
+                    assert!(
+                        matches!(namespace, "ai-guard" | "ai-guard-airgap"),
+                        "M183 RBAC guard: {rel} pods/exec Role must target ai-guard or ai-guard-airgap, got `{namespace}`"
+                    );
+
+                    let api_groups_line = lines
+                        .get(idx.saturating_sub(1))
+                        .map(|l| l.trim())
+                        .unwrap_or("");
+                    assert!(
+                        api_groups_line.contains("apiGroups: [\"\"]"),
+                        "M183 RBAC guard: {rel} pods/exec rule must pin core apiGroup [\"\"], got `{api_groups_line}`"
+                    );
+
+                    let resources = parse_inline_yaml_list(t);
+                    assert_eq!(
+                        resources,
+                        vec!["pods/exec".to_owned()],
+                        "M183 RBAC guard: {rel} pods/exec rule must not widen to other resources"
+                    );
+
+                    let verbs_line = lines.get(idx + 1).map(|l| l.trim()).unwrap_or_else(|| {
+                        panic!("M183 RBAC guard: {rel} missing verbs line after pods/exec")
+                    });
+                    assert!(
+                        verbs_line.starts_with("verbs:"),
+                        "M183 RBAC guard: {rel} expected verbs after pods/exec, got `{verbs_line}`"
+                    );
+                    let verbs: BTreeSet<String> =
+                        parse_inline_yaml_list(verbs_line).into_iter().collect();
+                    let expected_verbs: BTreeSet<String> = ["get".to_owned(), "create".to_owned()]
+                        .into_iter()
+                        .collect();
+                    assert_eq!(
+                        verbs, expected_verbs,
+                        "M183 RBAC guard: {rel} pods/exec must grant exact verbs [\"get\", \"create\"] for K8s 1.30+ WebSocket exec, got {verbs:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    let expected_files: BTreeSet<String> = [
+        "components/airgap-local-llm/rbac.yaml".to_owned(),
+        "components/interconnect-aifm-guardport/rbac.yaml".to_owned(),
+        "components/persistent-unleash-workspaces/rbac.yaml".to_owned(),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        matched_files, expected_files,
+        "M183 RBAC guard: expected pods/exec in the 3 exact homelab RBAC manifests"
+    );
+    assert_eq!(
+        pods_exec_rules, 3,
+        "M183 RBAC guard: expected exactly 3 pods/exec RBAC rules across homelab manifests"
+    );
+}
