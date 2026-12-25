@@ -153,7 +153,7 @@ impl LocalClient {
         let redactor = redactor.union(&Redactor::new(
             self.transport
                 .key()
-                .map(str::to_owned)
+                .map(|k| k.as_str().to_owned())
                 .into_iter()
                 .collect(),
         ));

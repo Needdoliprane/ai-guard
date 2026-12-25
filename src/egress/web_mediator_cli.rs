@@ -13,11 +13,13 @@ use crate::egress::web_mediator::{
     TcpPinnedDialer, TokioDnsResolver, WebEgressMediator,
 };
 use crate::runtime::kubernetes::KubernetesTokenReviewClient;
+use crate::secret_reload::{HotSecretFile, SecretFilePolicy, read_secret_file};
 use anyhow::{Context, Result, ensure};
 use clap::Args;
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use reqwest::header::{AUTHORIZATION, HeaderValue};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -25,6 +27,7 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const MAX_CERT_BYTES: u64 = 256 * 1024;
@@ -131,15 +134,38 @@ const MAX_MEDIATOR_GATEWAY_EVAL_INFLIGHT: usize = 16;
 const MAX_MEDIATOR_GATEWAY_EVAL_PER_POD: usize = 4;
 const MEDIATOR_GATEWAY_EVAL_QUEUE_TIMEOUT: Duration = Duration::from_secs(2);
 
+fn parse_mediator_credential_token(bytes: &[u8]) -> Result<Zeroizing<String>> {
+    let token = std::str::from_utf8(bytes)
+        .context("egress_mediator token must be UTF-8")?
+        .trim();
+    ensure!(
+        (16..=8192).contains(&token.len())
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b)),
+        "egress_mediator credential token has invalid format"
+    );
+    Ok(Zeroizing::new(token.to_owned()))
+}
+
 /// Production `Evaluator` calling `POST /api/v1/installations/{id}/egress/mediated-connect`
-/// over pinned HTTPS + mTLS with the `egress_mediator` bearer token.
+/// over pinned HTTPS + mTLS with a hot-reloading `egress_mediator` bearer token.
 pub struct GatewayMediatedConnectEvaluator {
     client: reqwest::Client,
     endpoint: String,
-    credential_file: PrivateFile,
+    credential: Arc<HotSecretFile<Zeroizing<String>>>,
     global_eval_slots: Arc<tokio::sync::Semaphore>,
     per_pod_eval_slots:
         std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Semaphore>>>,
+}
+
+impl fmt::Debug for GatewayMediatedConnectEvaluator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GatewayMediatedConnectEvaluator")
+            .field("endpoint", &self.endpoint)
+            .field("credential", &self.credential)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GatewayMediatedConnectEvaluator {
@@ -150,6 +176,24 @@ impl GatewayMediatedConnectEvaluator {
         client_cert: &PrivateFile,
         client_key: &PrivateFile,
         credential_file: PrivateFile,
+    ) -> Result<Self> {
+        Self::build_from_paths(
+            gateway_url,
+            installation_id,
+            ca_file.bytes(),
+            client_cert.bytes(),
+            client_key.bytes(),
+            credential_file.path(),
+        )
+    }
+
+    pub fn build_from_paths(
+        gateway_url: &str,
+        installation_id: Uuid,
+        ca_bytes: &[u8],
+        client_cert_bytes: &[u8],
+        client_key_bytes: &[u8],
+        credential_token_file: &Path,
     ) -> Result<Self> {
         ensure!(!installation_id.is_nil(), "installation_id must be non-nil");
         let parsed = reqwest::Url::parse(gateway_url).context("invalid gateway_url")?;
@@ -166,25 +210,21 @@ impl GatewayMediatedConnectEvaluator {
             "gateway_url must be a clean https origin"
         );
 
-        let token = std::str::from_utf8(credential_file.bytes())
-            .context("egress_mediator token must be UTF-8")?
-            .trim();
-        ensure!(
-            (16..=8192).contains(&token.len())
-                && token
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b)),
-            "egress_mediator credential token has invalid format"
-        );
+        let credential = Arc::new(HotSecretFile::open(
+            "egress-mediator-token",
+            credential_token_file,
+            MAX_TOKEN_BYTES,
+            SecretFilePolicy::PrivateOrK8sAtomicData,
+            parse_mediator_credential_token,
+        )?);
 
-        let ca_certs =
-            crate::tls::certificates(ca_file.bytes()).context("invalid gateway_ca_cert PEM")?;
-        crate::tls::ServerIdentity::from_pem(client_cert.bytes(), client_key.bytes())
+        let ca_certs = crate::tls::certificates(ca_bytes).context("invalid gateway_ca_cert PEM")?;
+        crate::tls::ServerIdentity::from_pem(client_cert_bytes, client_key_bytes)
             .context("gateway_client_cert and gateway_client_key do not match")?;
 
-        let mut pem = client_cert.bytes().to_vec();
+        let mut pem = client_cert_bytes.to_vec();
         pem.push(b'\n');
-        pem.extend_from_slice(client_key.bytes());
+        pem.extend_from_slice(client_key_bytes);
         let identity =
             reqwest::Identity::from_pem(&pem).context("failed to load mTLS client identity")?;
 
@@ -204,14 +244,7 @@ impl GatewayMediatedConnectEvaluator {
             );
         }
 
-        let mut headers = HeaderMap::new();
-        let mut auth_val = HeaderValue::from_str(&format!("Bearer {token}"))
-            .context("invalid Authorization header")?;
-        auth_val.set_sensitive(true);
-        headers.insert(AUTHORIZATION, auth_val);
-
         let client = builder
-            .default_headers(headers)
             .build()
             .context("failed to construct pinned mTLS gateway client")?;
 
@@ -222,12 +255,17 @@ impl GatewayMediatedConnectEvaluator {
         Ok(Self {
             client,
             endpoint,
-            credential_file,
+            credential,
             global_eval_slots: Arc::new(tokio::sync::Semaphore::new(
                 MAX_MEDIATOR_GATEWAY_EVAL_INFLIGHT,
             )),
             per_pod_eval_slots: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
+    }
+
+    /// Explicitly verify and reload `egress-mediator.token` fail-closed.
+    pub fn reload_credential(&self) -> Result<bool> {
+        self.credential.reload_now()
     }
 
     fn pod_eval_semaphore(&self, pod_uid: &str) -> Arc<tokio::sync::Semaphore> {
@@ -277,12 +315,14 @@ impl Evaluator for GatewayMediatedConnectEvaluator {
             .await
             .map_err(|_| MediatorError::Evaluation("global gateway eval queue saturated".into()))?
             .map_err(|_| MediatorError::Evaluation("global gateway eval limiter closed".into()))?;
-            self.credential_file
-                .revalidate()
-                .map_err(|_| MediatorError::Evaluation("credential revalidation failed".into()))?;
+            let token = self.credential.get();
+            let mut auth_val = HeaderValue::from_str(&format!("Bearer {}", token.as_str()))
+                .map_err(|_| MediatorError::Evaluation("invalid credential header".into()))?;
+            auth_val.set_sensitive(true);
             let resp = self
                 .client
                 .post(&self.endpoint)
+                .header(AUTHORIZATION, auth_val)
                 .json(&req_body)
                 .send()
                 .await
@@ -302,13 +342,18 @@ impl Evaluator for GatewayMediatedConnectEvaluator {
 
 /// Loads and validates `WebEgressMediatorConfigFileV1` strictly fail-closed.
 pub fn load_and_prepare(config_path: &Path) -> Result<PreparedWebEgressMediator> {
-    let config_file = PrivateFile::open(config_path, MAX_CONFIG_BYTES).with_context(|| {
+    let config_read = read_secret_file(
+        config_path,
+        MAX_CONFIG_BYTES,
+        SecretFilePolicy::PrivateOrK8sAtomicData,
+    )
+    .with_context(|| {
         format!(
             "failed to open private mediator config {}",
             config_path.display()
         )
     })?;
-    let cfg: WebEgressMediatorConfigFileV1 = serde_json::from_slice(config_file.bytes())
+    let cfg: WebEgressMediatorConfigFileV1 = serde_json::from_slice(config_read.bytes())
         .context("invalid web-egress-mediator JSON config")?;
     prepare_from_config(&cfg)
 }
@@ -329,23 +374,35 @@ pub fn prepare_from_config(
         "token_audience must be non-empty"
     );
 
-    // Gateway credential & mTLS files MUST pass PrivateFile (regular file, no symlink, mode 0600/0400).
-    let credential_file = PrivateFile::open(&cfg.credential_token_file, MAX_TOKEN_BYTES)
-        .context("credential_token_file must be a private 0600/0400 regular file")?;
-    let gateway_ca = PrivateFile::open(&cfg.gateway_ca_cert, MAX_CERT_BYTES)
-        .context("gateway_ca_cert must be a private regular file")?;
-    let gateway_cert = PrivateFile::open(&cfg.gateway_client_cert, MAX_CERT_BYTES)
-        .context("gateway_client_cert must be a private regular file")?;
-    let gateway_key = PrivateFile::open(&cfg.gateway_client_key, MAX_CERT_BYTES)
-        .context("gateway_client_key must be a private regular file")?;
+    // Gateway mTLS & credential files MUST satisfy strict 0600 private or verified K8s ..data rules.
+    let gateway_ca = read_secret_file(
+        &cfg.gateway_ca_cert,
+        MAX_CERT_BYTES,
+        SecretFilePolicy::PrivateOrK8sAtomicData,
+    )
+    .context(
+        "gateway_ca_cert must be a private regular file or verified Kubernetes ..data projection",
+    )?;
+    let gateway_cert = read_secret_file(
+        &cfg.gateway_client_cert,
+        MAX_CERT_BYTES,
+        SecretFilePolicy::PrivateOrK8sAtomicData,
+    )
+    .context("gateway_client_cert must be a private regular file or verified Kubernetes ..data projection")?;
+    let gateway_key = read_secret_file(
+        &cfg.gateway_client_key,
+        MAX_CERT_BYTES,
+        SecretFilePolicy::PrivateOrK8sAtomicData,
+    )
+    .context("gateway_client_key must be a private regular file or verified Kubernetes ..data projection")?;
 
-    let evaluator = GatewayMediatedConnectEvaluator::build(
+    let evaluator = GatewayMediatedConnectEvaluator::build_from_paths(
         &cfg.gateway_url,
         cfg.installation_id,
-        &gateway_ca,
-        &gateway_cert,
-        &gateway_key,
-        credential_file,
+        gateway_ca.bytes(),
+        gateway_cert.bytes(),
+        gateway_key.bytes(),
+        &cfg.credential_token_file,
     )?;
 
     // Kubernetes ServiceAccount CA & token may be mounted by kubelet (projected symlinks).

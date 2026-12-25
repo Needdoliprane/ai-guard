@@ -1,0 +1,57 @@
+# ==============================================================================
+# PHASE 2 READY-TO-APPLY HOT-RELOAD PATCH — DEV Cloud `Deployment/gateway`
+# DO NOT APPLY DURING PHASE 1!
+# ==============================================================================
+# Purpose:
+#   Replaces static `subPath` mounts (which kubelet NEVER updates in place) with
+#   read-only directory Secret mounts (`..data` atomic symlink swap) and exposes
+#   `Secret/ai-guard-interconnect-tokens` directly at `/run/interconnect-tokens`
+#   so the Rust `ai-guard` gateway hot-reloads rotated tokens/keys (`<= 60 s`)
+#   without restarting Pods:
+#     - `/run/secrets/jev.key`            <- `Secret/ai-guard-jev-secret` (JEV API key)
+#     - `/run/aifm/{aifm-config,aifm-policy}.json` <- `Secret/ai-guard-aifm-config`
+#     - `/run/guard-v1/guard-v1-config.json`       <- `Secret/ai-guard-guard-v1-config`
+#     - `/run/interconnect-tokens/*`      <- `Secret/ai-guard-interconnect-tokens`
+#       (AIFM Bearer, GuardPort Bearer/HMAC, Egress Mediator token; update
+#       `aifm-config.json` and `guard-v1-config.json` paths from
+#       `/data/interconnect-secrets/*` to `/run/interconnect-tokens/*` when
+#       enabling live hot-reload; `k8s.token` OPUS-176 remains native K8s).
+#
+# Prerequisite:
+#   `ai-guard` image built with Rust `..data` symlink-compatible hot-reload.
+#
+# Dry-run validation:
+#   source ~/homelab-k8s/env.sh && kubectl --context dev -n ai-guard patch deploy gateway \
+#     --type=strategic --dry-run=server \
+#     --patch-file deploy/k8s/eso/cutover/dev/cloud/gateway-hotreload-patch.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: ai-guard
+spec:
+  template:
+    spec:
+      containers:
+        - name: gateway
+          volumeMounts:
+            - mountPath: /run/secrets/jev.key
+              $patch: delete
+            - mountPath: /run/aifm/aifm-config.json
+              $patch: delete
+            - mountPath: /run/aifm/aifm-policy.json
+              $patch: delete
+            - mountPath: /run/guard-v1/guard-v1-config.json
+              $patch: delete
+            - name: jev-secret
+              mountPath: /run/secrets
+              readOnly: true
+            - name: aifm-config
+              mountPath: /run/aifm
+              readOnly: true
+            - name: guard-v1-config
+              mountPath: /run/guard-v1
+              readOnly: true
+            - name: interconnect-tokens
+              mountPath: /run/interconnect-tokens
+              readOnly: true

@@ -185,7 +185,7 @@ impl JevBackend {
             Engine::RustRules(_) => None,
         };
         if let Some(key) = key {
-            super::validate_credential_separation(key, credentials)?;
+            super::validate_credential_separation(key.as_str(), credentials)?;
         }
         Ok(())
     }
@@ -195,7 +195,9 @@ impl JevBackend {
             Engine::LocalOpenAI(client) => client.transport.key(),
             Engine::RustRules(_) => None,
         };
-        base.union(&Redactor::new(key.map(str::to_owned).into_iter().collect()))
+        base.union(&Redactor::new(
+            key.map(|k| k.as_str().to_owned()).into_iter().collect(),
+        ))
     }
     fn configuration(&self) -> Value {
         match &self.engine {

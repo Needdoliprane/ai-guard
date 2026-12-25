@@ -43,6 +43,7 @@ pub mod redaction;
 pub mod relay;
 pub mod runner;
 pub mod runtime;
+pub mod secret_reload;
 pub mod setup;
 pub mod tenancy;
 pub mod tenant_store;

@@ -1,0 +1,23 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# ==============================================================================
+# PHASE 2 CUTOVER MANIFESTS — QA Cloud (`ai-guard`)
+# DO NOT APPLY DURING PHASE 1!
+# ==============================================================================
+# Prerequisites before applying this kustomization:
+#   1. Explicit Phase 2 cutover GO (after DEV cutover validated).
+#   2. 100% SHA-256 parity verified on `deploy/k8s/eso/staging/qa/cloud` (`*-eso-staging`).
+#   3. Step 3a (this manifest): `creationPolicy: Merge`, `deletionPolicy: Retain`
+#      (safe live adoption; preserves `k8s.token` OPUS-176 inside `ai-guard-interconnect-tokens`).
+#   4. Step 3b (post-Step 3a Ready=True): switch autonomous ExternalSecrets to
+#      `creationPolicy: Owner`, keeping `creationPolicy: Merge` on
+#      `ai-guard-interconnect-tokens` until `k8s.token` moves to projected TokenRequest.
+#   5. Optional zero-restart hot-reload (`<= 60 s` rotation via kubelet `..data` symlink):
+#      apply the companion Strategic Merge patches (intentionally outside `resources:`):
+#        - `gateway-hotreload-patch.yaml`
+#        - `web-egress-hotreload-patch.yaml`
+resources:
+  - serviceaccount.yaml
+  - secretstore.yaml
+  - external-secrets.yaml

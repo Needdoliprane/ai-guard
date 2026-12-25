@@ -633,6 +633,12 @@ impl GatewayState {
         Ok(self)
     }
 
+    /// Force a fail-closed reload of GuardPort v1 mounted secrets (`guard-v1-config.json`,
+    /// HMAC keys, and Bearer tokens). Preserves the last known-good snapshot on error.
+    pub fn reload_guard_v1_secrets(&self) -> anyhow::Result<bool> {
+        self.guard_v1.reload_now()
+    }
+
     /// Explicitly pin the adaptive deployment profile (`local_compose`, `enterprise`, `kubernetes`).
     pub fn with_deployment_mode(mut self, mode: crate::build_identity::DeploymentMode) -> Self {
         self.explicit_deployment_mode = Some(mode);
@@ -1494,7 +1500,7 @@ async fn gateway_security_headers(
                     && oidc::public_status_origin(request.headers(), &oidc.config.web_origin)
         });
     let guard_route = control_transport::matched_template(&request).is_some_and(|template| {
-        guard_v1::is_guard_v1_template(template, state.guard_v1.path_prefix())
+        guard_v1::is_guard_v1_template(template, state.guard_v1.path_prefix().as_deref())
     });
     let response =
         security_headers_inner(request, next, trusted_origin, callback, guard_route).await;
@@ -1683,7 +1689,7 @@ pub fn gateway_interconnect_router(state: GatewayState) -> Router {
     if state.owned_human.is_none() || state.guard_v1.explicit_enabled() {
         router = router.merge(guard_v1::routes());
         if let Some(prefix) = state.guard_v1.path_prefix() {
-            router = router.nest(prefix, guard_v1::routes());
+            router = router.nest(&prefix, guard_v1::routes());
         }
     }
     router
@@ -1805,7 +1811,7 @@ fn gateway_base_router(state: GatewayState) -> Router {
     if state.owned_human.is_none() || state.guard_v1.explicit_enabled() {
         router = router.merge(guard_v1::routes());
         if let Some(prefix) = state.guard_v1.path_prefix() {
-            router = router.nest(prefix, guard_v1::routes());
+            router = router.nest(&prefix, guard_v1::routes());
         }
     }
     router
