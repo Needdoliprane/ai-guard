@@ -34,6 +34,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const visible = new Set(items.map((item) => item.id));
+    for (const [id, timer] of timers.current) {
+      if (!visible.has(id)) {
+        clearTimeout(timer);
+        timers.current.delete(id);
+      }
+    }
     for (const id of focused.current) if (!visible.has(id)) focused.current.delete(id);
     for (const id of hovered.current) if (!visible.has(id)) hovered.current.delete(id);
   }, [items]);
@@ -116,7 +122,16 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const push = useCallback(
     (toast: Omit<ToastItem, "id">) => {
       const id = nextId.current++;
-      setItems((prev) => [...prev.slice(-3), { ...toast, id }]);
+      const reading = new Set([...focused.current, ...hovered.current]);
+      setItems((prev) => {
+        const next = [...prev];
+        if (next.length >= 4) {
+          const oldest = next.findIndex((item) => !reading.has(item.id));
+          next.splice(Math.max(0, oldest), 1);
+        }
+        next.push({ ...toast, id });
+        return next;
+      });
       const spoken = toast.description ? `${toast.title}. ${toast.description}` : toast.title;
       setAnnouncement("");
       const announcementTimer = setTimeout(() => {

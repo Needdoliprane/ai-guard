@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Check, ChevronRight, Code2, Copy, ShieldCheck } from "lucide-react";
 import { NativeDialog } from "./Dialog.tsx";
 import { Button } from "./Button.tsx";
@@ -23,17 +23,33 @@ export function CopyIdButton({
   compact?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
+  const attempt = useRef(0);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useLayoutEffect(() => {
+    setCopied(false);
+    return () => {
+      attempt.current += 1;
+      if (timer.current !== null) clearTimeout(timer.current);
+    };
+  }, [value]);
   const toast = useToast();
   const { t } = useI18n();
 
   const handleCopy = async () => {
+    const current = ++attempt.current;
+    if (timer.current !== null) clearTimeout(timer.current);
+    setCopied(false);
     try {
       await navigator.clipboard.writeText(value);
+      if (current !== attempt.current) return;
       setCopied(true);
       toast.success(t("copied"));
-      setTimeout(() => setCopied(false), 1800);
+      timer.current = setTimeout(() => {
+        if (current === attempt.current) setCopied(false);
+      }, 1800);
     } catch {
-      toast.error(t("copyUnavailable"));
+      if (current === attempt.current) toast.error(t("copyUnavailable"));
     }
   };
 
