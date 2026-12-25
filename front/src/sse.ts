@@ -68,7 +68,12 @@ export function createSseParser(
           throw new Error("Événement temps réel trop volumineux.");
       }
       buffer = buffer.slice(start);
-      if (buffer.length + size > maxBytes)
+      // Only a data field extends the payload. Bound other pending lines independently.
+      const pending = buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer;
+      const length = pending.startsWith("data:")
+        ? size + pending.length - (pending[5] === " " ? 6 : 5)
+        : "data:".startsWith(pending) ? 0 : pending.length;
+      if (length > maxBytes)
         throw new Error("Événement temps réel trop volumineux.");
     },
   };

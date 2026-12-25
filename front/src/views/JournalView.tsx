@@ -94,8 +94,10 @@ export function JournalView({
   const [kind, setKind] = useState<Kind | "all">("all");
   const [workspaceFilter, setWorkspaceFilter] = useState<string>("all");
   const allWorkspaces = useRef<HTMLButtonElement>(null);
-  const [scope, setScope] = useState<{ resource: HumanEvent["metadata"]["resource"]; label: string } | null>(null);
-  const scopeText = scope ? `${humanResourceKind(scope.resource.kind, locale)} · ${scope.label}` : "";
+  const [scope, setScope] = useState<{
+    resource: HumanEvent["metadata"]["resource"]; display_name?: string; index: number;
+  } | null>(null);
+  const scopeText = scope ? `${humanResourceKind(scope.resource.kind, locale)} · ${humanResourceLabel(scope, scope.index, locale)}` : "";
   const [selectedEvent, setSelectedEvent] = useState<{ event: HumanEvent; index: number } | null>(null);
 
   const [trendWindow, setTrendWindow] = useState<TrendWindow>("1h");
@@ -375,7 +377,15 @@ export function JournalView({
   const missingWorkspace = !loading && !error && workspaceFilter !== "all" &&
     !workspaceOptions.some((option) => option.id === workspaceFilter);
 
-  const resourceIndex = useMemo(() => journalResourceIndex(events), [events]);
+  const resourceIndex = useMemo(() => {
+    const indices = journalResourceIndex(events);
+    return (event: HumanEvent, fallback: number) => {
+      const row = event.metadata.resource;
+      return scope && row.kind === scope.resource.kind && row.resource_id === scope.resource.resource_id
+        ? scope.index
+        : indices(event, fallback);
+    };
+  }, [events, scope]);
   const filtered = useMemo(() => {
     const terms = search.normalize("NFC").toLowerCase().split(/\s+/).filter(Boolean);
     return events.filter((ev) => {
@@ -946,7 +956,11 @@ export function JournalView({
                             size="sm"
                             onClick={() => {
                               setSelectedEvent(null);
-                              setScope({ resource: ev.metadata.resource, label: resLabel });
+                              setScope({
+                                resource: ev.metadata.resource,
+                                display_name: ev.metadata.resource_display_name,
+                                index: resourceIndex(ev, idx),
+                              });
                             }}
                           >
                             {locale === "fr" ? "Limiter" : "Limit"}

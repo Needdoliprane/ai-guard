@@ -85,7 +85,7 @@ function fmtSrt(sec) {
 }
 
 function srtToVtt(srt) {
-  return "WEBVTT\n\n" + srt.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, "$1.$2");
+  return "WEBVTT\n\n" + srt.replace(/^(\d{2,}:\d{2}:\d{2}),(\d{3}[ \t]+-->[ \t]+\d{2,}:\d{2}:\d{2}),(\d{3})(?=[ \t]|$)/gm, "$1.$2.$3");
 }
 
 function escapeHtml(str) {
@@ -144,7 +144,8 @@ function collectDemos() {
       promise,
       mode,
       durationSec: Number(info.duration.toFixed(1)),
-      sizeKb: Math.round(statSync(mp4).size / 1024),
+      durationUs: Math.round(info.duration * 1_000_000),
+      sizeKb: statSync(mp4).size / 1024,
       resolution: `${info.width}×${info.height}`,
       codec: info.codec,
       chapters,
@@ -610,8 +611,8 @@ function writeOfflineShowcaseHtml(demos, reels) {
     matrix,
     comparePairs,
   });
-  const totalSec = Math.round(demos.reduce((s, d) => s + d.durationSec, 0));
-  const totalMb = (demos.reduce((s, d) => s + d.sizeKb, 0) / 1024).toFixed(1);
+  const totalSec = Math.round(demos.reduce((s, d) => s + d.durationUs, 0) / 1_000_000);
+  const totalMb = (demos.reduce((s, d) => s + d.sizeKb * 1024, 0) / 1_048_576).toFixed(1);
 
   const html = `<!doctype html>
 <html lang="fr">
@@ -892,7 +893,7 @@ function selectItem(slug) {
           src: "./" + d.slug + "/demo.mp4",
           vttFr: "./" + d.slug + "/subtitles.fr.vtt",
           vttEn: "./" + d.slug + "/subtitles.en.vtt",
-          meta: d.resolution + " · " + d.durationSec + " s · " + d.sizeKb + " Kio · " + d.probesTotal + " sondes · " + d.geoTotal + " vues",
+          meta: d.resolution + " · " + d.durationSec + " s · " + Math.round(d.sizeKb) + " Kio · " + d.probesTotal + " sondes · " + d.geoTotal + " vues",
           chapters: d.chapters,
           steps: d.steps.map((f) => ({ name: f, href: "./" + d.slug + "/steps/" + f })),
           links: [

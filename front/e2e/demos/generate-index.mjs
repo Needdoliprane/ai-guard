@@ -111,7 +111,7 @@ function parseSummary(dirPath, slug) {
   const gitSha = (raw.match(/-\s+\*\*SHA Git\*\*\s*:\s*`([^`]+)`/m)?.[1] || "—").trim();
   const recordedAt = (raw.match(/-\s+\*\*Date d[’']enregistrement\*\*\s*:\s*`([^`]+)`/m)?.[1] || "—").trim();
   const replayCmd = (raw.match(/-\s+\*\*Commande de rejeu\*\*\s*:\s*`([^`]+)`/m)?.[1] || `cd front && npx playwright test --config=playwright.demos.config.ts e2e/demos/${slug}.spec.ts`).trim();
-  const videoSizeKb = Math.round(statSync(videoPath).size / 1024);
+  const videoSizeKb = statSync(videoPath).size / 1024;
   const stepCount = existsSync(stepsDir)
     ? readdirSync(stepsDir).filter((f) => f.endsWith(".png")).length
     : 0;
@@ -164,12 +164,18 @@ function parseSummary(dirPath, slug) {
     const ms = Math.round((c - Math.floor(c)) * 1000);
     return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")},${String(Math.min(999, ms)).padStart(3, "0")}`;
   };
-  const totalDurSrt = Math.max(5, videoInfo.duration);
+  const totalDurSrt = videoInfo.duration;
+  // Match demo-kit for both tracks, including very short final chapters.
+  const cueEnds = parsedChapterCues.map((cue, i) => {
+    const boundary = Math.min(totalDurSrt, parsedChapterCues[i + 1]?.startSec ?? totalDurSrt);
+    const available = Math.floor(boundary * 1000) - cue.startSec * 1000;
+    if (!(available > 0)) throw new Error(`Invalid subtitle interval at cue ${i + 1}`);
+    return cue.startSec + (available - Math.min(150, Math.floor(available / 2))) / 1000;
+  });
   const srtPath = join(dirPath, "subtitles.fr.srt");
   if (!existsSync(srtPath)) {
     const srtBlocks = parsedChapterCues.map((cue, idx) => {
-      const nextStart = idx + 1 < parsedChapterCues.length ? parsedChapterCues[idx + 1].startSec : totalDurSrt;
-      const endSec = Math.max(cue.startSec + 1.5, Math.min(totalDurSrt, nextStart - 0.15));
+      const endSec = cueEnds[idx];
       return `${idx + 1}\n${fmtSrt(cue.startSec)} --> ${fmtSrt(endSec)}\n${cue.text}\n`;
     });
     writeFileSync(srtPath, srtBlocks.join("\n"), "utf8");
@@ -177,8 +183,7 @@ function parseSummary(dirPath, slug) {
   const srtEnPath = join(dirPath, "subtitles.en.srt");
   if (!existsSync(srtEnPath)) {
     const srtEnBlocks = parsedChapterCues.map((cue, idx) => {
-      const nextStart = idx + 1 < parsedChapterCues.length ? parsedChapterCues[idx + 1].startSec : totalDurSrt;
-      const endSec = Math.max(cue.startSec + 1.5, Math.min(totalDurSrt, nextStart - 0.15));
+      const endSec = cueEnds[idx];
       const prefix = idx === 0 ? "[ai-guard · Opening]" : `[Step ${idx}/${Math.max(1, parsedChapterCues.length - 1)}]`;
       return `${idx + 1}\n${fmtSrt(cue.startSec)} --> ${fmtSrt(endSec)}\n${prefix} ${cue.text}\n`;
     });
@@ -187,7 +192,7 @@ function parseSummary(dirPath, slug) {
   const srtRaw = readFileSync(srtPath, "utf8");
   const srtEnRaw = readFileSync(srtEnPath, "utf8");
   const toVtt = (srt) =>
-    "WEBVTT\n\n" + srt.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, "$1.$2");
+    "WEBVTT\n\n" + srt.replace(/^(\d{2,}:\d{2}:\d{2}),(\d{3}[ \t]+-->[ \t]+\d{2,}:\d{2}:\d{2}),(\d{3})(?=[ \t]|$)/gm, "$1.$2.$3");
   const vttPath = join(dirPath, "subtitles.fr.vtt");
   const vttEnPath = join(dirPath, "subtitles.en.vtt");
   writeFileSync(vttPath, toVtt(srtRaw), "utf8");
@@ -252,8 +257,8 @@ function main() {
     .sort((a, b) => a.slug.localeCompare(b.slug));
 
   const totalSteps = entries.reduce((sum, e) => sum + e.stepCount, 0);
-  const totalMb = (entries.reduce((sum, e) => sum + e.videoSizeKb, 0) / 1024).toFixed(1);
-  const totalSec = entries.reduce((sum, e) => sum + e.videoInfo.duration, 0);
+  const totalMb = (entries.reduce((sum, e) => sum + e.videoSizeKb * 1024, 0) / 1_048_576).toFixed(1);
+  const totalSec = entries.reduce((sum, e) => sum + Math.round(e.videoInfo.duration * 1_000_000), 0) / 1_000_000;
   const distinctShas = [...new Set(entries.map((e) => e.gitSha).filter((s) => s && s !== "—"))];
 
   const lines = [
@@ -303,7 +308,7 @@ function main() {
     "|---|---|---|---|---|---|---|",
     ...levels.map(
       (e) =>
-        `| \`${e.slug}\` | **${e.title}** | \`${e.videoInfo.width}×${e.videoInfo.height} ${e.videoInfo.codec} ${e.videoInfo.pixFmt} ${Math.round(e.videoInfo.fps)}fps\` · ${e.videoInfo.duration.toFixed(1)}s | \`${e.gitSha.slice(0, 9)}\` | \`${e.recordedAt.slice(0, 19)}Z\` | ${e.oracle} | [demo.mp4](./${e.slug}/demo.mp4) (${e.videoSizeKb} Kio) · [thumb](./${e.slug}/thumbnail.png) · [chapitres](./${e.slug}/chapters.txt) · [SRT FR](./${e.slug}/subtitles.fr.srt) · [summary.md](./${e.slug}/summary.md) · \`${e.replayCmd}\` |`,
+        `| \`${e.slug}\` | **${e.title}** | \`${e.videoInfo.width}×${e.videoInfo.height} ${e.videoInfo.codec} ${e.videoInfo.pixFmt} ${Math.round(e.videoInfo.fps)}fps\` · ${e.videoInfo.duration.toFixed(1)}s | \`${e.gitSha.slice(0, 9)}\` | \`${e.recordedAt.slice(0, 19)}Z\` | ${e.oracle} | [demo.mp4](./${e.slug}/demo.mp4) (${Math.round(e.videoSizeKb)} Kio) · [thumb](./${e.slug}/thumbnail.png) · [chapitres](./${e.slug}/chapters.txt) · [SRT FR](./${e.slug}/subtitles.fr.srt) · [summary.md](./${e.slug}/summary.md) · \`${e.replayCmd}\` |`,
     ),
     "",
     "---",
@@ -314,7 +319,7 @@ function main() {
     "|---|---|---|---|---|---|---|",
     ...features.map(
       (e, idx) =>
-        `| ${String(idx + 1).padStart(2, "0")} | \`${e.slug}\` — **${e.title}** | \`${e.videoInfo.width}×${e.videoInfo.height} ${e.videoInfo.codec} ${e.videoInfo.pixFmt} ${Math.round(e.videoInfo.fps)}fps\` · ${e.videoInfo.duration.toFixed(1)}s | \`${e.gitSha.slice(0, 9)}\` | \`${e.recordedAt.slice(0, 19)}Z\` | ${e.oracle} | [demo.mp4](./${e.slug}/demo.mp4) (${e.videoSizeKb} Kio) · [thumb](./${e.slug}/thumbnail.png) · [chapitres](./${e.slug}/chapters.txt) · [SRT FR](./${e.slug}/subtitles.fr.srt) · [summary.md](./${e.slug}/summary.md) · \`${e.replayCmd}\` |`,
+        `| ${String(idx + 1).padStart(2, "0")} | \`${e.slug}\` — **${e.title}** | \`${e.videoInfo.width}×${e.videoInfo.height} ${e.videoInfo.codec} ${e.videoInfo.pixFmt} ${Math.round(e.videoInfo.fps)}fps\` · ${e.videoInfo.duration.toFixed(1)}s | \`${e.gitSha.slice(0, 9)}\` | \`${e.recordedAt.slice(0, 19)}Z\` | ${e.oracle} | [demo.mp4](./${e.slug}/demo.mp4) (${Math.round(e.videoSizeKb)} Kio) · [thumb](./${e.slug}/thumbnail.png) · [chapitres](./${e.slug}/chapters.txt) · [SRT FR](./${e.slug}/subtitles.fr.srt) · [summary.md](./${e.slug}/summary.md) · \`${e.replayCmd}\` |`,
     ),
     "",
     "---",
