@@ -8,7 +8,6 @@ import { JOURNAL_MAX_EVENTS, LIVE_RETRY_DELAYS, LIVE_STABLE_MS } from "../journa
 import {
   humanEventKind,
   humanEventSource,
-  isOpaqueMachineId,
   humanGuardScopeLabel,
   humanResourceKind,
   humanResourceLabel,
@@ -400,16 +399,16 @@ export function JournalView({
       if (!terms.length) return true;
       const kindLabel = humanEventKind(ev.metadata.kind, locale);
       const resource = ev.metadata.resource;
-      const readableResource = isOpaqueMachineId(resource.resource_id)
-        ? ""
-        : humanResourceLabel({ resource, display_name: ev.metadata.resource_display_name }, 0, locale);
+      const readableResource = humanResourceLabel(
+        { resource, display_name: ev.metadata.resource_display_name }, resourceIndex(ev, 0), locale,
+      );
       const wsLabel = workspaceLabel(ev.metadata) ?? "";
       const hay = `${kindLabel} ${ev.metadata.kind} ${ev.metadata.source} ${ev.metadata.actor_display_name ?? ""} ${ev.metadata.resource_display_name ?? ""} ${readableResource} ${wsLabel}`
         .normalize("NFC")
         .toLowerCase();
       return terms.every((term) => hay.includes(term));
     });
-  }, [decisionFilter, events, kind, locale, origin, search, workspaceFilter, workspaceLabel]);
+  }, [decisionFilter, events, kind, locale, origin, resourceIndex, search, workspaceFilter, workspaceLabel]);
 
   const recentMatches = filtered.slice(0, 25);
   const rowTimes = relativeTimeFormats(locale);
@@ -1028,7 +1027,7 @@ export function JournalView({
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <span>{locale === "fr" ? "Dernière page lue" : "Last page read"}</span>
           <time dateTime={lastPageReceipt.received_at}>
-            {new Date(lastPageReceipt.received_at).toLocaleString(locale === "fr" ? "fr-FR" : "en-US")}
+            {rowTimes.exact.format(new Date(lastPageReceipt.received_at))}
           </time>
           <TechDetailsButton
             label={locale === "fr" ? "Reçu de page" : "Page receipt"}

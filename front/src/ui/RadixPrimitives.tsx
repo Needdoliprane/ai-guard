@@ -3,7 +3,7 @@ import * as Switch from "@radix-ui/react-switch";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { Check, ChevronDown } from "lucide-react";
-import type { ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 import { cn } from "./cn.ts";
 
 export { Tabs, DropdownMenu };
@@ -93,6 +93,10 @@ export function RadixSelect({
   className?: string;
 }) {
   const current = options.find((o) => o.value === value);
+  const labelId = useId();
+  const displayed = current?.label ?? placeholder;
+  const name = ariaLabel?.trim();
+  const describeChoice = name && name !== displayed && !name.endsWith(" " + displayed);
   return (
     <DropdownMenu.Root modal={false}>
       <DropdownMenu.Trigger asChild disabled={disabled}>
@@ -100,13 +104,14 @@ export function RadixSelect({
           type="button"
           disabled={disabled}
           aria-label={ariaLabel}
+          aria-describedby={describeChoice ? labelId : undefined}
           className={cn(
             "inline-flex h-9 items-center justify-between gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 text-sm text-[var(--ink)] shadow-[var(--shadow-xs)] hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed",
             className,
           )}
         >
-          <span className={cn("truncate", !current && "text-[var(--ink-muted)]")}>
-            {current ? current.label : placeholder}
+          <span id={labelId} className={cn("truncate", !current && "text-[var(--ink-muted)]")}>
+            {displayed}
           </span>
           <ChevronDown className="h-4 w-4 shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
         </button>

@@ -1548,7 +1548,7 @@ export function SessionsView({
                         </Badge>
                       </td>
                       <td data-label={locale === "fr" ? "Ressources" : "Resources"} className="tabular-nums text-xs text-[var(--ink-secondary)]">
-                        {formatWorkspaceResourcesSummary(ws.resources)}
+                        {formatWorkspaceResourcesSummary(ws.resources, locale)}
                       </td>
                       <td data-label="Runtime" className="text-xs text-[var(--ink-secondary)]">
                         {ws.runtime_kind === "kubernetes" ? "Kubernetes" : "Docker"}
@@ -1824,7 +1824,7 @@ export function SessionsView({
                             <Badge tone="neutral">{ps.image_ref}</Badge>
                           </div>
                           <p className="text-xs text-[var(--ink-muted)] tabular-nums">
-                            {ps.hardening.cpus_millicores} mCPU · {ps.hardening.memory_mb} Mio RAM ·{" "}
+                            {ps.hardening.cpus_millicores} mCPU · {ps.hardening.memory_mb} {locale === "fr" ? "Mio" : "MiB"} RAM ·{" "}
                             {ps.exec_count} exec · {ps.checkpoint_count}{" "}
                             {locale === "fr" ? "sauvegardes" : "checkpoints"}
                           </p>
@@ -2837,7 +2837,7 @@ export function SessionsView({
         open={wsInspectTarget !== null}
         onClose={() => setWsInspectTarget(null)}
         title={wsInspectTarget?.label ?? (locale === "fr" ? "Détail du workspace" : "Workspace details")}
-        subtitle={wsInspectTarget ? formatWorkspaceResourcesSummary(wsInspectTarget.resources) : undefined}
+        subtitle={wsInspectTarget ? formatWorkspaceResourcesSummary(wsInspectTarget.resources, locale) : undefined}
         dataTestId="pw-inspection-drawer"
         summary={
           wsInspectTarget
@@ -2848,8 +2848,8 @@ export function SessionsView({
                 decisionTone: persistentWorkspaceStateTone(wsInspectTarget.state),
                 reason:
                   locale === "fr"
-                    ? `Génération #${wsInspectTarget.generation} · ${formatWorkspaceResourcesSummary(wsInspectTarget.resources)} · sans secret`
-                    : `Generation #${wsInspectTarget.generation} · ${formatWorkspaceResourcesSummary(wsInspectTarget.resources)} · zero-secret`,
+                    ? `Génération #${wsInspectTarget.generation} · ${formatWorkspaceResourcesSummary(wsInspectTarget.resources, locale)} · sans secret`
+                    : `Generation #${wsInspectTarget.generation} · ${formatWorkspaceResourcesSummary(wsInspectTarget.resources, locale)} · zero-secret`,
                 timestampIso: new Date(wsInspectTarget.updated_at * 1000).toISOString(),
                 primaryRefId: wsInspectTarget.workspace_id,
               }

@@ -324,11 +324,16 @@ export function parsePersistentWorkspaceUiTicketResponse(
   };
 }
 
-export function formatWorkspaceResourcesSummary(resources: PersistentWorkspaceResourcesV1): string {
-  const cpu = resources.cpu_millicores / 1000;
-  const ram =
-    resources.memory_mib % 1024 === 0
-      ? `${resources.memory_mib / 1024} GiB`
-      : `${resources.memory_mib} MiB`;
-  return `${cpu} vCPU · ${ram} · ${resources.storage_gib} GiB`;
+export function formatWorkspaceResourcesSummary(
+  resources: PersistentWorkspaceResourcesV1,
+  locale: "fr" | "en" = "en",
+): string {
+  const cpu = (resources.cpu_millicores / 1000).toLocaleString(locale === "fr" ? "fr-FR" : "en-US", {
+    useGrouping: false, maximumFractionDigits: 3,
+  });
+  const gib = locale === "fr" ? "Gio" : "GiB";
+  const ram = resources.memory_mib % 1024 === 0
+    ? `${resources.memory_mib / 1024} ${gib}`
+    : `${resources.memory_mib} ${locale === "fr" ? "Mio" : "MiB"}`;
+  return `${cpu} vCPU · ${ram} · ${resources.storage_gib} ${gib}`;
 }
