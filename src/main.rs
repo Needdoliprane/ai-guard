@@ -123,6 +123,8 @@ enum Command {
         #[arg(long)]
         ca_file: Option<PathBuf>,
     },
+    /// Native zero-shell container initialization and marker-file probes (distroless runtime).
+    ContainerInit(agentsandbox::container_init::ContainerInitArgs),
     #[command(flatten)]
     Operator(OperatorCommand),
 }
@@ -1677,6 +1679,9 @@ async fn run(matches: clap::ArgMatches) -> Result<()> {
         }
         Command::QualifyG07Subscription(args) => {
             agentsandbox::qualify_g07_oauth::run_cli(args)?;
+        }
+        Command::ContainerInit(args) => {
+            agentsandbox::container_init::execute(args)?;
         }
         Command::Healthcheck { url: urls, ca_file } => {
             anyhow::ensure!(urls.len() <= 8, "Healthcheck limité à huit destinations");

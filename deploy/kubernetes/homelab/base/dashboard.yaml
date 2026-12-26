@@ -18,7 +18,9 @@ spec:
         app.kubernetes.io/name: ai-guard
         app.kubernetes.io/component: dashboard
     spec:
+      runtimeClassName: gvisor
       automountServiceAccountToken: false
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -63,15 +65,20 @@ spec:
             limits:
               cpu: "500m"
               memory: "192Mi"
+              ephemeral-storage: "128Mi"
           readinessProbe:
-            exec:
-              command: ["agentsandbox", "healthcheck", "--url", "http://127.0.0.1:4000/healthz"]
+            httpGet:
+              path: /healthz
+              port: http
+              scheme: HTTP
             initialDelaySeconds: 2
             periodSeconds: 5
             timeoutSeconds: 5
           livenessProbe:
-            exec:
-              command: ["agentsandbox", "healthcheck", "--url", "http://127.0.0.1:4000/healthz"]
+            httpGet:
+              path: /healthz
+              port: http
+              scheme: HTTP
             initialDelaySeconds: 5
             periodSeconds: 10
             timeoutSeconds: 5

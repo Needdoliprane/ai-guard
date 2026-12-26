@@ -39,5 +39,5 @@ spec:
             - "/app/front"
           lifecycle:
             preStop:
-              exec:
-                command: ["/bin/sh", "-c", "sleep 5"]
+              sleep:
+                seconds: 5

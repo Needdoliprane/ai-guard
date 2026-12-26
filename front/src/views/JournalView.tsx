@@ -8,18 +8,13 @@ import { JOURNAL_MAX_EVENTS, LIVE_RETRY_DELAYS, LIVE_STABLE_MS } from "../journa
 import {
   humanEventKind,
   humanEventSource,
-  isOpaqueMachineId,
   humanGuardScopeLabel,
   humanResourceKind,
   humanResourceLabel,
   humanTenantName,
   relativeTimeFormats,
 } from "../human-display.ts";
-import {
-  collectDataWorkspaceOptions,
-  formatDataWorkspaceLabel,
-} from "../data-workspace-display.ts";
-import { eventCoverageLabel, formatAuditEventsCsv, formatAuditEventsMarkdown, journalResourceIndex } from "../export-format.ts";
+import { eventCoverageLabel, formatAuditEventsCsv, formatAuditEventsMarkdown, journalResourceIndex, journalWorkspaces } from "../export-format.ts";
 import { FILTER_ANNOUNCE_MS } from "../supervision-model.ts";
 import { useI18n } from "../i18n/index.tsx";
 import { Card, CardHeader } from "../ui/Card.tsx";
@@ -98,8 +93,10 @@ export function JournalView({
   const [kind, setKind] = useState<Kind | "all">("all");
   const [workspaceFilter, setWorkspaceFilter] = useState<string>("all");
   const allWorkspaces = useRef<HTMLButtonElement>(null);
-  const [scope, setScope] = useState<{ resource: HumanEvent["metadata"]["resource"]; label: string } | null>(null);
-  const scopeText = scope ? `${humanResourceKind(scope.resource.kind, locale)} · ${scope.label}` : "";
+  const [scope, setScope] = useState<{
+    resource: HumanEvent["metadata"]["resource"]; display_name?: string; index: number;
+  } | null>(null);
+  const scopeText = scope ? `${humanResourceKind(scope.resource.kind, locale)} · ${humanResourceLabel(scope, scope.index, locale)}` : "";
   const [selectedEvent, setSelectedEvent] = useState<{ event: HumanEvent; index: number } | null>(null);
 
   const [trendWindow, setTrendWindow] = useState<TrendWindow>("1h");
@@ -371,31 +368,23 @@ export function JournalView({
     }
   };
 
-  const workspaceOptions = useMemo(() => {
-    const choices = collectDataWorkspaceOptions(events.map((e) => e.metadata), locale);
-    const groups = new Map<string, string[]>();
-    for (const option of choices) {
-      const ids = groups.get(option.label) ?? [];
-      ids.push(option.id);
-      groups.set(option.label, ids);
-    }
-    const names = new Map<string, string>();
-    for (const [label, ids] of groups) {
-      if (ids.length > 1) ids.sort().forEach((id, i) => names.set(id, `${label} #${i + 1}`));
-    }
-    return choices.map((option) => ({ ...option, label: names.get(option.id) ?? option.label }));
-  }, [events, locale]);
-  const workspaceLabel = useMemo(() => {
-    const byId = new Map(workspaceOptions.map(({ id, label }) => [id, label]));
-    return (metadata: HumanEvent["metadata"]) =>
-      byId.get(metadata.data_workspace_id ?? "") ??
-      formatDataWorkspaceLabel(metadata.data_workspace_slug, metadata.data_workspace_id, locale);
-  }, [workspaceOptions, locale]);
+  const { options: workspaceOptions, label: workspaceLabel } = useMemo(
+    () => journalWorkspaces(events, locale),
+    [events, locale],
+  );
 
   const missingWorkspace = !loading && !error && workspaceFilter !== "all" &&
     !workspaceOptions.some((option) => option.id === workspaceFilter);
 
-  const resourceIndex = useMemo(() => journalResourceIndex(events), [events]);
+  const resourceIndex = useMemo(() => {
+    const indices = journalResourceIndex(events);
+    return (event: HumanEvent, fallback: number) => {
+      const row = event.metadata.resource;
+      return scope && row.kind === scope.resource.kind && row.resource_id === scope.resource.resource_id
+        ? scope.index
+        : indices(event, fallback);
+    };
+  }, [events, scope]);
   const filtered = useMemo(() => {
     const terms = search.normalize("NFC").toLowerCase().split(/\s+/).filter(Boolean);
     return events.filter((ev) => {
@@ -410,16 +399,16 @@ export function JournalView({
       if (!terms.length) return true;
       const kindLabel = humanEventKind(ev.metadata.kind, locale);
       const resource = ev.metadata.resource;
-      const readableResource = isOpaqueMachineId(resource.resource_id)
-        ? ""
-        : humanResourceLabel({ resource, display_name: ev.metadata.resource_display_name }, 0, locale);
+      const readableResource = humanResourceLabel(
+        { resource, display_name: ev.metadata.resource_display_name }, resourceIndex(ev, 0), locale,
+      );
       const wsLabel = workspaceLabel(ev.metadata) ?? "";
       const hay = `${kindLabel} ${ev.metadata.kind} ${ev.metadata.source} ${ev.metadata.actor_display_name ?? ""} ${ev.metadata.resource_display_name ?? ""} ${readableResource} ${wsLabel}`
         .normalize("NFC")
         .toLowerCase();
       return terms.every((term) => hay.includes(term));
     });
-  }, [decisionFilter, events, kind, locale, origin, search, workspaceFilter, workspaceLabel]);
+  }, [decisionFilter, events, kind, locale, origin, resourceIndex, search, workspaceFilter, workspaceLabel]);
 
   const recentMatches = filtered.slice(0, 25);
   const rowTimes = relativeTimeFormats(locale);
@@ -493,7 +482,7 @@ export function JournalView({
 
   const handleExportCsv = () => {
     const dateStamp = new Date().toISOString().slice(0, 10);
-    const csv = formatAuditEventsCsv(filtered, locale, resourceIndex);
+    const csv = formatAuditEventsCsv(filtered, locale, resourceIndex, workspaceLabel);
     triggerFileDownload(csv, `ai-guard-journal-${dateStamp}.csv`, "text/csv;charset=utf-8");
     toast.success(locale === "fr" ? "Export CSV propre téléchargé." : "Clean CSV export downloaded.");
   };
@@ -519,6 +508,7 @@ export function JournalView({
       workspaceName: humanTenantName(context, locale),
       exportedAtIso,
       resourceIndex,
+      workspaceLabel,
       filterSummary: filterParts.join(" · "),
     });
     triggerFileDownload(md, `ai-guard-journal-${dateStamp}.md`, "text/markdown;charset=utf-8");
@@ -965,7 +955,11 @@ export function JournalView({
                             size="sm"
                             onClick={() => {
                               setSelectedEvent(null);
-                              setScope({ resource: ev.metadata.resource, label: resLabel });
+                              setScope({
+                                resource: ev.metadata.resource,
+                                display_name: ev.metadata.resource_display_name,
+                                index: resourceIndex(ev, idx),
+                              });
                             }}
                           >
                             {locale === "fr" ? "Limiter" : "Limit"}
@@ -1033,7 +1027,7 @@ export function JournalView({
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <span>{locale === "fr" ? "Dernière page lue" : "Last page read"}</span>
           <time dateTime={lastPageReceipt.received_at}>
-            {new Date(lastPageReceipt.received_at).toLocaleString(locale === "fr" ? "fr-FR" : "en-US")}
+            {rowTimes.exact.format(new Date(lastPageReceipt.received_at))}
           </time>
           <TechDetailsButton
             label={locale === "fr" ? "Reçu de page" : "Page receipt"}

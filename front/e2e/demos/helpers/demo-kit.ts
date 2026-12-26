@@ -924,6 +924,16 @@ function createSessionHandle(args: {
 
     // Generate YouTube chapters.txt + synchronized subtitles.fr.srt (YouTube CC ready)
     const trimOffset = meta.trimStartSeconds && meta.trimStartSeconds > 0.3 ? meta.trimStartSeconds : 0;
+    const graphemes = new Intl.Segmenter("fr", { granularity: "grapheme" });
+    const subtitleDetail = (detail: string) => {
+      if (detail.length <= 130) return detail;
+      let end = 0;
+      for (const { index, segment } of graphemes.segment(detail)) {
+        if (index + segment.length > 127) break;
+        end = index + segment.length;
+      }
+      return detail.slice(0, end) + "…";
+    };
     const chapterLines: string[] = [`00:00 Ouverture — ${meta.title}`];
     const cueEntries: Array<{ startSec: number; title: string; detail: string }> = [
       { startSec: 0, title: meta.title, detail: meta.promise },
@@ -936,9 +946,16 @@ function createSessionHandle(args: {
       chapterLines.push(`${formatChapterTimestamp(adjusted)} ${s.title}`);
       cueEntries.push({ startSec: adjusted, title: s.title, detail: s.detail });
     }
-    writeFileSync(join(args.outDir, "chapters.txt"), `${chapterLines.join("\n")}\n`, "utf8");
 
-    const totalDur = Math.max(lastSec + 3, videoProbe?.duration_sec ?? lastSec + 4);
+    const totalDur = videoProbe?.duration_sec ?? lastSec + 4;
+    // One interval for both languages. Shorten the gap if less than 300 ms remain.
+    const cueEnds = cueEntries.map((cue, i) => {
+      const boundary = Math.min(totalDur, cueEntries[i + 1]?.startSec ?? totalDur);
+      const available = Math.floor(boundary * 1000) - cue.startSec * 1000;
+      if (!(available > 0)) throw new Error(`Invalid subtitle interval at cue ${i + 1}`);
+      return cue.startSec + (available - Math.min(150, Math.floor(available / 2))) / 1000;
+    });
+    writeFileSync(join(args.outDir, "chapters.txt"), `${chapterLines.join("\n")}\n`, "utf8");
     const fmtSrt = (sec: number): string => {
       const clamped = Math.max(0, sec);
       const h = Math.floor(clamped / 3600);
@@ -948,17 +965,15 @@ function createSessionHandle(args: {
       return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(sWhole).padStart(2, "0")},${String(Math.min(999, ms)).padStart(3, "0")}`;
     };
     const srtBlocks = cueEntries.map((cue, idx) => {
-      const nextStart = idx + 1 < cueEntries.length ? cueEntries[idx + 1]!.startSec : totalDur;
-      const endSec = Math.max(cue.startSec + 1.5, Math.min(totalDur, nextStart - 0.15));
-      const detailLine = cue.detail.length > 130 ? `${cue.detail.slice(0, 127)}…` : cue.detail;
+      const endSec = cueEnds[idx]!;
+      const detailLine = subtitleDetail(cue.detail);
       return `${idx + 1}\n${fmtSrt(cue.startSec)} --> ${fmtSrt(endSec)}\n${cue.title}\n${detailLine}\n`;
     });
     writeFileSync(join(args.outDir, "subtitles.fr.srt"), `${srtBlocks.join("\n")}`, "utf8");
     const srtEnBlocks = cueEntries.map((cue, idx) => {
-      const nextStart = idx + 1 < cueEntries.length ? cueEntries[idx + 1]!.startSec : totalDur;
-      const endSec = Math.max(cue.startSec + 1.5, Math.min(totalDur, nextStart - 0.15));
+      const endSec = cueEnds[idx]!;
       const stepTag = idx === 0 ? "[ai-guard · Opening]" : `[Step ${idx}/${Math.max(1, cueEntries.length - 1)}]`;
-      const detailLine = cue.detail.length > 130 ? `${cue.detail.slice(0, 127)}…` : cue.detail;
+      const detailLine = subtitleDetail(cue.detail);
       return `${idx + 1}\n${fmtSrt(cue.startSec)} --> ${fmtSrt(endSec)}\n${stepTag} ${cue.title}\n${detailLine}\n`;
     });
     writeFileSync(join(args.outDir, "subtitles.en.srt"), `${srtEnBlocks.join("\n")}`, "utf8");
@@ -972,16 +987,16 @@ function createSessionHandle(args: {
       meta.promise,
       "",
       `Mode démontré : ${meta.deploymentMode}`,
-      `Qualité : Full HD 1920×1080 · 30 fps · H.264 High (CRF 18, yuv420p, +faststart)${videoProbe ? ` · Durée : ${videoProbe.duration_sec.toFixed(1)} s` : ""}`,
+      videoProbe ? `Vidéo ${videoProbe.width}×${videoProbe.height}, ${videoProbe.duration_sec} s` : "Vidéo non mesurée",
       "",
       "## Chapitres",
       ...chapterLines,
       "",
-      "## Points démontrés (Zéro Mock · Zéro Triche)",
+      "## Éléments présentés",
       ...meta.highlights.map((h) => `- ${h}`),
       "",
       "## Vérification Quadruple-Oracle",
-      `- Verdict : ${verdict.pass ? "PASS" : "FAIL"} (0 erreur console, 0 violation CSP, 0 secret)`,
+      `- Résultat des observations ${verdict.pass ? "PASS" : "FAIL"}`,
       `- Sous-titres YouTube CC : subtitles.fr.srt (${cueEntries.length} segments synchronisés)`,
       "",
     ];
@@ -1010,14 +1025,12 @@ function createSessionHandle(args: {
       `- **Promesse cliente** : ${meta.promise}`,
       `- **Mode de déploiement** : ${meta.deploymentMode}`,
       `- **Cible réelle** : \`${meta.targetUrl}\``,
-      `- **Vidéo YouTube 1080p** : [demo.mp4](./demo.mp4) (\`1920×1080\`, H.264 High CRF 18, 30 fps, \`yuv420p\`, \`AAC 48 kHz\`, \`+faststart\`, vitesse humaine \`slowMo: 600ms\`, déjà connecté — zéro écran de login)`,
-      `- **Intégrité Zéro-Triche** : **Création manuelle à la caméra, zéro configuration importée** (zéro mock \`page.route\`, zéro \`test.skip\`, zéro pré-injection cachée)`,
+      videoProbe ? `- [Vidéo](./demo.mp4) ${videoProbe.width}×${videoProbe.height}` : "- Vidéo non mesurée",
       `- **Kit YouTube** : [thumbnail.png](./thumbnail.png) · [chapters.txt](./chapters.txt) · [subtitles.fr.srt](./subtitles.fr.srt) · [youtube-description.md](./youtube-description.md)`,
       `- **Date d’enregistrement** : \`${recordedIso}\``,
-      `- **Watchdog sécurité** : \`0\` erreur JS, \`0\` violation CSP \`style-src 'self'\`, \`localStorage === 0 && sessionStorage === 0\`, \`0\` secret`,
       `- **Commande de rejeu** : \`cd front && npx playwright test --config=playwright.demos.config.ts e2e/demos/${args.slug}.spec.ts\``,
       "",
-      "## Points démontrés (Zéro Mock · Zéro Triche)",
+      "## Éléments présentés",
       ...meta.highlights.map((h) => `- ${h}`),
       "",
       "## Étapes illustrées",

@@ -8,6 +8,7 @@ components:
   - ../../components/aifm-worker-v2-egress
   - ../../components/web-egress-mediator
   - ../../components/persistent-unleash-workspaces
+  - ../../components/cloud-cilium-egress
 patches:
   - path: gateway-pvc-patch.yaml
   - path: web-egress-sa-patch.yaml

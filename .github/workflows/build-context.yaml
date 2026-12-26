@@ -204,7 +204,16 @@ jobs:
           if timeout --signal=TERM --kill-after=15s 55m "$ENGINE_BIN" build \
             --file images/control.Dockerfile --build-arg CARGO_BUILD_JOBS=4 \
             --tag "$tag" . >"$RUNNER_TEMP/control-build.log" 2>&1; then
-            printf 'control_build=PASS\ncontrol_image_id=%s\n' "$("$ENGINE_BIN" image inspect --format '{{.Id}}' "$tag")" >>"$receipt"
+            cid=$("$ENGINE_BIN" create "$tag")
+            listing=$("$ENGINE_BIN" export "$cid" | tar -tf -)
+            "$ENGINE_BIN" rm -f "$cid" >/dev/null 2>&1 || true
+            for forbidden in bin/sh bin/bash usr/bin/sh usr/bin/bash usr/bin/apt usr/bin/apt-get usr/bin/curl usr/bin/wget usr/bin/nc usr/bin/python3; do
+              if printf '%s\n' "$listing" | grep -Eq "^(\./)?${forbidden}$"; then
+                printf 'control_distroless_zero_shell=FAIL (%s)\n' "$forbidden" >>"$receipt"
+                exit 1
+              fi
+            done
+            printf 'control_build=PASS\ncontrol_distroless_zero_shell=PASS\ncontrol_image_id=%s\n' "$("$ENGINE_BIN" image inspect --format '{{.Id}}' "$tag")" >>"$receipt"
           else
             rc=$?
             printf 'control_build=FAIL\ncontrol_build_rc=%s\n' "$rc" >>"$receipt"

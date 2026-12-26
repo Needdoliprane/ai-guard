@@ -518,7 +518,11 @@ export function UsageView({
                               {formatGibSeconds(alloc.memory_byte_nanoseconds, locale)}
                             </td>
                             <td data-label={t("date")}>
-                              <RelativeTime iso={alloc.finished_at} className="text-xs text-[var(--ink-muted)]" />
+                              {Number.isFinite(Date.parse(alloc.finished_at)) ? (
+                                <RelativeTime iso={alloc.finished_at} className="text-xs text-[var(--ink-muted)]" />
+                              ) : (
+                                <span>{alloc.finished_at} · {locale === "fr" ? "UTC du registre" : "Ledger UTC"}</span>
+                              )}
                             </td>
                             <td data-label={t("actions")} className="text-right">
                               <TechDetailsButton

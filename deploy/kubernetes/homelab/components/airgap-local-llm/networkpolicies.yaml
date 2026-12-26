@@ -78,11 +78,19 @@ spec:
     - Egress
   egress:
     - to:
-        - podSelector: {}
+        - podSelector:
+            matchLabels:
+              ai-guard.ovpt.io/component: persistent-unleash-workspace
+      ports:
+        - protocol: TCP
+          port: 3000
     - to:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: traefik
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
       ports:
         - protocol: TCP
           port: 443

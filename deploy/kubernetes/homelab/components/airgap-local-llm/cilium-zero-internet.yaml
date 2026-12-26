@@ -1,0 +1,18 @@
+# M299-B3: Explicit Cilium eBPF zero-Internet egressDeny for all `ai-guard-airgap`
+# control-plane pods (`gateway`, `dashboard`, `ingress`). Keeps zero L4 port 53 rules
+# so CLD-011 CCNP `ovtp-airgap-dns-l7` remains the sole Airgap DNS authority.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: ai-guard-airgap-deny-world
+  namespace: ai-guard-airgap
+  labels:
+    app.kubernetes.io/name: ai-guard
+    ovtp.io/stack: airgap
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: ai-guard
+  egressDeny:
+    - toEntities:
+        - world

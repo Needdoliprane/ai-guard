@@ -134,9 +134,9 @@ const MESSAGES = {
     next: "Suivant",
 
     // Health, Simulator, Wizards, Opt-in AI, Export & Onboarding
-    systemHealth: "Santé du système",
-    healthHealthy: "Système opérationnel",
-    healthDegraded: "État dégradé",
+    serviceVersions: "Versions des services",
+    versionsAgree: "Versions concordantes",
+    versionsUnconfirmed: "Versions à vérifier",
     healthChecking: "Vérification…",
     simulateActionCta: "Tester une action",
     simulateActionTitle: "Cette action serait-elle autorisée ?",
@@ -528,9 +528,9 @@ const MESSAGES = {
     back: "Back",
     next: "Next",
 
-    systemHealth: "System Health",
-    healthHealthy: "System healthy",
-    healthDegraded: "Degraded status",
+    serviceVersions: "Service versions",
+    versionsAgree: "Matching versions",
+    versionsUnconfirmed: "Check versions",
     healthChecking: "Checking…",
     simulateActionCta: "Test an action",
     simulateActionTitle: "Would this action be allowed?",

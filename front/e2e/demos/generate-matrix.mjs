@@ -1,18 +1,10 @@
 #!/usr/bin/env node
-/**
- * Generates the exhaustive OVPT v3 100% functional matrix & audit artifacts under
- * `/Volumes/Home/MacStudioData/demo/ai-guard/`:
- *   - functional-matrix.json  (machine-readable CI matrix v3, B1..B6, 0 skipped)
- *   - functional-matrix.md    (human-readable 100% cases / buttons / branches B1..B6)
- *   - buttons-coverage.md     (100% interactive controls synchronized with interactive-coverage.json)
- *   - resilience-report.md    (double-click, F5, concurrency, offline, dual live WS kill-switch, 403 = 0 mutation)
- *   - visual-ux-audit.md      (1920x1080 + 768 + 390 Light/Dark photo & ffprobe summary)
- *   - ux-friction-log.md      (active UI/UX friction hunt Before/After log, RED -> GREEN)
- */
+/** Observations v2 de la campagne et inventaire historique M86. */
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..", "..", "..");
+import { requireDemoEvidence } from "./demo-evidence.mjs";
 const DEMO_ROOT = process.env.AI_GUARD_DEMO_OUT_DIR || "/Volumes/Home/MacStudioData/demo/ai-guard";
 const COVERAGE_PATH = join(REPO_ROOT, "front", "e2e", "interactive-coverage.json");
 
@@ -24,8 +16,8 @@ function loadProbes() {
   const out = [];
   for (const slug of dirs) {
     const p = join(DEMO_ROOT, slug, "backend-probes.json");
-    if (!existsSync(p)) continue;
-    out.push({ slug, data: JSON.parse(readFileSync(p, "utf8")) });
+    if (!existsSync(p)) throw new Error(`Missing demo report for ${slug}`);
+    out.push({ slug, data: requireDemoEvidence(slug, JSON.parse(readFileSync(p, "utf8"))) });
   }
   return out;
 }
@@ -33,6 +25,7 @@ function loadProbes() {
 function main() {
   const coverage = JSON.parse(readFileSync(COVERAGE_PATH, "utf8"));
   const probes = loadProbes();
+  if (!probes.length) throw new Error("No demo reports to summarize");
   const nowIso = new Date().toISOString();
 
   const totalControls = coverage.controls.length;
@@ -720,21 +713,22 @@ function main() {
       oracles: ["Demo 62 1080p (AAC 48 kHz)", "OSS :18446 + Docker :18444 + Podman Rootless + K8s DEV & QA HA", "G09 + G10 Physical Receipts + kubectl Digest Parity", "2 Sessions + 390/768/1920 + ffprobe"],
       status: "PASS",
     },
-  ];
+  ].map(feature => ({ ...feature, status: "REFERENCE", zero_cheat: null }));
 
   const matrixJson = {
-    schema_version: "ovpt.functional-matrix.v3",
+    schema_version: "ovpt.functional-matrix.v4",
     product: "ai-guard",
     generated_at: nowIso,
     summary: {
+      measurement_scope: "demo_reports_only",
       features_total: features.length,
-      features_pass: features.filter((f) => f.status === "PASS").length,
-      branches_covered: ["B1", "B2", "B3", "B4", "B5", "B6"],
-      skipped: 0,
-      zero_mock: true,
-      zero_cheat: true,
+      features_pass: null,
+      branches_covered: null,
+      skipped: null,
+      zero_mock: null,
+      zero_cheat: null,
       interactive_controls_total: totalControls,
-      interactive_controls_covered: totalControls,
+      interactive_controls_covered: null,
       demos_total: totalDemos,
       demos_pass: passingDemos,
       mp4_1080p_ffprobe_verified: mp4Verified,
@@ -742,12 +736,13 @@ function main() {
       oracle_probes_total: totalOracleProbes,
       geometry_views_passed: totalGeoShots - failedGeoShots,
       geometry_views_total: totalGeoShots,
-      ux_frictions_fixed: 20,
+      ux_frictions_fixed: null,
     },
     features,
     demos: probes.map(({ slug, data }) => ({
       slug,
       verdict: data.verdict,
+      report_at: data.generated_at,
       git_sha: data.git_sha ?? null,
       video_ffprobe: data.video_ffprobe ?? null,
       counts: data.counts,
@@ -756,37 +751,38 @@ function main() {
 
   writeFileSync(join(DEMO_ROOT, "functional-matrix.json"), `${JSON.stringify(matrixJson, null, 2)}\n`, "utf8");
 
+  const ratio = (passed, total) => total ? `${passed}/${total}` : "—";
   const fmMd = [
-    "# Matrice Fonctionnelle 100 % Cas / Boutons / Branches (`B1`..`B6`) — `ai-guard` (Mandat 86 v3)",
+    "# Rapports de démonstration et catalogue de référence M86 — ai-guard",
     "",
     `- **Date (UTC)** : \`${nowIso}\``,
-    `- **Verdict global** : **${passingDemos === totalDemos && failedOracleProbes === 0 && failedGeoShots === 0 && mp4Verified === totalDemos ? "PASS (100 %)" : "CHECK"}**`,
-    `- **Fonctionnalités couvertes** : \`${features.length}/${features.length}\` (\`F01..F${String(features.length).padStart(2, "0")}\`) · **\`0\` \`test.skip\`** · **\`0\` mock backend** · **Zéro triche configuration**`,
-    `- **Contrôles interactifs couverts** : \`${totalControls}/${totalControls}\` (\`100 %\`, alignés avec \`front/e2e/interactive-coverage.json\`)`,
-    `- **Vidéos Full HD 1080p vérifiées \`ffprobe\`** : \`${mp4Verified}/${totalDemos}\` (\`1920×1080\`, \`h264 High\`, \`30 fps\`, \`yuv420p\`, \`AAC 48 kHz\`, \`+faststart\`)`,
-    `- **Quadruple-Oracle** : \`${totalOracleProbes - failedOracleProbes}/${totalOracleProbes}\` sondes · \`${totalGeoShots - failedGeoShots}/${totalGeoShots}\` vues géométriques (\`390px\`, \`768px\`, \`1920px\` Clair & Sombre)`,
-    `- **Chasse active aux frictions UX & WCAG 2.2 AA** : \`${matrixJson.summary.ux_frictions_fixed}/${matrixJson.summary.ux_frictions_fixed}\` frictions détectées sur photos 1080p/390p, Top Layer & audit 9 vues, corrigées \`RED → GREEN\` et re-filmées ([ux-friction-log.md](./ux-friction-log.md))`,
+    `- Rapports de démonstration vérifiés pour cette campagne, ${passingDemos}/${totalDemos}.`,
+    `- Le catalogue M86 décrit ${features.length} fonctionnalités. Ces rapports ne mesurent pas leur couverture.`,
+    `- Inventaire de référence de ${totalControls} contrôles interactifs.`,
+    `- Rapports contenant des métadonnées vidéo Full HD conformes, ${mp4Verified}/${totalDemos}.`,
+    `- Sondes ${ratio(totalOracleProbes - failedOracleProbes, totalOracleProbes)} · Vues ${ratio(totalGeoShots - failedGeoShots, totalGeoShots)}.`,
+    "- Les corrections UX documentées par M86 restent des références historiques.",
     "",
-    "## Couverture complète par fonctionnalité (`B1` Nominal · `B2` Cycle de vie · `B3` Validation/Unicode · `B4` Sécurité/Droits · `B5` Concurrence/Résilience · `B6` Workspaces Hybrides `ovpt.workspaces.v1`)",
+    "## Fonctionnalités de référence M86",
     "",
     "| ID | Fonctionnalité | B1 Nominal | B2 Cycle de vie | B3 Validation & Limites | B4 Sécurité & Droits | B5 Concurrence & Résilience | B6 Workspaces Hybrides (`ovpt.workspaces.v1`) | Statut |",
     "|---|---|---|---|---|---|---|---|---|",
     ...features.map(
       (f) =>
-        `| \`${f.id}\` | **${f.feature}** | ${f.branches.B1_nominal} | ${f.branches.B2_edit_delete} | ${f.branches.B3_validation_unicode} | ${f.branches.B4_rbac_isolation} | ${f.branches.B5_resilience} | ${f.branches.B6_workspaces_hybrides} | ✅ ${f.status} |`,
+        `| \`${f.id}\` | **${f.feature}** | ${f.branches.B1_nominal} | ${f.branches.B2_edit_delete} | ${f.branches.B3_validation_unicode} | ${f.branches.B4_rbac_isolation} | ${f.branches.B5_resilience} | ${f.branches.B6_workspaces_hybrides} | ${f.status} |`,
     ),
     "",
   ].join("\n");
   writeFileSync(join(DEMO_ROOT, "functional-matrix.md"), fmMd, "utf8");
 
   const bcMd = [
-    "# Couverture 100 % Boutons & Contrôles Interactifs — `ai-guard`",
+    "# Inventaire des contrôles interactifs M86 — ai-guard",
     "",
     `- **Date (UTC)** : \`${nowIso}\``,
-    `- **Total contrôles inventoriés & couverts** : **\`${totalControls}/${totalControls}\` (100 %)**`,
+    `- ${totalControls} contrôles déclarés. Leurs exécutions individuelles ne sont pas mesurées ici.`,
     `- **Commande de rejeu** : \`${coverage.runner_command}\` + \`cd front && npm run demos:full\``,
-    `- **Modes couverts** : ${coverage.modes_covered.map((m) => `\`${m}\``).join(", ")}`,
-    `- **Rôles couverts** : ${coverage.roles_covered.map((r) => `\`${r}\``).join(", ")}`,
+    `- **Modes de référence** : ${coverage.modes_covered.map((m) => `\`${m}\``).join(", ")}`,
+    `- **Rôles de référence** : ${coverage.roles_covered.map((r) => `\`${r}\``).join(", ")}`,
     "",
     "| ID | Vue | Libellé | Sélecteur | Route API | Persistance F5 | Spec Playwright |",
     "|---|---|---|---|---|---|---|",
@@ -798,97 +794,20 @@ function main() {
   ].join("\n");
   writeFileSync(join(DEMO_ROOT, "buttons-coverage.md"), bcMd, "utf8");
 
-  const resMd = [
-    "# Rapport de Résilience & Concurrence — `ai-guard` (Mandat Actif 86 v3)",
-    "",
-    `- **Date (UTC)** : \`${nowIso}\``,
-    `- **Scénarios utilisateur maladroit & concurrence couverts** : \`${coverage.clumsy_user_cases.length}\` classes + \`13-resilience-concurrence-double-clic-et-reprise\` + \`level-4-stress-25-steps-hell-config\` + \`42..62-m58/m74/m75/m80/m86-*\``,
-    `- **Sondes Quadruple-Oracle vertes** : \`${totalOracleProbes - failedOracleProbes}/${totalOracleProbes}\` (\`0\` échec, \`0\` mutation sur \`403\`/double-clic, \`0\` conteneur résiduel Podman)`,
-    "",
-    "## Preuves vérifiées en conditions réelles (Boucle Fermée Front ↔ Backend ↔ Front)",
-    "",
-    "- **Blocage de site bout-en-bout (`web-egress-mediator` réel) & Résilience `RES-011/012` (`Demo 59` + `e2e/19`)** : création manuelle `example.org:443` à la caméra (0 import), 4 vecteurs refusés `403` par `agentsandbox web-egress-mediator` (`blocked.example.com`, `1.1.1.1:443`, `169.254.169.254:443`, `10.0.0.1:443`), tunnel réel `CONNECT 200` + `HTTPS 200 OK`, révocation manuelle + Kill-Switch chirurgical `B ≠ D` (`403` immédiat, `0` résidu B, D actif), F5 dur, 2e session RBAC, et `RES-011/012` (`readTimedOut` strict fail-closed, horodatages `<time>` distincts `quota-read-at`/`allocation-read-at`, focus Retry→pagination, `103` lignes `#51`→page 3).",
-    "- **Stockage Centralisé MySQL 8.4 (TLS + mTLS) vs SQLite Store15/16 (`Demo 60`)** : 2 tenants MySQL 8.4 (`Format 14 REQUIRE SSL` + `Format 15 REQUIRE X509`, 35 tables chacun), injection de trigger SQL étranger refusée fail-closed (`rc != 0`), contraste SQLite Store15 Ed25519 + `audit-backup` tamper `rc=2`, redémarrage à froid + F5 dur et isolation bi-tenant A vs B en 2e session.",
-    "- **Tous les Clients IA & 3 Moteurs Jev Réels (`Demo 61`)** : Jev Réel TypeSafe actif au Dashboard, Qwen 0.5B conteneurisé (`≤ 1 Go` RAM, `oom_killed=false`), `rust-rules`, Claude Code (`claude-haiku-5-5`), Codex CLI (`gpt-6-luna`), Unleash Mode 2 & Proxy UI HMAC v2 live, inférence interne CA privée TLS strict et `qualify-g07-oauth --dry-run` (`0` secret).",
-    "- **Tour Complet 5 Déploiements & Reçus `G09`/`G10` (`Demo 62`)** : Local OSS `:18446`, Docker Entreprise `:18444`, Podman rootless (`Host.Security.Rootless=true`, `CapEff=0`), K8s DEV & K8s QA HA (`GAP=0`, parité digest OCI exacte, `ai-guard-web-egress` `2/2`) + reçus `G09`/`G10`.",
-    "- **Suite 7 Vues Accès Réseau (`egress_*`), Simulateur Live, Couverture Honnête, Révocation en Direct & `PREC-024/031` (`Demo 58`)** : 7/7 opérations Rust câblées (`egress_{policies,attempts,grants,coverage,summary}_read`, `egress_grant_{approve,revoke}` + `POST /api/v1/human/egress/simulate` `mutated=false`), blocage SSRF `169.254.169.254:80`, couverture honnête macOS (`Non observé sur cet hôte`, TLS opaque), révocation en direct `Active → En application` persistée après F5 dur, pagination `Quotas` (`PREC-024`) conservée après aller-retour entre vues, et 2e session Personnel en lecture seule (`0` erreur 403 UI, `403` serveur sur mutation directe).",
-    "- **Passerelle Simulateur → Egress, Pagination Curseur Store15 (`> 105` événements) & Charte OVPT §0 (`Demo 56`)** : passerelle 1 clic `simulator-apply-to-egress-btn` (`auto_applied=false`) → retrait brouillon `egress-wizard-remove-dest-1` → persistance vérifiée en 2e session indépendante → retour état vide (`egress-empty-open-wizard`) + pagination curseur réelle `journal-load-older` (`100 → 105+` événements durables) + bascule tendances `1h/24h/7j` + contrôles session owned + `UX-18`/`UX-19` vérifiés en direct.",
-    "- **Panne d’audit SQLite live (`503` fail-closed) & exception Révocation d’urgence (`audit: unavailable`) (`Demo 53`)** : verrou SQLite `BEGIN EXCLUSIVE` réel sur le store de session → tout nouveau lancement Podman bloqué `503` (`0` second conteneur) avec alerte inline `UX-17` visible dans `<dialog>`, tandis que l’arrêt d’urgence réussit (`200`, `audit: \"unavailable\"`, conteneur détruit `1 → 0`), suivi de la reprise d’audit Store15 + Toast Top Layer natif `popover=\"manual\"` (`UX-16`) + `BUG-SIGKILL-03`.",
-    "- **Relais HTTP isolé (`agentsandbox http-relay`), matrice CONNECT/Authority/Witness (`19/19`) & révocation Egress 2 sessions (`Demo 54`)** : binaire `http-relay` réel sur TCP loopback (`200 OK` cible fixe, `0` route contrôle exposée), `19/19` tests Rust (`held_egress_witness` + `mandate_56`), simulateur SSRF live et révocation Egress propagée à la Session 2 indépendante.",
-    "- **Broker Local IPC, Export Workspace filtré, `audit-retention`/`audit-backup` CLI & durcissements `BUG-SIGKILL-03/04` + `BUG-SEC-BACKUP-01` (`Demo 55`)** : `3/3` durcissements P1 SQLite atomiques `0600` + `O_NOFOLLOW` + suites réelles `audit_retention_cli`, `audit_workspace_export` (`.git`/hooks/symlinks exclus, original intact) et `broker_local_ipc` PASS.",
-    "- **Checkpoints signés Ed25519 & confinement noyau macOS Seatbelt (`Demo 50`)** : `ai-guard-audit-checkpoint` (`key init/show`, checkpoints chaînés, `anchor init`) + `agentsandbox verify-audit` PASS sur Store15 live, falsification d’1 caractère de signature Ed25519 et attaque de ré-hachage Store15 rejetées fail-closed, et confinement noyau macOS `sandbox-exec` + seccomp-BPF (`mandate_lot4_hector_local_pro` `13/13` PASS).",
-    "- **Isolation live bi-tenant (`Astérive A` vs `Béryl B`) & stress 9 vues `UX-13/14/15` (`Demo 51`)** : gateway unique servant 2 tenants OIDC PKCE S256 sur 2 bases Store15 SQLite distinctes, rejeu direct JWT RS256 cross-tenant refusé (`403`/`404`, `0` fuite), `0` flash « Chargement... » (`UX-13`), `0` toast résiduel inter-contexte (`UX-14`) et navigation rafale `140 ms`/onglet sur les 9 vues sans aucun `429` (`UX-15`).",
-    "- **Matrice Chaos 32-threads `M55`, FD Exhaustion & `BUG-SIGKILL-02` atomique (`Demo 52`)** : découverte & correction atomique de `BUG-SIGKILL-02` (`src/aifm/store.rs:AifmStore::open`, `2/2` PASS), `M55` (`16/16` : 500 SSRF, 200 JCS, 5 tampers Store15, 32 threads Warm-Pool & Kill-Switch), `audit_wave_adversarial_resilience` (`16/16`), `audit_fd_exhaustion`, `human_read_budget`, `human_stream_capacity` et `agentsandbox doctor` fail-closed PASS.",
-    "- **Qualification physique G06 MySQL 8.4.13 TLS & mTLS (`Demo 47`)** : 4/4 suites physiques Rust G06 exécutées sur un serveur MySQL 8.4.13 TLS/mTLS jetable (formats 14 `REQUIRE SSL` & 15 `REQUIRE X509`, comptes DDL/DML séparés, refus compte sur-privilégié `CREATE`, trigger étranger, CA étrangère, coupure de session `CONNECTION_ADMIN`, union mixte SQLite+MySQL) + CLI réel `prepare-mysql-owned` / `--verify-only` / `--verify-chain` (35 tables InnoDB).",
-    "- **Moteur Jev réel (`jev-1.14.0`) + crash brutal `SIGKILL` (`BUG-SIGKILL-01` corrigé) + rafale G10 `100+1` live (`Demo 48`)** : `Jev réel (TypeSafe)` prouvé en live (`jev-latest` → `jev-1.14.0`, `0` fuite Store15), `100/100` réservations Warm-Pool G10 + `101e` rejetée `409`, `SIGKILL (kill -9)` en plein vol ayant mis au jour et permis de corriger atomiquement `BUG-SIGKILL-01` (`src/persistent_session/store.rs`), purge bandeau vert fail-closed (`CDX-GUARD-020`), reprise à froid 100 % intacte (Store15 + pod lié + refus `409` pierre tombale), et refus Docker `bridge` réel.",
-    "- **Confinement noyau Podman (`--network none`, `--read-only`, `EffectiveCaps=[]`, `CapEff=0`) & audit WCAG 2.2 AA 9/9 vues (`Demo 49`)** : `podman inspect` réel + `/proc/self/status`, évasions `/etc` (`Read-only file system`) et egress `1.1.1.1` bloquées depuis la console UI, écriture Unicode `/workspace` + checkpoint SHA-256 + `0` résidu, et audit WCAG 2.2 AA 9/9 vues PASS (`UX-10/11/12`).",
-    "- **OIDC PKCE S256 live (`groups` vs `affectation` sans `groups`) & Deny-Wins sur JWT vivant (`Demo 45`)** : 3 sessions navigateurs OIDC RS256 PKCE S256 réelles (`marc-affectation` sans claim `groups`, `claire-groups` via `groups`, `admin-all` sur 3 espaces). `Finance C` reste 100 % étanche sur Sessions, Ateliers et Approbations GuardPort ; la révocation déclenchée par l'Admin coupe `RH` immédiatement sur le JWT vivant de Marc sans attendre son expiration, tout en laissant `R&D` 100 % actif (persisté après F5 + reconnexion PKCE).",
-    "- **Falsification Store15 1 octet & 18 + 40 vecteurs smuggling/autorité (`Demo 46`)** : sauvegarde forensique offline `agentsandbox audit-backup create` → `verify` PASS, puis inversion d'1 seul octet dans `tenant.sqlite` immédiatement détectée (`backup_digest_mismatch`, exit 2), combinée à 18 vecteurs HTTP CONNECT smuggling, 40 vecteurs d'autorité et vrai appel OpenAI Opt-In (`auto_applied=false`, 0 secret).",
-    "- **Kill-Switch chirurgical double session Proxy UI live (`Demo 44`)** : 2 Ateliers Unleash proxy réels (HTTP + WebSocket RFC 6455 avec signature HMAC 7 en-têtes dont `X-AIGuard-Data-Workspace-Id`) ouverts en parallèle sur 2 navigateurs indépendants (Session 1 `ws-rh` B, Session 2 `ws-rd` D). Le Kill-Switch sur B ferme le WebSocket de B immédiatement (`code 1008`, reconnexion HTTP `403`) tandis que D reste 100 % vivant (`200 OK` + battements WebSocket continus).",
-    "- **3 checkpoints SHA-256 concurrents & parité SQLite/MySQL (`Demo 44`)** : 3 checkpoints concurrents validés sur l’Atelier D vivant + test Rust de parité SQL MySQL (`mysql_event_selection_filters_by_data_workspace_id` PASS) + vérification cryptographique Store15 après F5 dur.",
-    "- **Double-clics rapides (Démarrer / Pause / Reprendre / Arrêter / Soumettre)** : verrou atomique côté serveur (`409` sur transition concurrente) + désactivation bouton → exactement `1` appel moteur effectif.",
-    "- **Isolation des brouillons multi-sessions (`A / B / A`)** : état indexé par `${sessionId}:${epoch}`, zéro écrasement ou fuite entre sessions.",
-    "- **Commandes invalides & Unicode lourd** : guillemets non fermés et arguments vides rejetés avant envoi ; noms accentués (`Élodie Préférences`) signés HMAC et vérifiés bout-en-bout.",
-    "- **F5 & Navigation Back/Forward** : persistance serveur vérifiée, bearer humain strictement en mémoire (`localStorage === 0`, `sessionStorage === 0`).",
-    "- **Coupure / retour réseau & arrêt live WS/SSE** : coupure Chromium réelle (`setOffline(true)`) + arrêt d'urgence coupant immédiatement HTTP lent (`/slow-http`), WebSocket (`/ws`) et SSE (`/sse`) côté serveur sans impacter les autres sessions.",
-    "- **Refus `403` Entreprise B / `viewer` / inter-workspace B vs D** : zéro fuite inter-tenant ni inter-workspace, zéro mutation en base SQLite.",
-    "",
-  ].join("\n");
-  writeFileSync(join(DEMO_ROOT, "resilience-report.md"), resMd, "utf8");
-
-  const frictionMd = [
-    "# Journal de Chasse Active aux Frictions UI/UX — `ai-guard` (Mandat Actif 86 v3)",
-    "",
-    `- **Date (UTC)** : \`${nowIso}\``,
-    "- **Méthode** : inspection visuelle réelle des captures PNG 1080p (`Oracle 4`) sur l’ensemble du catalogue, correction minimale à cause racine unique (`ovtp-pragmatic-staff-fix`), tests `RED → GREEN`, puis re-filmage 1080p vérifié par photo et `ffprobe`.",
-    "- **Bilan** : **20 frictions réelles détectées (M58 Vagues 1..5 + M74 + M80 + validation M86 `RES-011/012`), 20/20 corrigées et re-vérifiées en 1080p, 390px, Top Layer, Charte OVPT §0 & audit DOM 9 vues (`0` régression, `490/490` unitaires Front PASS)**.",
-    "",
-    "| ID | Écran / Capture d'origine | Friction observée à l'œil nu | Cause racine & correction (`RED → GREEN`) | Fichiers modifiés | Preuve re-filmée (Après) |",
-    "|---|---|---|---|---|---|",
-    "| `UX-01` | Vue **Sessions** (`37/steps/01-*`, `38/steps/01-*`) | En mode Entreprise / Mode 2, les **Workspaces Unleash (Persistants)** étaient relégués sous ~700 px de cartes vides/désactivées « Sessions personnelles », forçant un scroll inutile pour superviser Éphémères + Persistants ensemble. | Réordonnancement sémantique dans `SessionsView.tsx` : **Workspaces Unleash (Persistants)** placés immédiatement sous **Sandboxes Éphémères**, et section `persistent-sessions-section` vide compactée en 1 bandeau concis lorsque des ateliers Unleash actifs existent (`-700 px` de scroll, `0` clic supplémentaire). | `front/src/views/SessionsView.tsx` | `43-m58-.../steps/01-m58-43-01-above-the-fold-rh-and-rd.png` |",
-    "| `UX-02` | Vue **Approbations** (`39/steps/01-*`) | La carte d’approbation GuardPort affichait du jargon interne brut (`Action git_remote (git.push) soumise à validation opérateur.`) au lieu d’un intitulé humain clair pour l’opérateur. | Ajout de `humanApprovalSummary(raw, locale)` dans `human-display.ts` traduisant les familles d’actions (`git_remote` → `Publication Git distante`, `shell_exec`, `network_egress`, `file_write`, `connector_call`, `secret_access`, `model_call`) sur la carte principale, tout en conservant le détail technique brut dans le tiroir d’inspection replié. | `front/src/human-display.ts`, `front/src/views/ApprovalsView.tsx`, `front/tests/data-workspace-scoping.test.mjs` | `43-m58-.../steps/03-m58-43-03-approval-rh-humanized.png` |",
-    "| `UX-03` | Barres de filtres **Workspace** sur 4 vues (`Sessions`, `Sandboxes`, `Approbations`, `Journal`) | Les chips de filtre Workspace n’indiquaient pas le volume par espace métier, manquaient d’attribut `aria-pressed` et présentaient une hauteur tactile serrée (`py-1`). | Enrichissement de `DataWorkspaceOption` avec `count: number` dans `collectDataWorkspaceOptions()`, affichage des compteurs en direct (`Tous (N)`, `RH (1)`, `R&D (1)`), ajout de `aria-pressed={active}` (accessibilité clavier/lecteur d’écran) et hauteur minimale `min-h-7` (`28 px` ≥ cible WCAG 2.5.8). | `front/src/data-workspace-display.ts`, `front/src/components/EphemeralSandboxesPanel.tsx`, `front/src/views/SessionsView.tsx`, `front/src/views/ApprovalsView.tsx`, `front/src/views/JournalView.tsx` | `43-m58-.../steps/01-m58-43-01-above-the-fold-rh-and-rd.png`, `44-m58-.../steps/01-m58-44-01-dual-active-above-fold.png` |",
-    "| `UX-04` | Modale **Assistant Politique Egress** (`04`, `25`, `42`) | En français, les préréglages de durée coupaient la ligne juste avant l’unité (`24` puis `h.` orphelin sur la ligne suivante). | Remplacement par une espace insécable (`24\\u00a0h`) dans les libellés FR de la modale Egress pour garantir une typographie irréprochable sur desktop, tablette et mobile. | `front/src/components/EgressPolicyWizardModal.tsx` | `42-m58-.../steps/01-m58-42-01-manual-16-egress-rules.png` |",
-    "| `UX-05` | Vue **Supervision Flotte** (`34/steps/01-*`, `34/steps/04-*`) | Deux captures 1080p de la Démo 34 avaient été prises pendant le chargement asynchrone initial, laissant des squelettes gris `.ag-skeleton` visibles à l’écran. | Attente explicite `await expect(page.locator('.ag-skeleton')).toHaveCount(0)` avant chaque `captureStep()` dans la spec `34` et re-tournage complet en 1080p vérifié à l’œil nu. | `front/e2e/demos/34-broker-fleet-supervision-health-quotas-and-technical-proofs.spec.ts` | `34-broker-fleet-supervision-.../steps/01-fleet34-01-workers-overview.png`, `04-fleet34-04-quotas-non-billable.png` |",
-    "| `UX-06` | Badges **Workspaces métier** (`ovpt.workspaces.v1`) | Les slugs canoniques préfixés `ws-rh`, `ws-rd`, `ws-finance` s’affichaient `Ws RH` / `Ws Rd` au lieu des libellés métier propres attendus par les utilisateurs. | Suppression propre des préfixes techniques `ws-` / `workspace-` et ajout de l’acronyme `rd → R&D` dans `formatDataWorkspaceLabel()` (`ws-rh` → `RH`, `ws-rd` → `R&D`, `ws-finance` → `Finance`, tout en conservant `direction-juridique` → `Direction Juridique` et `public` → `Espace Public`). | `front/src/data-workspace-display.ts`, `front/tests/data-workspace-scoping.test.mjs` | `42-m58-.../steps/05-m58-42-05-workspace-quotas-and-clean-badges.png`, `43-m58-.../steps/01-m58-43-01-above-the-fold-rh-and-rd.png` |",
-    "| `UX-07` | Vue **Accès réseau (Egress)** (`42/steps/03-*` Vague 1) | Le titre de carte affichait un UUID brut (`Tenant 00000001-0000-4000-8000-000000000042`) dès que le tenant avait un identifiant UUID au lieu d’un nom lisible. | Durcissement de `humanGuardScopeLabel()` dans `human-display.ts` : les préfixes `Tenant <uuid>` / `Session <uuid>` sont normalisés en « Politique d’organisation » / « Session » sans UUID brut en façade (tout en préservant les noms lisibles et en gardant l’UUID dans le tiroir d’inspection). | `front/src/human-display.ts`, `front/tests/data-workspace-scoping.test.mjs` | `42-m58-.../steps/03-m58-42-03-egress-16-rules-persisted-after-f5.png`, `46-m58-.../steps/03-m58-46-03-ux07-clean-egress-title-zero-uuid-after-f5.png` |",
-    "| `UX-08` | Stepper 6 étapes **Sandboxes Éphémères** sur mobile `390px` (`43/steps/geo-final-light-390.png` Vague 1) | Sur mobile `390px`, les 6 colonnes côte à côte (`grid-cols-6`) tronquaient le badge final en `Détr...` avec point de suspension. | Passage en grille responsive `grid-cols-3 sm:grid-cols-6` (2×3 sur mobile, 6 colonnes sur desktop/tablette) dans `EphemeralSandboxesPanel.tsx` : tous les 6 jalons (`Prép.`, `Actif`, `Valid.`, `Pod 2`, `Arrêt`, `Détruit`) s’affichent intégralement sans aucune troncature sur `390px`. | `front/src/components/EphemeralSandboxesPanel.tsx` | `43-m58-.../steps/geo-final-light-390.png` |",
-    "| `UX-09` | Modale **Arrêt d’urgence Workspace** (`44/steps/02-*` Vague 1) | Le champ motif d’incident (`dws-kill-reason-input`) était un `<input>` mono-ligne rognant horizontalement toute justification SOC complète avant validation. | Remplacement par un `<textarea rows={2}>` non redimensionnable (`resize-none`) dans `SessionsView.tsx` permettant de relire intégralement le motif d’incident avant de cliquer sur Confirmer. | `front/src/views/SessionsView.tsx` | `45-m58-.../steps/session3-admin-ux09-kill-textarea-dialog.png` |",
-    "| `UX-10` | Shell principal **Navigation Clavier** (`App.tsx` · WCAG 2.2 AA `2.4.1`) | Aucun lien d’évitement clavier (« Aller au contenu principal ») : un utilisateur clavier devait tabuler ~17 contrôles d’en-tête sur chaque vue avant d’atteindre `<main>`. | Ajout d’un lien d’évitement sémantique `<a href=\"#main-content\" data-testid=\"skip-to-main\" className=\"sr-only focus:not-sr-only ...\">` + `<main id=\"main-content\" tabIndex={-1}>` dans `App.tsx` (FR/EN synchronisés dans `i18n/index.tsx`). | `front/src/App.tsx`, `front/src/i18n/index.tsx`, `front/tests/ui-2026-react.test.mjs` | `49-m58-.../steps/01-m58-49-01-ux10-wcag-skip-to-main-focused.png` |",
-    "| `UX-11` | Vue **Paramètres / Intégrité** (`46/steps/04-*` Vague 2) | Le bandeau vert de vérification d’intégrité affichait un horodatage machine brut ISO-8601 UTC (`2026-12-14T21:58:48.785Z`) en monospace à côté de `à l’instant`. | Formatage humain localisé via `Intl.DateTimeFormat(..., { timeStyle: \"medium\" })` sur le bandeau principal ; horodatage ISO UTC exact déplacé dans le tiroir cryptographique replié (`TechDetailsInline`). | `front/src/views/ConfigurationView.tsx`, `front/tests/ui-2026-react.test.mjs` | `47-m58-.../steps/01-m58-47-01-ux11-clean-integrity-facade-zero-raw-iso.png` |",
-    "| `UX-12` | Onglet navigateur **Toutes les 9 vues** (`App.tsx` · WCAG 2.2 AA `2.4.2`) | `document.title` restait figé sur `ai-guard` quelle que soit la vue active ou la langue, réduisant la lisibilité multi-onglets et lecteurs d’écran. | Synchronisation automatique de `document.title` sur la vue active et la langue (`<Vue> — ai-guard` / `Connexion sécurisée — ai-guard` / `Settings — ai-guard`), vérifiée sur les 9 vues FR + EN. | `front/src/App.tsx`, `front/tests/ui-2026-react.test.mjs` | `49-m58-.../steps/04-m58-49-04-9view-wcag-22-aa-en-obsidian-pass.png` |",
-    "| `UX-13` | Vue **Sessions & Workers** (`49/steps/02-*`, `03-*` Vague 3) | Chaque action `exec` ou `checkpoint` sur une session persistante relançait `loadTargetsAndSessions()` en réactivant `targetsLoading` & `sessionsLoading`, flashant « Chargement... » sur les cartes voisines déjà chargées (« Nouvelle session IA », « Canal de consignes »). | Stratégie stale-while-revalidate (`hasLoadedOnceRef` réinitialisé au changement de contexte) dans `SessionsView.tsx` : seul le premier chargement affiche l’état d’attente, les rafraîchissements post-action préservent les panneaux voisins sans aucun flash. | `front/src/views/SessionsView.tsx`, `front/tests/ui-2026-react.test.mjs` | `51-m58-.../steps/02-m58-51-02-ux13-no-stuck-loading-and-ux14-toast-cleared.png` |",
-    "| `UX-14` | Région **Notifications / Toasts** (`49/steps/04-*` Vague 3) | Les toasts d’erreur émis en contexte `Personnel` (FR) restaient collés indéfiniment à l’écran après bascule en `Administration`, changement de langue `FR → EN` ou déconnexion. | Ajout de `toast.clear()` dans `Toast.tsx` + auto-fermeture `12 s` pausée au survol/focus (WCAG 2.2.1) et purge automatique sur changement de contexte, changement de langue, `teardownSession` et `handleSignOut` dans `App.tsx`. | `front/src/ui/Toast.tsx`, `front/src/App.tsx`, `front/tests/ui-2026-react.test.mjs` | `51-m58-.../steps/02-m58-51-02-ux13-no-stuck-loading-and-ux14-toast-cleared.png` |",
-    "| `UX-15` | Client **HumanApiClient** (`49` / `51` rafale 9 vues) | La navigation rapide entre onglets annulait les `fetch()` en cours et libérait le slot client trop tôt alors que la tâche SQLite `spawn_blocking` retenait encore `Lane::Read` (`4` permis), et `AbortSignal.timeout(15000)` démarrait avant l’acquisition du slot de file. | Grâce d’annulation adaptative (`300..4000 ms` EWMA `GET 2xx`), priorité `/capabilities`, démarrage du timeout `15 s` après acquisition du slot (`queueSignal`) et préservation `runtimeCaps` sur `429`/`5xx`/`TimeoutError` transitoire : stress 9 vues ramené à `0 × 429`. | `front/src/human-api.ts`, `front/src/App.tsx`, `front/tests/ui-2026-react.test.mjs` | `51-m58-.../steps/03-m58-51-03-ux15-rapid-9view-stress-zero-429.png` |",
-    "| `UX-16` | Région **Notifications / Toasts** (`Toast.tsx` · Modern Web Guidance) | Le conteneur toast utilisait `fixed z-50` hors du CSS Top Layer : il pouvait être masqué par les superpositions natives et ne restaurait pas le focus clavier à la fermeture manuelle. | Migration vers `popover=\"manual\"` natif (`showPopover()`/`hidePopover()` progressif avec repli `fixed z-50`, `.ag-toast-region[popover]:popover-open`) + restauration du focus clavier vers le toast suivant ou l’élément déclencheur d’origine. | `front/src/ui/Toast.tsx`, `front/src/styles/app.css`, `front/tests/ui-2026-react.test.mjs` | `53-m58-.../steps/01-m58-53-01-ux16-top-layer-popover-toast-baseline.png` |",
-    "| `UX-17` | Modales **`<dialog showModal()>`** (`EgressPolicyWizardModal` & `PersistentSessionWizardModal`) | Les erreurs de validation ou de commit (`503 audit_unavailable`, champ vide, port invalide) déclenchaient `toast.error()` hors du `<dialog>`, piégées derrière le backdrop inerte et invisibles/inaccessibles au clavier et au lecteur d’écran. | Ajout de bannières inline `role=\"alert\"` (`egress-wizard-inline-error`, `ps-wizard-inline-error`) à l’intérieur des `<dialog showModal()>` et retrait des `toast.error()` in-modal (conformément aux directives Modern Web Guidance). | `front/src/components/EgressPolicyWizardModal.tsx`, `front/src/components/PersistentSessionWizardModal.tsx`, `front/tests/ui-2026-react.test.mjs` | `53-m58-.../steps/02-m58-53-02-audit-outage-503-blocks-launch-inline-alert.png` |",
-    "| `UX-18` | Modales **`<dialog showModal()>`** en locale FR (`53/thumbnail.png`) | Sous panne d’audit `503` dans une interface française (« Nouvelle session isolée »), l’alerte inline affichait le texte brut anglais `Persistent session store or audit is unavailable.`. | Ajout de la traduction FR exacte dans `front/src/human-messages.ts` et utilisation systématique de `translateControlError(err)` en locale `fr` dans `PersistentSessionWizardModal`, `EgressPolicyWizardModal` et `ActionSimulatorModal`. | `front/src/human-messages.ts`, `front/src/components/{PersistentSessionWizardModal,EgressPolicyWizardModal,ActionSimulatorModal}.tsx`, `front/tests/ui-2026-react.test.mjs` | `53-m58-.../steps/02-m58-53-02-audit-outage-503-blocks-launch-inline-alert.png` |",
-    "| `UX-19` | Mode Sombre **Charte OVPT §0** (`14/thumbnail.png`, `30/thumbnail.png`) | Les tokens `:root[data-theme=\"dark\"]` utilisaient un fond noir pur `#0b0b0b`/`#141414`/`#262626`/`#a6a6ff` au lieu de la palette charbon chaud canonique OVPT §0 (`#151713`, `#1C1F19`, `#20211E`, `#272B23`, `#393A34`, `#53554B`, `#F2F4EB`, `#B9BFAF`, `#8A8AFF`). | Alignement exact des tokens `:root[data-theme=\"dark\"]` dans `front/src/styles/app.css` sur la charte OVPT §0 + preuve DOM `getComputedStyle` en direct dans la Démo 56 et test unitaire `UX-18/19`. | `front/src/styles/app.css`, `front/tests/ui-2026-react.test.mjs` | `56-m74-.../steps/05-m74-56-05-ux19-canonical-ovpt-dark-palette.png` |",
-    "| `UX-20` | Vue **Accès réseau · Révocations en direct** (`58/steps/05-*` M80) | Après confirmation de révocation sur un binaire audité sérialisé, `reloadAll()` enchaînait `loadCore()` puis `loadTab(\"revocations\")` en série, retardant le passage visuel du badge `Active → En application` de > 1,5 s. | Parallélisation `Promise.all([loadCore(), loadTab(activeTab)])` dans `EgressView.tsx` + sélecteur dédié `egress-grant-status-badge` dans `EgressGrantsPanel.tsx` : le badge `En application` et le stepper ambre se mettent à jour immédiatement après le `200` de révocation. | `front/src/views/EgressView.tsx`, `front/src/components/egress/EgressGrantsPanel.tsx` | `58-m80-.../steps/05-m80-58-05-live-revocation-enforcing-stepper.png` |",
-    "",
-  ].join("\n");
-  writeFileSync(join(DEMO_ROOT, "ux-friction-log.md"), frictionMd, "utf8");
+  for (const [file, topic] of [
+    ["resilience-report.md", "Résilience et concurrence"],
+    ["ux-friction-log.md", "Corrections UX"],
+  ]) {
+    const reference = [
+      `# ${topic} · Référence M86`, "",
+      "Le catalogue historique ne documente aucune exécution de ce volet dans la campagne courante.",
+      "Voir les [rapports de démonstration](./functional-matrix.md) pour les seules mesures disponibles.", "",
+    ];
+    writeFileSync(join(DEMO_ROOT, file), reference.join("\n"), "utf8");
+  }
 
   const uxMd = [
-    "# Audit Visuel Photo 1080p & Fluidité UX — `ai-guard` (Oracle 4 · Mandat 86 v3)",
-    "",
-    `- **Date (UTC)** : \`${nowIso}\``,
-    `- **Vues géométriques vérifiées automatiquement** : \`${totalGeoShots - failedGeoShots}/${totalGeoShots}\` (\`390×844\` Clair, \`768×1024\` Clair, \`1920×1080\` Clair & Sombre)`,
-    `- **Vidéos YouTube 1080p vérifiées \`ffprobe\`** : \`${mp4Verified}/${totalDemos}\` (\`1920×1080\`, H.264 High, CRF 18, 30 fps, \`yuv420p\`, \`AAC 48 kHz\`, \`+faststart\`, durée \`> 10 s\`)`,
-    `- **Critères vérifiés** : \`0\` overflow horizontal, \`0\` UUID brut en façade, \`0\` horodatage ISO brut en façade, \`0\` JSON brut en façade, \`0\` squelette \`.ag-skeleton\` capturé, \`0\` toast résiduel inter-contexte, \`0 × 429\` sur stress 9 vues, \`9/9\` vues WCAG 2.2 AA PASS, Charte OVPT §0 Clair+Sombre 100 % conforme`,
-    "- **Journal complet Avant/Après** : voir [ux-friction-log.md](./ux-friction-log.md) (`UX-01`..`UX-20`)",
-    "",
-    "## Améliorations produit livrées `RED → GREEN` (Mandats 51 → 58 → 74 → 80 → 86)",
-    "",
-    "- **Mandat 86 (`RES-011/012` + 4 Démos Phares 100 % Manuelles `59..62` + `71/71` `AAC 48 kHz`)** : horodatages distincts `quota-read-at` vs `allocation-read-at`, préservation de la pagination (`1/10/25/50`, `#51` / `101..103`) à l’aller-retour + restauration focus Retry→pagination (`490/490` unitaires Front PASS, `107/107` contrôles interactifs), 4 nouvelles démos phares 1080p 100 % manuelles (`59..62`), upgrade lossless `AAC 48 kHz` sur `71/71` MP4s (`66` démos + `5` reels) et `12/12` fichiers maîtres (`SHOWCASE.html`, `providers-backends-matrix.md`, `deployments-matrix.md`).",
-    "- **Mandat 80 (`UX-20` + 7 Vues `egress_*`)** : câblage intégral des 7 opérations `egress_*` Rust dans 7 onglets modulaires OVPT §0 (`Règles & Simulateur`, `État & Couverture` honnête, `Demandes en attente`, `Approbations temporaires`, `Révocations en direct`, `Journal corrélé`, `Refus & blocages`), rafraîchissement parallèle `reloadAll()` post-révocation (`UX-20`), `103/103` contrôles interactifs synchronisés et Démo `58` 1080p FR/EN Clair/Sombre + 2e session RBAC.",
-    "- **Mandat 74 (`UX-18`..`UX-19`)** : traduction FR native des erreurs de contrôle en modale (`Persistent session store or audit is unavailable.` → français dans `human-messages.ts` + 3 modales wizards), alignement exact du mode sombre sur les tokens canoniques OVPT §0 (`#151713` / `#1C1F19` / `#272B23` / `#393A34` / `#F2F4EB` / `#E2F471` / `#8A8AFF`), comblement des 10 derniers contrôles interactifs (`95/95`, Démo 56) et retournage intégral 100 % frais (`60/60` vidéos 1080p + `5` reels).",
-    "- **Mandat 58 Vague 5 (`UX-16`..`UX-17`)** : Toast Top Layer natif `popover=\"manual\"` avec restauration de focus clavier (`Toast.tsx`, `app.css`) et bannières d’erreur inline `role=\"alert\"` à l’intérieur des modales `<dialog showModal()>` (`EgressPolicyWizardModal`, `PersistentSessionWizardModal`), plus durcissements P1 SQLite atomiques `BUG-SIGKILL-03/04` et `BUG-SEC-BACKUP-01`.",
-    "- **Mandat 58 Vague 4 (`UX-13`..`UX-15`)** : stale-while-revalidate sur `SessionsView` (zéro flash « Chargement... » sur panneaux voisins), purge `Toast.clear()` sur changement de contexte/langue/déconnexion + auto-dismiss WCAG 2.2.1, et grâce d’annulation adaptative `300..4000 ms` + timeout post-file + priorité `/capabilities` dans `HumanApiClient` éliminant les `429` parasites lors de la navigation rafale.",
-    "- **Mandat 58 Vague 3 (`UX-10`..`UX-12`)** : lien d’évitement clavier WCAG 2.4.1 (`skip-to-main` → `#main-content`), disparition de l’horodatage ISO UTC brut sur le bandeau d’intégrité (`Intl.DateTimeFormat` en façade + UTC exact dans le tiroir cryptographique), et `document.title` dynamique WCAG 2.4.2 vérifié sur les 9 vues FR/EN.",
-    "- **Mandat 58 Vague 2 (`UX-07`..`UX-09`)** : suppression totale des UUID bruts sur les titres de cartes Egress (`Politique d’organisation`), stepper mobile 2×3 (`grid-cols-3 sm:grid-cols-6`) éliminant la troncature `Détr...` sur `390px`, et champ motif d’incident Kill-Switch enrichi en `<textarea rows={2}>` lisible sans troncature horizontale.",
-    "- **Mandat 58 Vague 1 (`UX-01`..`UX-06`)** : Workspaces Unleash Persistants remontés above-the-fold sous Sandboxes Éphémères (`SessionsView.tsx`), libellés d’approbation GuardPort humanisés (`humanApprovalSummary`), compteurs `(N)` + `aria-pressed` + cibles tactiles ≥ `28 px` sur les 4 barres de filtres Workspace, libellés canoniques `ws-rh`→`RH` / `ws-rd`→`R&D`, espace insécable `24\\u00a0h` en modale Egress, et `0` squelette capturé sur la Démo `34`.",
-    "- **Mandat 51** : barre de progression animée (`Étape X / 6`) sur `EphemeralSandboxesPanel.tsx` + saisie 100 % manuelle des 16 règles réseau sur `04`, `level-4` et `42` (zéro import caché).",
+    "# Observations visuelles de la campagne",
     "",
     "## Résultats par scénario",
     "",
@@ -903,10 +822,13 @@ function main() {
       const gTot = data.counts?.geometry_shots ?? 0;
       const pOk = (data.counts?.probes ?? 0) - (data.counts?.probes_failed ?? 0);
       const pTot = data.counts?.probes ?? 0;
-      return `| \`${slug}\` | ${vStr} | ${gOk}/${gTot} | ${pOk}/${pTot} | ${data.verdict === "PASS" ? "✅ PASS" : "❌ FAIL"} |`;
+      return `| \`${slug}\` | ${vStr} | ${ratio(gOk, gTot)} | ${ratio(pOk, pTot)} | ${data.verdict === "PASS" ? "✅ PASS" : "❌ FAIL"} |`;
     }),
     "",
   ].join("\n");
+  const views = probes.flatMap(({ slug, data }) => data.geometry.map(
+    view => `- ${slug} · ${view.label} · ${view.width}×${view.height} · ${view.theme}`,
+  ));
   const uxAuditPath = join(DEMO_ROOT, "visual-ux-audit.md");
   let preservedReviewSuffix = "";
   if (existsSync(uxAuditPath)) {
@@ -914,13 +836,13 @@ function main() {
     const marker = "\n---\n\n## Revue visuelle directe";
     const idx = existingUx.indexOf(marker);
     if (idx !== -1) {
-      preservedReviewSuffix = existingUx.slice(idx);
+      preservedReviewSuffix = "\n### Annexe antérieure, hors mesures de cette campagne\n" + existingUx.slice(idx);
     }
   }
-  writeFileSync(uxAuditPath, `${uxMd}${preservedReviewSuffix}`, "utf8");
+  writeFileSync(uxAuditPath, `${uxMd}\n${views.join("\n")}\n${preservedReviewSuffix}`, "utf8");
 
   console.log(
-    `[generate-matrix] PASS — ${features.length} features (B1..B6), ${totalControls}/${totalControls} controls, ${mp4Verified}/${totalDemos} 1080p MP4s, ${totalOracleProbes - failedOracleProbes}/${totalOracleProbes} probes, ${totalGeoShots - failedGeoShots}/${totalGeoShots} geometry views, ux-friction-log.md written.`,
+    `[generate-matrix] ${passingDemos}/${totalDemos} demo reports verified. Reference catalogue M86 includes ${features.length} features and ${totalControls} controls.`,
   );
 }
 

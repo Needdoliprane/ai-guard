@@ -2,7 +2,7 @@
 // the delegated membership and share changes with their receipts.
 // Pure: no DOM, no network, no clock. The control decides every value; the front never derives a right from them.
 import { CAPABILITIES, HumanContractError, object, uuid, type Capability, type Principal, type ReadReceipt, type ResourceKind, type ResourceRef } from "./human-model.ts";
-import type { SummaryQuota } from "./summary-model.ts";
+import { parseRfc3339Nanoseconds, type SummaryQuota } from "./summary-model.ts";
 
 function require(condition: unknown): asserts condition { if (!condition) throw new HumanContractError(); }
 function closed(value: unknown, fields: readonly string[]): asserts value is Record<string, unknown> {
@@ -93,6 +93,15 @@ export interface Allocation {
 export interface UsagePage { evaluated_at: string; items: Allocation[]; has_more: boolean; next_cursor: string | null; read_receipt: ReadReceipt }
 export const USAGE_PAGE_SIZES = [1, 10, 25, 50] as const;
 export type UsagePageSize = typeof USAGE_PAGE_SIZES[number];
+// The Rust ledger emits exact UTC nanoseconds, including leap seconds and
+// the day after 9999-12-31 when a negative offset crosses the year boundary.
+function allocationTime(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  if (/^\+10000-01-01T(?:[01]\d|2[0-3]):[0-5]\d:(?:[0-5]\d|60)\.\d{9}Z$/.test(value)) return true;
+  const calendar = value.replace(/:60(?=\.\d{9}Z$)/, ":59");
+  return parseRfc3339Nanoseconds(calendar) !== null;
+}
+
 export function parseUsagePage(value: unknown, expected: { contextId: string; authorizationVersion: string }, limit = 100): UsagePage {
   closed(value, ["version", "context_id", "authorization_version", "evaluated_at", "source", "method_version", "billable", "items", "has_more", "next_cursor", "read_receipt"]);
   frame(value, expected);
@@ -103,7 +112,7 @@ export function parseUsagePage(value: unknown, expected: { contextId: string; au
       "memory_byte_nanoseconds", "method_version", "billable", "source"]);
     closed(item.source, ["authority_id", "runtime_kind", "container_id", "spec_hash", "provenance"]);
     const source = item.source;
-    require(uuid(item.attempt_id) && uuid(item.worker_id) && text(item.terminal_observation_id, 256) && instant(item.started_at) && instant(item.finished_at) &&
+    require(uuid(item.attempt_id) && uuid(item.worker_id) && text(item.terminal_observation_id, 256) && allocationTime(item.started_at) && allocationTime(item.finished_at) &&
       decimal(item.duration_ns) && decimal(item.cpu_millicore_nanoseconds) && decimal(item.memory_byte_nanoseconds) && item.method_version === 1 &&
       item.billable === false && text(source.authority_id, 256) && (source.runtime_kind === "docker" || source.runtime_kind === "podman") &&
       text(source.container_id, 256) && /^[0-9a-f]{64}$/.test(String(source.spec_hash)) && source.provenance === "observed");

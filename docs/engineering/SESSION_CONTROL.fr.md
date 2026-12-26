@@ -6,6 +6,8 @@ Un reçu tronqué ou une divergence sur l’opération, la session ou l’époqu
 
 ## Un parcours utilisateur cohérent
 
+En saisie manuelle, renseignez ensemble la référence et la révision. La sélection du catalogue et son canal restent en dehors de cette préparation. La confirmation affiche le nom du catalogue uniquement si la référence et la révision correspondent au reçu.
+
 Si la réponse de préparation ou de lancement se perd, réessayez la même étape sans changer la demande. Le dashboard conserve l’échéance de préparation et l’identifiant de chaque opération. La réinitialisation reste indisponible tant que le résultat du lancement est inconnu.
 
 L’éditeur de consigne s’ouvre uniquement après chargement du canal actif de la session choisie. Changer de session ou d’époque d’entrée masque le brouillon et le reçu précédents. Une réponse tardive ne peut pas effacer une nouvelle saisie.

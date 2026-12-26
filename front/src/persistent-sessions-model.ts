@@ -164,6 +164,7 @@ const STATES = new Set<string>([
 export const persistentSessionUrls = {
   list: () => "/api/v1/human/persistent-sessions",
   pages: (query?: PersistentSessionPageQueryV2) => {
+    requireContract(query?.activeLimit !== 0 || query?.historyLimit !== 0);
     const params = new URLSearchParams();
     if (query?.activeCursor) {
       requireContract(boundedText(query.activeCursor, 2048));

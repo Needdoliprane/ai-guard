@@ -898,7 +898,8 @@ fn sbom_lists_locked_components_with_their_registry_hashes_and_names_what_locks_
         .iter()
         .filter(|(reference, _)| reference.starts_with("image:"))
         .collect();
-    assert_eq!(images.len(), 3, "FAIL: base images at this base");
+    // 4 pinned external base images: node, rust, debian (worker), and gcr.io/distroless/cc-debian13:nonroot (M299-B2 control).
+    assert_eq!(images.len(), 4, "FAIL: base images at this base");
     for (reference, image) in images {
         let (_, digest) = reference
             .rsplit_once("@sha256:")

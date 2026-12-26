@@ -9,6 +9,7 @@ components:
   - ../../components/aifm-worker-v2-egress
   - ../../components/web-egress-mediator
   - ../../components/persistent-unleash-workspaces
+  - ../../components/cloud-cilium-egress
 patches:
   - path: dashboard-patch.yaml
   - path: ingress-patch.yaml
@@ -20,6 +21,16 @@ patches:
     target:
       kind: Deployment
       name: ingress
+  # Clear legacy preStop.exec from live QA ai-guard-web-egress (originally applied via
+  # `kubectl patch`, absent from last-applied-configuration) so client-side `kubectl apply`
+  # cleanly migrates to native K8s `preStop.sleep` with 0 errors and 0 warnings.
+  - patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/lifecycle/preStop/exec
+        value: null
+    target:
+      kind: Deployment
+      name: ai-guard-web-egress
 images:
   - name: ghcr.io/ovpt-production/ai-guard-control
     newName: docker.io/dolicorp/ai-guard-control

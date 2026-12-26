@@ -244,6 +244,20 @@ jobs:
             org.opencontainers.image.licenses=Apache-2.0
           tags: ${{ env.LOCAL_SCAN_IMAGE }}
 
+      - name: Verify distroless zero-shell invariant on built control image (M299-B2)
+        run: |
+          set -euo pipefail
+          cid=$(docker create "${LOCAL_SCAN_IMAGE}")
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          listing=$(docker export "$cid" | tar -tf -)
+          for forbidden in bin/sh bin/bash usr/bin/sh usr/bin/bash usr/bin/apt usr/bin/apt-get usr/bin/dpkg usr/bin/curl usr/bin/wget usr/bin/nc usr/bin/python3; do
+            if printf '%s\n' "$listing" | grep -Eq "^(\./)?${forbidden}$"; then
+              echo "ERROR: M299-B2 distroless violation — forbidden binary present in control image: /${forbidden}" >&2
+              exit 1
+            fi
+          done
+          docker run --rm --read-only "${LOCAL_SCAN_IMAGE}" version --json >/dev/null
+
       - name: Pre-publish CVE gate (Docker Scout in isolated config when Hub creds set, Trivy fail-closed otherwise)
         id: cve_gate
         env:

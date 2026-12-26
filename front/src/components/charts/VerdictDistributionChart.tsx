@@ -19,7 +19,7 @@ export const VerdictDistributionChart = memo(function VerdictDistributionChart({
   const total = data.allow + data.deny + data.requireApproval + (data.review ?? 0);
 
   const share = (value: number) => {
-    const raw = total > 0 ? (value / total) * 100 : 0;
+    const raw = total > 0 ? (value * 100) / total : 0;
     const fmt = (n: number) => n.toLocaleString(numTag, { maximumFractionDigits: 1 });
     if (value > 0 && raw < 0.1) return "< " + fmt(0.1);
     if (value < total && raw > 99.9) return "> " + fmt(99.9);

@@ -344,7 +344,7 @@ export function PersistentSessionWizardModal({
                   ariaLabel="CPU"
                   className="w-full h-9 text-xs"
                   options={[
-                    { value: "500", label: "0.5 vCPU" },
+                    { value: "500", label: locale === "fr" ? "0,5 vCPU" : "0.5 vCPU" },
                     { value: "1000", label: "1 vCPU" },
                     { value: "2000", label: "2 vCPU" },
                   ]}
@@ -355,13 +355,13 @@ export function PersistentSessionWizardModal({
                 <RadixSelect
                   value={memoryMb}
                   onValueChange={setMemoryMb}
-                  placeholder="512 Mio"
+                  placeholder={locale === "fr" ? "512 Mio" : "512 MiB"}
                   ariaLabel="RAM"
                   className="w-full h-9 text-xs"
                   options={[
-                    { value: "256", label: "256 Mio" },
-                    { value: "512", label: "512 Mio" },
-                    { value: "1024", label: "1 Gio" },
+                    { value: "256", label: locale === "fr" ? "256 Mio" : "256 MiB" },
+                    { value: "512", label: locale === "fr" ? "512 Mio" : "512 MiB" },
+                    { value: "1024", label: locale === "fr" ? "1 Gio" : "1 GiB" },
                   ]}
                 />
               </div>
@@ -409,7 +409,7 @@ export function PersistentSessionWizardModal({
               </Badge>
             </div>
             <p className="text-[var(--ink-secondary)]">
-              {created.image_ref} · {created.hardening.cpus_millicores} mCPU · {created.hardening.memory_mb} Mio RAM
+              {created.image_ref} · {created.hardening.cpus_millicores} mCPU · {created.hardening.memory_mb} {locale === "fr" ? "Mio" : "MiB"} RAM
             </p>
           </div>
         ) : null}

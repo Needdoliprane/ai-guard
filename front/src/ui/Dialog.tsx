@@ -48,6 +48,8 @@ export function NativeDialog({
         } catch {
           el.setAttribute("open", "");
         }
+        // React mounts the children before the closed native dialog can receive focus.
+        el.querySelector<HTMLElement>("[data-dialog-focus]:not(:disabled)")?.focus();
       }
     } else if (el.open) {
       programmaticCloseRef.current = true;
@@ -197,7 +199,7 @@ export function ConfirmDialog({
           <Button
             variant="secondary"
             onClick={onClose}
-            autoFocus
+            data-dialog-focus
             disabled={loading}
             data-testid={dataTestId ? `${dataTestId}-cancel` : undefined}
           >

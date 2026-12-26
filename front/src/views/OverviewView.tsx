@@ -91,7 +91,7 @@ export function OverviewView({
   api,
   context,
   refreshSignal,
-  systemHealthy = true,
+  versionsMatched = false,
   onboardingDismissed = false,
   onDismissOnboarding,
   onOpenSimulator,
@@ -104,7 +104,7 @@ export function OverviewView({
   api: HumanApiClient;
   context: HumanContext;
   refreshSignal: number;
-  systemHealthy?: boolean;
+  versionsMatched?: boolean;
   onboardingDismissed?: boolean;
   onDismissOnboarding?: () => void;
   onOpenSimulator?: () => void;
@@ -168,7 +168,7 @@ export function OverviewView({
         setLoading(false);
         return;
       }
-      setError(summaryRes.reason instanceof Error ? summaryRes.reason.message : t("unavailable"));
+      setError((summaryRes.reason instanceof Error && summaryRes.reason.message.trim()) || t("unavailable"));
     }
 
     if (trendsRes.status === "fulfilled") {
@@ -227,10 +227,11 @@ export function OverviewView({
     : null;
   const verdictSource = telemetry?.window === period ? t("verdictSourceTelemetry") : t("navJournal");
 
-  const activityWindow = telemetry?.buckets.length ? telemetry.window : trends?.window;
-  const activitySubtitle = !telemetry
+  const activityTelemetry = telemetry?.buckets.length ? telemetry : null;
+  const activityWindow = activityTelemetry?.window ?? trends?.window;
+  const activitySubtitle = !activityTelemetry
     ? t("activityOnlySub")
-    : telemetry.buckets.some((b) => b.p50_ms != null || b.p95_ms != null)
+    : activityTelemetry.buckets.some((b) => b.p50_ms != null || b.p95_ms != null)
       ? t("activityLatencySub")
       : locale === "fr"
         ? "Aucune mesure de latence sur ces tranches"
@@ -243,8 +244,8 @@ export function OverviewView({
       timeZone: "UTC", year: "numeric", month: "short", day: "2-digit",
       hour: "2-digit", minute: "2-digit", second: "2-digit", fractionalSecondDigits: 3,
     });
-    if (telemetry && telemetry.buckets.length > 0) {
-      return telemetry.buckets.map((b) => ({
+    if (activityTelemetry) {
+      return activityTelemetry.buckets.map((b) => ({
         label: formatBucketTick(b.start_at, activityWindow ?? period, locale),
         rangeLabel: `${detail.format(new Date(b.start_at))} – ${detail.format(new Date(b.end_at))} UTC`,
         allow: b.allow,
@@ -266,7 +267,7 @@ export function OverviewView({
       }));
     }
     return [];
-  }, [activityWindow, locale, period, telemetry, trends]);
+  }, [activityTelemetry, activityWindow, locale, period, trends]);
 
   // Authorized summary sections only — zero gray "Non accordé" overload!
   const workersSec = summary?.sections.workers.status === "ready" ? summary.sections.workers.data : null;
@@ -397,7 +398,7 @@ export function OverviewView({
       {/* First-Run Onboarding Guide (shown cleanly on fresh/empty workspaces, dismissible) */}
       {!onboardingDismissed && !loading && totalVerdicts === 0 && onDismissOnboarding && onOpenHealth && onOpenSimulator && onOpenEgressWizard ? (
         <OnboardingGuide
-          systemHealthy={systemHealthy}
+          versionsMatched={versionsMatched}
           hasEgressRules={(telemetry?.egress.active_grants ?? 0) > 0}
           canManageEgress={can(context, "egress_grant_approve")}
           onOpenHealth={onOpenHealth}
@@ -446,13 +447,13 @@ export function OverviewView({
         </div>
       </div>
 
-      {error && !summary ? (
+      {error ? (
         <div
           role="alert"
           className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--rose-border)] bg-[var(--rose-bg)] px-5 py-4 text-sm text-[var(--rose-ink)]"
         >
           <span>{error}</span>
-          <Button variant="secondary" size="sm" onClick={() => void loadData()}>
+          <Button variant="secondary" size="sm" onClick={() => { if (!reading.current) void loadData(); }}>
             {t("retry")}
           </Button>
         </div>
@@ -750,11 +751,11 @@ export function OverviewView({
 
         <Card className="lg:col-span-7 flex flex-col">
           <CardHeader
-            title={telemetry ? t("activityLatencyTitle") : t("activityOnlyTitle")}
+            title={activityTelemetry ? t("activityLatencyTitle") : t("activityOnlyTitle")}
             subtitle={activityWindow && `${activitySubtitle} · ${windowLabel(activityWindow)}`}
             icon={<Activity className="h-4 w-4" />}
           />
-          {!telemetry?.buckets.length && trends?.read_receipt ? (
+          {!activityTelemetry && trends?.read_receipt ? (
             <div className="flex flex-wrap items-center gap-2 px-5 pb-3 text-xs">
               <span>{locale === "fr" ? "Tendances évaluées le " : "Trends evaluated at "}</span>
               <time dateTime={trends.evaluated_at}>
@@ -780,7 +781,7 @@ export function OverviewView({
                 {latencyCoverage ? (
                   <p className="pb-2 text-xs text-[var(--ink-muted)]" role="status">{latencyCoverage}</p>
                 ) : null}
-                <ActivityLatencyChart points={activityPoints} showLatency={telemetry !== null} />
+                <ActivityLatencyChart points={activityPoints} showLatency={activityTelemetry !== null} />
               </>
             ) : (
               <div className="flex h-56 flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border)] bg-[var(--bg-subtle)]/40 text-center px-4">
