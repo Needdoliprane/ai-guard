@@ -314,16 +314,16 @@ def _line_in_ranges(line: int, ranges: list[tuple[int, int]]) -> bool:
     return any(a <= line <= b for a, b in ranges)
 
 
-def _evaluate_from_functions_export(
+def _accumulate_functions_export(
     data_list: list[dict[str, Any]],
     *,
     repo_root: Path | None,
     scope: tuple[str, ...],
-) -> list[dict[str, Any]]:
-    """Compute prod-only deduplicated CodeRegions (kind==0) & lines from full `llvm-cov export`."""
-    file_regions: dict[str, dict[tuple[int, int, int, int], int]] = {}
-    file_lines: dict[str, dict[int, int]] = {}
-    excluded_cache: dict[str, list[tuple[int, int]]] = {}
+    file_regions: dict[str, dict[tuple[int, int, int, int], int]],
+    file_lines: dict[str, dict[int, int]],
+    excluded_cache: dict[str, list[tuple[int, int]]],
+) -> None:
+    """Merge prod-only deduplicated CodeRegions (kind==0) & lines from a `llvm-cov export` data array."""
 
     def get_excluded(rel: str, raw_path: str) -> list[tuple[int, int]]:
         if rel not in excluded_cache:
@@ -368,6 +368,12 @@ def _evaluate_from_functions_export(
                     if not _line_in_ranges(ln, excl):
                         line_map[ln] = max(line_map.get(ln, 0), cnt)
 
+
+def _finalize_matched_files(
+    file_regions: dict[str, dict[tuple[int, int, int, int], int]],
+    file_lines: dict[str, dict[int, int]],
+    excluded_cache: dict[str, list[tuple[int, int]]],
+) -> list[dict[str, Any]]:
     matched: list[dict[str, Any]] = []
     for rel in sorted(file_regions):
         rmap = file_regions[rel]
@@ -391,6 +397,27 @@ def _evaluate_from_functions_export(
             }
         )
     return matched
+
+
+def _evaluate_from_functions_export(
+    data_list: list[dict[str, Any]],
+    *,
+    repo_root: Path | None,
+    scope: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    """Compute prod-only deduplicated CodeRegions (kind==0) & lines from full `llvm-cov export`."""
+    file_regions: dict[str, dict[tuple[int, int, int, int], int]] = {}
+    file_lines: dict[str, dict[int, int]] = {}
+    excluded_cache: dict[str, list[tuple[int, int]]] = {}
+    _accumulate_functions_export(
+        data_list,
+        repo_root=repo_root,
+        scope=scope,
+        file_regions=file_regions,
+        file_lines=file_lines,
+        excluded_cache=excluded_cache,
+    )
+    return _finalize_matched_files(file_regions, file_lines, excluded_cache)
 
 
 def _evaluate_from_summary_files(
@@ -434,30 +461,14 @@ def _evaluate_from_summary_files(
     return matched
 
 
-def evaluate_llvm_cov_export(
-    payload: dict[str, Any],
+def _score_matched_files(
+    matched: list[dict[str, Any]],
     *,
-    repo_root: Path | None = None,
-    min_branches_pct: float = 82.0,
-    min_lines_pct: float = 85.0,
-    scope: tuple[str, ...] = CORE_CVE_SCOPE,
-    min_matched_files: int = 1,
+    mode: str,
+    min_branches_pct: float,
+    min_lines_pct: float,
+    min_matched_files: int,
 ) -> dict[str, Any]:
-    """Evaluate `llvm-cov export` (full functions preferred, summary-only supported) against ratchets."""
-    data_list = payload.get("data")
-    if not isinstance(data_list, list) or not data_list:
-        raise ValueError("Invalid llvm-cov export JSON: missing non-empty 'data' array")
-
-    has_functions = any(
-        isinstance(d, dict) and isinstance(d.get("functions"), list) and d["functions"] for d in data_list
-    )
-    if has_functions:
-        matched = _evaluate_from_functions_export(data_list, repo_root=repo_root, scope=scope)
-        mode = "prod_only_regions_excl_cfg_test"
-    else:
-        matched = _evaluate_from_summary_files(data_list, scope=scope)
-        mode = "summary_only_regions"
-
     reg_cov = sum(m["regions_covered"] for m in matched)
     reg_tot = sum(m["regions_total"] for m in matched)
     ln_cov = sum(m["lines_covered"] for m in matched)
@@ -505,6 +516,39 @@ def evaluate_llvm_cov_export(
     }
 
 
+def evaluate_llvm_cov_export(
+    payload: dict[str, Any],
+    *,
+    repo_root: Path | None = None,
+    min_branches_pct: float = 82.0,
+    min_lines_pct: float = 85.0,
+    scope: tuple[str, ...] = CORE_CVE_SCOPE,
+    min_matched_files: int = 1,
+) -> dict[str, Any]:
+    """Evaluate `llvm-cov export` (full functions preferred, summary-only supported) against ratchets."""
+    data_list = payload.get("data")
+    if not isinstance(data_list, list) or not data_list:
+        raise ValueError("Invalid llvm-cov export JSON: missing non-empty 'data' array")
+
+    has_functions = any(
+        isinstance(d, dict) and isinstance(d.get("functions"), list) and d["functions"] for d in data_list
+    )
+    if has_functions:
+        matched = _evaluate_from_functions_export(data_list, repo_root=repo_root, scope=scope)
+        mode = "prod_only_regions_excl_cfg_test"
+    else:
+        matched = _evaluate_from_summary_files(data_list, scope=scope)
+        mode = "summary_only_regions"
+
+    return _score_matched_files(
+        matched,
+        mode=mode,
+        min_branches_pct=min_branches_pct,
+        min_lines_pct=min_lines_pct,
+        min_matched_files=min_matched_files,
+    )
+
+
 def locate_llvm_tools(repo_root: Path) -> tuple[Path, Path]:
     sysroot = Path(
         subprocess.check_output(["rustc", "--print", "sysroot"], cwd=repo_root, text=True).strip()
@@ -533,8 +577,8 @@ def run_hermetic_coverage(
     target_dir: Path,
     cargo_wrapper: str | None = None,
     offline: bool = True,
-) -> dict[str, Any]:
-    """Compile and execute the hermetic Rust CVE-Shield suite and return the `llvm-cov export` JSON."""
+) -> list[dict[str, Any]]:
+    """Compile and execute the hermetic Rust CVE-Shield suite and return per-file prod coverage."""
     llvm_profdata, llvm_cov = locate_llvm_tools(repo_root)
 
     base_tmp = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()).resolve()
@@ -546,7 +590,7 @@ def run_hermetic_coverage(
     try:
         env = os.environ.copy()
         env["TMPDIR"] = str(work_tmp)
-        env["RUSTFLAGS"] = "-C instrument-coverage"
+        env["RUSTFLAGS"] = "-C instrument-coverage -C debuginfo=0"
         env["LLVM_PROFILE_FILE"] = str(prof_dir / "aig-%p-%m.profraw")
         env["CARGO_INCREMENTAL"] = "0"
         env["CARGO_PROFILE_TEST_DEBUG"] = "0"
@@ -636,16 +680,33 @@ def run_hermetic_coverage(
             check=True,
         )
 
-        export_cmd = [
-            str(llvm_cov),
-            "export",
-            f"--instr-profile={merged}",
-            "--ignore-filename-regex=(/\\.cargo/|/rustc/|/target/)",
-            str(executables[0]),
-            *[arg for extra in executables[1:] for arg in ("-object", str(extra))],
-        ]
-        raw_export = subprocess.check_output(export_cmd, cwd=repo_root, text=True)
-        return json.loads(raw_export)
+        # Export per binary to keep peak RSS low on 16 GiB GitHub-hosted runners.
+        file_regions: dict[str, dict[tuple[int, int, int, int], int]] = {}
+        file_lines: dict[str, dict[int, int]] = {}
+        excluded_cache: dict[str, list[tuple[int, int]]] = {}
+        for exe in sorted(executables, key=lambda p: p.name):
+            export_cmd = [
+                str(llvm_cov),
+                "export",
+                f"--instr-profile={merged}",
+                "--ignore-filename-regex=(/\\.cargo/|/rustc/|/target/)",
+                str(exe),
+            ]
+            raw_export = subprocess.check_output(export_cmd, cwd=repo_root, text=True)
+            part = json.loads(raw_export)
+            del raw_export
+            data_list = part.get("data")
+            if isinstance(data_list, list):
+                _accumulate_functions_export(
+                    data_list,
+                    repo_root=repo_root,
+                    scope=CORE_CVE_SCOPE,
+                    file_regions=file_regions,
+                    file_lines=file_lines,
+                    excluded_cache=excluded_cache,
+                )
+            del part
+        return _finalize_matched_files(file_regions, file_lines, excluded_cache)
     finally:
         shutil.rmtree(work_tmp, ignore_errors=True)
         shutil.rmtree(prof_dir, ignore_errors=True)
@@ -691,22 +752,28 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = args.repo_root.resolve()
     if args.run:
         target_dir = args.target_dir if args.target_dir.is_absolute() else (repo_root / args.target_dir)
-        payload = run_hermetic_coverage(
+        matched = run_hermetic_coverage(
             repo_root,
             target_dir=target_dir,
             cargo_wrapper=args.cargo_wrapper,
             offline=not args.online,
         )
+        result = _score_matched_files(
+            matched,
+            mode="prod_only_regions_excl_cfg_test",
+            min_branches_pct=args.min_branches,
+            min_lines_pct=args.min_lines,
+            min_matched_files=args.min_files,
+        )
     else:
         payload = json.loads(args.export_json.read_text(encoding="utf-8"))
-
-    result = evaluate_llvm_cov_export(
-        payload,
-        repo_root=repo_root,
-        min_branches_pct=args.min_branches,
-        min_lines_pct=args.min_lines,
-        min_matched_files=args.min_files,
-    )
+        result = evaluate_llvm_cov_export(
+            payload,
+            repo_root=repo_root,
+            min_branches_pct=args.min_branches,
+            min_lines_pct=args.min_lines,
+            min_matched_files=args.min_files,
+        )
 
     print(f"=== AI-Guard Rust CVE-Shield LLVM Coverage ({result['mode']}) ===")
     print(f"Files measured     : {result['measured_files']}")
