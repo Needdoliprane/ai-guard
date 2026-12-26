@@ -85,6 +85,7 @@ mounted-secrets
 Makefile
 mk
 deny.toml
+ci-cve-shield-coverage.json
 config
 deploy
 docs
