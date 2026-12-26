@@ -1026,8 +1026,8 @@ fn recipes_reader_extracts_base_images_and_marks_shell_lines_unknown() {
     );
     assert_eq!(
         references.len(),
-        3,
-        "three external references at this base"
+        4,
+        "four external references at this base (node, rust, debian, distroless/cc-debian13)"
     );
     assert_eq!(internal, 1, "one internal stage at this base");
     assert!(unknown.is_empty());
