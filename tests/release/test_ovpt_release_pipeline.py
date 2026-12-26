@@ -1158,6 +1158,140 @@ class TestOvptReleasePipeline(unittest.TestCase):
                 self.assertIn(tok, allowed, f"Incompatible runtime npm license {lic} on {pkg_path}")
         self.assertGreater(runtime_count, 0)
 
+    def test_m183_cosign_verify_backoff_retry_and_fail_closed(self) -> None:
+        import textwrap
+
+        wf = RELEASE_WF_PATH.read_text(encoding="utf-8")
+        m = re.search(
+            r"- name: Sign and verify promoted OCI digests via pinned Cosign \(COMP-041, live release only\)\n"
+            r".*?run: \|\n(.*?)\n      - name: Attest SLSA v1 Build Provenance",
+            wf,
+            re.S,
+        )
+        self.assertIsNotNone(m, "release.yaml Cosign sign/verify step missing")
+        assert m is not None
+        script = textwrap.dedent(m.group(1))
+
+        self.assertIn("verify_cosign_with_retry", script)
+        self.assertNotIn("|| true", script)
+        self.assertIn("backoff_delays=(5 5 10 10)", script)
+
+        digest = "sha256:" + ("a" * 64)
+
+        def run_case(
+            *,
+            mode: str,
+            fail_count_before_ok: int,
+            dockerhub_enabled: str = "true",
+        ) -> tuple[int, str, list[str], list[str]]:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                tools_dir = td_path / "tools"
+                shim_bin = td_path / "shim-bin"
+                tools_dir.mkdir()
+                shim_bin.mkdir()
+                cosign_log = td_path / "cosign.log"
+                sleep_log = td_path / "sleep.log"
+                state_dir = td_path / "state"
+                state_dir.mkdir()
+
+                cosign_shim = tools_dir / "cosign"
+                cosign_shim.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import hashlib, os, pathlib, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "log = pathlib.Path(os.environ['TEST_COSIGN_LOG'])\n"
+                    "with log.open('a', encoding='utf-8') as fh:\n"
+                    "    fh.write(' '.join(args) + '\\n')\n"
+                    "cmd = args[0] if args else ''\n"
+                    "if cmd == 'public-key':\n"
+                    "    print('-----BEGIN PUBLIC KEY-----\\nTEST\\n-----END PUBLIC KEY-----')\n"
+                    "    raise SystemExit(0)\n"
+                    "if cmd == 'sign':\n"
+                    "    raise SystemExit(0)\n"
+                    "if cmd == 'verify':\n"
+                    "    target = args[-1]\n"
+                    "    key = hashlib.sha256(target.encode()).hexdigest()[:16]\n"
+                    "    cfile = pathlib.Path(os.environ['TEST_STATE_DIR']) / key\n"
+                    "    n = int(cfile.read_text()) + 1 if cfile.exists() else 1\n"
+                    "    cfile.write_text(str(n))\n"
+                    "    fail_n = int(os.environ['TEST_VERIFY_FAIL_COUNT'])\n"
+                    "    if n <= fail_n:\n"
+                    "        sys.stderr.write(f'transient propagation delay attempt={n} ref={target}\\n')\n"
+                    "        raise SystemExit(1)\n"
+                    "    raise SystemExit(0)\n"
+                    "raise SystemExit(2)\n",
+                    encoding="utf-8",
+                )
+                cosign_shim.chmod(0o755)
+
+                sleep_shim = shim_bin / "sleep"
+                sleep_shim.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import os, pathlib, sys\n"
+                    "with pathlib.Path(os.environ['TEST_SLEEP_LOG']).open('a', encoding='utf-8') as fh:\n"
+                    "    fh.write(' '.join(sys.argv[1:]) + '\\n')\n",
+                    encoding="utf-8",
+                )
+                sleep_shim.chmod(0o755)
+
+                env = {
+                    "PATH": f"{shim_bin}:/usr/bin:/bin",
+                    "LC_ALL": "C.UTF-8",
+                    "RUNNER_TEMP": str(td_path),
+                    "GHCR_REPO": "ghcr.io/ovpt-production/ai-guard-control",
+                    "DOCKERHUB_REPO": "docker.io/dolicorp/ai-guard-control",
+                    "DOCKERHUB_ENABLED": dockerhub_enabled,
+                    "RESOLVED_DIGEST": digest,
+                    "RELEASE_TAG": "v26.12.26.0",
+                    "GITHUB_REPOSITORY": "ovpt-production/ai-guard",
+                    "COSIGN_PRIVATE_KEY": "FAKE-SOVEREIGN-KEY" if mode == "sovereign-key" else "",
+                    "COSIGN_PASSWORD": "" if mode == "sovereign-key" else "",
+                    "TEST_COSIGN_LOG": str(cosign_log),
+                    "TEST_SLEEP_LOG": str(sleep_log),
+                    "TEST_STATE_DIR": str(state_dir),
+                    "TEST_VERIFY_FAIL_COUNT": str(fail_count_before_ok),
+                }
+                proc = subprocess.run(
+                    ["/bin/bash", "-c", script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                c_lines = cosign_log.read_text(encoding="utf-8").splitlines() if cosign_log.exists() else []
+                s_lines = sleep_log.read_text(encoding="utf-8").splitlines() if sleep_log.exists() else []
+                return proc.returncode, proc.stdout + "\n" + proc.stderr, c_lines, s_lines
+
+        # 1. Keyless OIDC transient delay: 3 failures then 4th attempt passes on both GHCR & Docker Hub
+        rc, out, clines, slines = run_case(mode="keyless-oidc", fail_count_before_ok=3, dockerhub_enabled="true")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("COSIGN_SIGNED_VERIFIED mode=keyless-oidc ref=ghcr.io/ovpt-production/ai-guard-control@" + digest, out)
+        self.assertIn("COSIGN_SIGNED_VERIFIED mode=keyless-oidc ref=docker.io/dolicorp/ai-guard-control@" + digest, out)
+        verify_lines = [ln for ln in clines if ln.startswith("verify ")]
+        self.assertEqual(len(verify_lines), 8)  # 4 attempts x 2 refs
+        self.assertTrue(all("--certificate-oidc-issuer https://token.actions.githubusercontent.com" in ln for ln in verify_lines))
+        self.assertEqual(slines, ["5", "5", "10", "5", "5", "10"])
+
+        # 2. Sovereign key transient delay: 4 failures then 5th attempt passes
+        rc, out, clines, slines = run_case(mode="sovereign-key", fail_count_before_ok=4, dockerhub_enabled="false")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("COSIGN_SIGNED_VERIFIED mode=sovereign-key ref=ghcr.io/ovpt-production/ai-guard-control@" + digest, out)
+        verify_lines = [ln for ln in clines if ln.startswith("verify ")]
+        self.assertEqual(len(verify_lines), 5)
+        self.assertTrue(all("--insecure-ignore-tlog" in ln for ln in verify_lines))
+        self.assertEqual(slines, ["5", "5", "10", "10"])
+
+        # 3. Fail-closed counterproof: persistent invalid signature fails after exactly 5 attempts (both modes)
+        for mode in ("keyless-oidc", "sovereign-key"):
+            rc, out, clines, slines = run_case(mode=mode, fail_count_before_ok=99, dockerhub_enabled="false")
+            self.assertNotEqual(rc, 0, f"{mode} must fail closed when all 5 verify attempts fail")
+            self.assertNotIn("COSIGN_SIGNED_VERIFIED", out)
+            self.assertIn("Cosign verify failed after 5/5 attempts", out)
+            verify_lines = [ln for ln in clines if ln.startswith("verify ")]
+            self.assertEqual(len(verify_lines), 5, f"{mode} must attempt verify exactly 5 times")
+            self.assertEqual(slines, ["5", "5", "10", "10"], f"{mode} must not sleep after final 5th failure")
+
 
 if __name__ == "__main__":
     unittest.main()

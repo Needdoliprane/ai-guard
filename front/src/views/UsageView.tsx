@@ -92,6 +92,7 @@ export function UsageView({
   const [loading, setLoading] = useState(true);
   const [quotaArrived, setQuotaArrived] = useState(false);
   const [pageArrived, setPageArrived] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [failedTargetNav, setFailedTargetNav] = useState<UsageNavigationState | null>(null);
 
@@ -112,6 +113,7 @@ export function UsageView({
       const seq = ++loadSeqRef.current;
       const targetCursor = to.cursors[to.cursors.length - 1] ?? null;
       const toKey = navPositionKey(to);
+      setRefreshing(mode === "refresh");
       setLoading(true);
       setQuotaArrived(false);
       setPageArrived(false);
@@ -248,7 +250,7 @@ export function UsageView({
   const measureHeader = (field: SortableMeasure, label: string) => {
     const active = sort?.field === field;
     return (
-      <th aria-sort={active ? (sort.descending ? "descending" : "ascending") : undefined}>
+      <th className="ag-measure-sort" aria-sort={active ? (sort.descending ? "descending" : "ascending") : undefined}>
         <button
           type="button"
           onClick={() =>
@@ -275,6 +277,18 @@ export function UsageView({
       return (a < b ? -1 : a > b ? 1 : 0) * (sort.descending ? -1 : 1);
     });
   }
+  const keepPage = loading && refreshing && !pageArrived && displayedUsage !== null;
+  const showPage = !loading || pageArrived || keepPage;
+  const reading = displayedUsage?.stale ? t("staleWarning") : keepPage ? t("loading") : undefined;
+  const focusInUsage = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    const target = focusInUsage.current;
+    if (!target || target.isConnected || (loading && !pageArrived)) return;
+    focusInUsage.current = null;
+    if (target.ownerDocument.activeElement === target.ownerDocument.body) {
+      (retryRef.current ?? pagesRef.current)?.focus();
+    }
+  }, [loading, pageArrived, last]);
   const nextCursor = displayedUsage ? displayedUsage.page.next_cursor ?? null : null;
   const currentPageNumber = displayedUsage ? displayedUsage.pageNumber : activeNav.cursors.length;
 
@@ -390,7 +404,10 @@ export function UsageView({
       ) : null}
 
       {canUsage ? (
-        <div className="space-y-4">
+        <div
+          className="space-y-4"
+          onFocusCapture={(event) => { focusInUsage.current = event.target; }}
+        >
           <nav
             ref={pagesRef}
             tabIndex={-1}
@@ -448,12 +465,13 @@ export function UsageView({
             </div>
           </nav>
 
-          {(!loading || pageArrived) && displayedUsage && (displayedUsage.stale || displayedUsage.page.evaluated_at) ? (
+          {showPage && displayedUsage && (keepPage || displayedUsage.stale || displayedUsage.page.evaluated_at) ? (
             <p
               className="text-sm text-[var(--ink-secondary)]"
               role="status"
               data-testid="usage-allocations-status"
             >
+              {keepPage && <strong>{t("loading")} </strong>}
               {displayedUsage.stale && <strong>{t("staleWarning")} </strong>}
               {displayedUsage.page.evaluated_at ? (
                 <>
@@ -464,8 +482,9 @@ export function UsageView({
             </p>
           ) : null}
 
-          {(!loading || pageArrived) && displayedUsage?.page.read_receipt ? (
+          {showPage && displayedUsage?.page.read_receipt ? (
             <TechDetailsButton
+              subtitle={reading}
               label={locale === "fr" ? "Reçu de lecture des allocations" : "Allocation read receipt"}
               entries={[
                 { label: "Read Receipt ID", value: displayedUsage.page.read_receipt.request_id },
@@ -474,7 +493,7 @@ export function UsageView({
             />
           ) : null}
 
-          {(!loading || pageArrived) && allocations !== null ? (
+          {showPage && allocations !== null ? (
             allocations.length === 0 ? (
               <EmptyState
                 icon={<Layers className="h-6 w-6" />}
@@ -485,7 +504,7 @@ export function UsageView({
               <Card className="overflow-hidden">
                 <div className="ag-table-wrap" tabIndex={0} role="region" aria-label={t("usageTitle")}>
                   <table className="ag-table ag-table-stack">
-                    <thead>
+                    <thead className="ag-measure-head">
                       <tr>
                         <th>Worker</th>
                         <th>Runtime</th>
@@ -526,6 +545,8 @@ export function UsageView({
                             </td>
                             <td data-label={t("actions")} className="text-right">
                               <TechDetailsButton
+                                detached
+                                subtitle={reading}
                                 label={t("techDetailsShort")}
                                 entries={[
                                   { label: locale === "fr" ? "Début" : "Started", value: alloc.started_at },

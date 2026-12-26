@@ -14,6 +14,7 @@ const files = readdirSync(source, { recursive: true })
 
 const ALLOWED_PACKAGES = new Set([
   "react",
+  "react-dom",
   "react-dom/client",
   "lucide-react",
   "recharts",

@@ -150,7 +150,6 @@ export function JournalView({
     abortRef.current = controller;
     olderPending.current = false;
     setLoadingOlder(false);
-    setCursorExpired(false);
     setLoading(true);
     setLastPageReceipt(null);
     readingList.current = true;
@@ -274,6 +273,7 @@ export function JournalView({
       }
     } finally {
       if (!controller.signal.aborted) {
+        setCursorExpired(false);
         readingList.current = false;
         const button = newestButton.current;
         if (button && button.ownerDocument.activeElement === button) journal.current?.focus();
@@ -323,6 +323,14 @@ export function JournalView({
     setLiveStatus("off");
   }, [history]);
 
+  const focusNewest = useRef(false);
+  useEffect(() => {
+    if (!cursorExpired || !focusNewest.current) return;
+    focusNewest.current = false;
+    const target = newestButton.current;
+    if (target && target.ownerDocument.activeElement === target.ownerDocument.body) target.focus();
+  }, [cursorExpired]);
+
   const loadOlder = async () => {
     const signal = abortRef.current?.signal;
     if (!signal || signal.aborted || !nextCursor || olderPending.current) return;
@@ -355,6 +363,8 @@ export function JournalView({
     } catch (err) {
       if (!signal.aborted && !(err instanceof HumanSuperseded)) {
         if (err instanceof HumanApiError && err.code === "invalid_cursor") {
+          const from = olderButton.current;
+          focusNewest.current = !!from && from.ownerDocument.activeElement === from;
           setNextCursor(null);
           setCursorExpired(true);
         }
@@ -415,31 +425,39 @@ export function JournalView({
 
   const [announcement, setAnnouncement] = useState("");
   const announced = useRef("");
-  const priorFilters = useRef({ search, decisionFilter, workspaceFilter, origin, kind });
-  const resultSize = useRef({ shown: 0, loaded: 0 });
+  const priorFilters = useRef({ search, decisionFilter, workspaceFilter, origin, kind, locale });
+  const hasFiltered = useRef(false);
+  const label = locale === "fr" ? "Lignes affichées / chargées" : "Rows shown / loaded";
+  const countText = `${label} ${filtered.length} / ${events.length}`;
+  const currentCount = useRef(countText);
   useEffect(() => {
-    resultSize.current = { shown: filtered.length, loaded: events.length };
-  }, [filtered.length, events.length]);
+    currentCount.current = countText;
+    // A data-only update invalidates an old notice without announcing each batch.
+    setAnnouncement("");
+  }, [countText]);
   useEffect(() => {
     const prior = priorFilters.current;
-    priorFilters.current = { search, decisionFilter, workspaceFilter, origin, kind };
+    priorFilters.current = { search, decisionFilter, workspaceFilter, origin, kind, locale };
     if (
       search === prior.search &&
       decisionFilter === prior.decisionFilter &&
       workspaceFilter === prior.workspaceFilter &&
       origin === prior.origin &&
-      kind === prior.kind
+      kind === prior.kind &&
+      (!hasFiltered.current || locale === prior.locale)
     ) {
       return;
     }
+    hasFiltered.current = true;
     let repeat: ReturnType<typeof setTimeout> | undefined;
     const notice = setTimeout(() => {
-      const { shown, loaded } = resultSize.current;
-      const label = locale === "fr" ? "Lignes affichées / chargées" : "Rows shown / loaded";
-      const message = `${label} ${shown} / ${loaded}`;
+      const message = currentCount.current;
       if (message === announced.current) {
         setAnnouncement("");
-        repeat = setTimeout(() => setAnnouncement(message), 100);
+        repeat = setTimeout(() => {
+          announced.current = currentCount.current;
+          setAnnouncement(currentCount.current);
+        }, 100);
       } else {
         announced.current = message;
         setAnnouncement(message);
@@ -657,7 +675,7 @@ export function JournalView({
               <time dateTime={trends.evaluated_at}>
                 {new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", {
                   dateStyle: "medium",
-                  timeStyle: "short",
+                  timeStyle: "long",
                 }).format(new Date(trends.evaluated_at))}
               </time>
               <TechDetailsButton
@@ -1008,7 +1026,7 @@ export function JournalView({
               ? "Fenêtre partielle · des lignes plus anciennes ont quitté la liste."
               : "Partial window · older rows have left the list."}
           </span>
-          {!nextCursor ? (
+          {!nextCursor && !cursorExpired ? (
             <Button
               ref={newestButton}
               data-testid="journal-restart-live"
@@ -1041,7 +1059,7 @@ export function JournalView({
       {!loading && !error && (
         <div className="flex flex-wrap items-center justify-between gap-3">
           <span ref={shownCount} tabIndex={-1} className="text-sm" data-testid="journal-shown-count">
-            {locale === "fr" ? "Lignes affichées / chargées" : "Rows shown / loaded"} {filtered.length} / {events.length}
+            {label} {filtered.length} / {events.length}
           </span>
           {nextCursor ? (
             <Button ref={olderButton} variant="secondary" size="sm" loading={loadingOlder}

@@ -1826,6 +1826,26 @@ jobs:
           key_dir=$(mktemp -d "$RUNNER_TEMP/cosign-live.XXXXXX")
           chmod 0700 "$key_dir"
           trap 'rm -rf "$key_dir"' EXIT
+          verify_cosign_with_retry() {
+            local target_ref="$1"
+            shift
+            local -a backoff_delays=(5 5 10 10)
+            local max_attempts=$(( ${#backoff_delays[@]} + 1 ))
+            local attempt=1
+            while true; do
+              if "$cosign_bin" verify "$@" "$target_ref"; then
+                return 0
+              fi
+              if (( attempt >= max_attempts )); then
+                echo "::error::Cosign verify failed after ${attempt}/${max_attempts} attempts for ${target_ref}" >&2
+                return 1
+              fi
+              local wait_s="${backoff_delays[$((attempt - 1))]}"
+              echo "Cosign verify attempt ${attempt}/${max_attempts} failed for ${target_ref}; retrying in ${wait_s}s..." >&2
+              sleep "$wait_s"
+              attempt=$((attempt + 1))
+            done
+          }
           if [[ -n "${COSIGN_PRIVATE_KEY:-}" ]]; then
             umask 077
             printf '%s\n' "$COSIGN_PRIVATE_KEY" > "$key_dir/cosign.key"
@@ -1835,17 +1855,16 @@ jobs:
             for ref in "${refs[@]}"; do
               "$cosign_bin" sign --yes --key "$key_dir/cosign.key" --signing-config "$key_dir/signing-config.json" \
                 -a "release_tag=${RELEASE_TAG}" "$ref"
-              "$cosign_bin" verify --key "$key_dir/cosign.pub" --insecure-ignore-tlog "$ref"
+              verify_cosign_with_retry "$ref" --key "$key_dir/cosign.pub" --insecure-ignore-tlog
               echo "COSIGN_SIGNED_VERIFIED mode=sovereign-key ref=${ref}"
             done
           else
             unset COSIGN_PRIVATE_KEY COSIGN_PASSWORD
             for ref in "${refs[@]}"; do
               "$cosign_bin" sign --yes -a "release_tag=${RELEASE_TAG}" "$ref"
-              "$cosign_bin" verify \
+              verify_cosign_with_retry "$ref" \
                 --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-                --certificate-identity-regexp "^https://github\.com/${GITHUB_REPOSITORY}/\.github/workflows/release\.yaml@" \
-                "$ref"
+                --certificate-identity-regexp "^https://github\.com/${GITHUB_REPOSITORY}/\.github/workflows/release\.yaml@"
               echo "COSIGN_SIGNED_VERIFIED mode=keyless-oidc ref=${ref}"
             done
           fi
