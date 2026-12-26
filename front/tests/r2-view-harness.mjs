@@ -296,6 +296,10 @@ let fullDeps = null;
 let createRootFn = null;
 
 export async function renderView(name, props, locale) {
+  return renderComponent("views", name, props, locale);
+}
+
+export async function renderComponent(folder, name, props, locale) {
   ensureDomHost();
   if (!createRootFn) {
     createRootFn = (await import("react-dom/client")).createRoot;
@@ -317,7 +321,7 @@ export async function renderView(name, props, locale) {
       return jsx[method](type, p, key);
     };
   }
-  const module = compiledFullView("views/" + name, { ...jsx, jsx: observe("jsx"), jsxs: observe("jsxs") }, fullDeps);
+  const module = compiledFullView(folder + "/" + name, { ...jsx, jsx: observe("jsx"), jsxs: observe("jsxs") }, fullDeps);
   function Route(p) {
     i18nValue = fullDeps.i18n.useI18n();
     seen = [];

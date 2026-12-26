@@ -467,8 +467,10 @@ fn warm_pool_controller_deployment_stages_0600_private_inputs_matching_cli() {
     )
     .expect("read warm-pool-controller deployment");
     assert!(
-        raw.contains("name: stage-private-inputs") && raw.contains("chmod 0600"),
-        "deployment must stage 0600 private files owned by UID 1000 for PrivateFile::open"
+        raw.contains("name: stage-private-inputs")
+            && raw.contains("\"container-init\"")
+            && raw.contains("\"stage-files\""),
+        "deployment must stage 0600 private files owned by UID 1000 via native container-init stage-files"
     );
     assert!(
         raw.contains("medium: Memory"),
@@ -529,7 +531,8 @@ fn mandate_23_ha_manifests_enforce_qa_stateless_warmpool_lease_and_mysql_profile
             "topologyKey: kubernetes.io/hostname",
             "terminationGracePeriodSeconds: 30",
             "preStop",
-            "sleep 5",
+            "sleep:",
+            "seconds: 5",
         ] {
             assert!(raw.contains(token), "{file} missing HA token `{token}`");
         }
@@ -1753,6 +1756,160 @@ fn m173_qa_demo_public_overlays_preserve_lan_routes_hardening_and_airgap_isolati
         assert!(
             !content.contains("demo-websecure"),
             "{name}: internal *.qa.k8s.home.arpa routes must NEVER attach to demo-websecure"
+        );
+    }
+}
+
+/// M299-B1..B5 structural guard on ALL `deploy/kubernetes/homelab/**` manifests:
+/// - B1: no client/BFF workload (`dashboard`, `ingress`, `ai-guard-web-egress`, `warm-pool-controller`)
+///   mounts a server TLS Secret (`ai-guard-mtls-server-tls`, `ai-guard-mysql-tls`, `ai-guard-dashboard-tls`,
+///   `ai-guard-ui-proxy-tls`, `ai-guard-ws-ui-tls`).
+/// - B2: zero `/bin/sh` / `/bin/bash` invocations across all homelab YAML manifests (distroless-ready).
+/// - B3: zero wildcard `podSelector: {}` in NetworkPolicies; Cloud has Cilium L7 `toFQDNs` (`api.typesafe.ai`)
+///   + `egressDeny: [world]` on facades; Airgap has `egressDeny: [world]` and zero L4 port 53 (`CLD-011`).
+/// - B4: stateless exposed workloads (`ingress`, `dashboard`, `ai-guard-web-egress`, `warm-pool-controller`)
+///   declare `runtimeClassName: gvisor`.
+/// - B5: every workload manifest declares `enableServiceLinks: false`, `readOnlyRootFilesystem: true`,
+///   and `ephemeral-storage:` limits (0 warnings under `ValidatingAdmissionPolicy/ovpt-pod-runtime-hardening`).
+#[test]
+fn m299_b1_to_b5_homelab_hardening_invariants() {
+    fn strip_comments(raw: &str) -> String {
+        raw.lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+    fn collect_yaml(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_dir() {
+                collect_yaml(&p, out);
+            } else if p.extension().is_some_and(|e| e == "yaml" || e == "yml") {
+                out.push(p);
+            }
+        }
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/kubernetes/homelab");
+    let mut files = Vec::new();
+    collect_yaml(&root, &mut files);
+    assert!(!files.is_empty());
+
+    // B2 + B3 global scan across every YAML file under deploy/kubernetes/homelab.
+    for file in &files {
+        let body = strip_comments(&fs::read_to_string(file).unwrap());
+        for forbidden_shell in ["/bin/sh", "/bin/bash", "sh -c"] {
+            assert!(
+                !body.contains(forbidden_shell),
+                "M299-B2: {} must not invoke shell `{forbidden_shell}` (distroless control image)",
+                file.display()
+            );
+        }
+        assert!(
+            !body.contains("podSelector: {}"),
+            "M299-B3: {} must not declare wildcard `podSelector: {{}}`",
+            file.display()
+        );
+    }
+
+    // B1: client/BFF manifests never reference any server TLS Secret.
+    let server_tls_secrets = [
+        "ai-guard-mtls-server-tls",
+        "ai-guard-mysql-tls",
+        "ai-guard-dashboard-tls",
+        "ai-guard-ui-proxy-tls",
+        "ai-guard-ws-ui-tls",
+        "ai-guard-demo-dashboard-tls",
+    ];
+    for client_manifest in [
+        "base/dashboard.yaml",
+        "base/ingress-proxy.yaml",
+        "components/web-egress-mediator/deployment.yaml",
+        "components/warm-pool-controller/deployment.yaml",
+    ] {
+        let body = strip_comments(&read_manifest(&format!(
+            "deploy/kubernetes/homelab/{client_manifest}"
+        )));
+        for secret in server_tls_secrets {
+            assert!(
+                !body.contains(secret),
+                "M299-B1: client/BFF {client_manifest} must never mount server TLS Secret `{secret}`"
+            );
+        }
+    }
+
+    // B3: Cloud L7 Cilium policies + Airgap zero-internet policy.
+    let cloud_cilium = strip_comments(&read_manifest(
+        "deploy/kubernetes/homelab/components/cloud-cilium-egress/cilium-egress-policies.yaml",
+    ));
+    for required in [
+        "apiVersion: cilium.io/v2",
+        "kind: CiliumNetworkPolicy",
+        "matchPattern: \"*\"",
+        "toFQDNs:",
+        "matchName: \"api.typesafe.ai\"",
+        "egressDeny:",
+        "- world",
+    ] {
+        assert!(
+            cloud_cilium.contains(required),
+            "M299-B3: cloud CiliumNetworkPolicy missing `{required}`"
+        );
+    }
+    assert!(!cloud_cilium.contains("0.0.0.0/0"));
+
+    let airgap_deny = strip_comments(&read_manifest(
+        "deploy/kubernetes/homelab/components/airgap-local-llm/cilium-zero-internet.yaml",
+    ));
+    assert!(
+        airgap_deny.contains("egressDeny:")
+            && airgap_deny.contains("- world")
+            && !airgap_deny.contains("port: \"53\"")
+            && !airgap_deny.contains("port: 53"),
+        "M299-B3/CLD-011: Airgap Cilium zero-internet policy must deny world without opening L4 DNS 53"
+    );
+
+    // B4: stateless exposed workloads declare `runtimeClassName: gvisor`.
+    for gvisor_manifest in [
+        "base/dashboard.yaml",
+        "base/ingress-proxy.yaml",
+        "components/web-egress-mediator/deployment.yaml",
+        "components/warm-pool-controller/deployment.yaml",
+    ] {
+        let body = strip_comments(&read_manifest(&format!(
+            "deploy/kubernetes/homelab/{gvisor_manifest}"
+        )));
+        assert!(
+            body.contains("runtimeClassName: gvisor"),
+            "M299-B4: {gvisor_manifest} must set runtimeClassName: gvisor"
+        );
+    }
+
+    // B5: every workload manifest satisfies VAP `ovpt-pod-runtime-hardening`.
+    for workload in [
+        "base/dashboard.yaml",
+        "base/ingress-proxy.yaml",
+        "base/gateway.yaml",
+        "components/web-egress-mediator/deployment.yaml",
+        "components/warm-pool-controller/deployment.yaml",
+        "components/audit-anchor-cronjob/audit-anchor-cronjob.yaml",
+        "components/durable-mysql-storage/mysql-statefulset.yaml",
+    ] {
+        let body = strip_comments(&read_manifest(&format!(
+            "deploy/kubernetes/homelab/{workload}"
+        )));
+        assert!(
+            body.contains("enableServiceLinks: false"),
+            "M299-B5: {workload} missing enableServiceLinks: false"
+        );
+        assert!(
+            body.contains("readOnlyRootFilesystem: true")
+                && !body.contains("readOnlyRootFilesystem: false"),
+            "M299-B5: {workload} must enforce readOnlyRootFilesystem: true"
+        );
+        assert!(
+            body.contains("ephemeral-storage:"),
+            "M299-B5: {workload} missing resources.limits.ephemeral-storage"
         );
     }
 }

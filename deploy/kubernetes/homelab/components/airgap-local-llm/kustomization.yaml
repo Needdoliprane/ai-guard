@@ -6,6 +6,7 @@ resources:
   - mtls-service.yaml
   - networkpolicies.yaml
   - cilium-kube-apiserver-egress.yaml
+  - cilium-zero-internet.yaml
 patches:
   - path: delete-gateway-pvc.yaml
   - path: gateway-airgap-patch.yaml

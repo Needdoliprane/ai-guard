@@ -51,6 +51,10 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
         className,
       )}
       {...props}
+      onClick={loading ? event => {
+        event.preventDefault();
+        event.stopPropagation();
+      } : props.onClick}
     >
       {loading ? <Loader2 className="h-4 w-4 animate-spin shrink-0" aria-hidden="true" /> : null}
       {children}

@@ -39,7 +39,10 @@ spec:
         app.kubernetes.io/name: ai-guard
         app.kubernetes.io/component: mysql-storage
     spec:
+      # M299-B4 documented runc exception: stateful MySQL 8.4 InnoDB database (`--innodb-flush-method=fsync`,
+      # direct disk I/O + buffer pool mmap) stays on hardened runc per Mandat 299 §3 B4.
       automountServiceAccountToken: false
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 999
@@ -58,6 +61,8 @@ spec:
             - "--ssl-key=/run/mysql-tls/tls.key"
             - "--innodb-flush-method=fsync"
             - "--skip-name-resolve"
+            - "--socket=/var/run/mysqld/mysqld.sock"
+            - "--pid-file=/var/run/mysqld/mysqld.pid"
           env:
             - name: MYSQL_ROOT_PASSWORD_FILE
               value: "/run/mysql-secrets/root-password"
@@ -66,7 +71,7 @@ spec:
               containerPort: 3306
           securityContext:
             allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
           resources:
@@ -76,9 +81,16 @@ spec:
             limits:
               cpu: "1000m"
               memory: "1Gi"
+              ephemeral-storage: "512Mi"
           volumeMounts:
             - name: mysql-data
               mountPath: /var/lib/mysql
+            - name: mysql-run
+              mountPath: /var/run/mysqld
+            - name: mysql-files
+              mountPath: /var/lib/mysql-files
+            - name: tmp
+              mountPath: /tmp
             - name: mysql-tls
               mountPath: /run/mysql-tls
               readOnly: true
@@ -86,6 +98,15 @@ spec:
               mountPath: /run/mysql-secrets
               readOnly: true
       volumes:
+        - name: mysql-run
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: mysql-files
+          emptyDir:
+            sizeLimit: 32Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi
         - name: mysql-tls
           secret:
             secretName: ai-guard-mysql-tls

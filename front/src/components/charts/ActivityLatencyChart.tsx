@@ -4,6 +4,7 @@ import {
   CartesianGrid,
   ComposedChart,
   Line,
+  ReferenceArea,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -119,6 +120,24 @@ export const ActivityLatencyChart = memo(function ActivityLatencyChart({
                 );
               }}
             />
+            {points.map((point, index) => point.indeterminate && (
+              <ReferenceArea
+                key={index}
+                x1={point.label}
+                x2={point.label}
+                yAxisId="count"
+                ifOverflow="hidden"
+                shape={({ x, y, width, height }) => (
+                  <svg x={x} y={y} width={width} height={height} overflow="hidden"
+                    data-coverage="indeterminate" pointerEvents="none" stroke="var(--amber-ink)">
+                    <title>{point.rangeLabel} · {t("indeterminateCoverage")}</title>
+                    {Array.from({ length: Math.ceil((height + width) / 8) }, (_, i) => (
+                      <line key={i} x1={0} y1={i * 8} x2={width} y2={i * 8 - width} />
+                    ))}
+                  </svg>
+                )}
+              />
+            ))}
             <Bar yAxisId="count" dataKey="allow" stackId="v" fill="var(--emerald-solid)" radius={[0, 0, 0, 0]} maxBarSize={24} isAnimationActive={false} />
             <Bar yAxisId="count" dataKey="review" stackId="v" fill="var(--amber-solid)" radius={[0, 0, 0, 0]} maxBarSize={24} isAnimationActive={false} />
             {hasUnspecified ? (

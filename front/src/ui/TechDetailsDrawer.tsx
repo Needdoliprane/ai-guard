@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Check, ChevronRight, Code2, Copy, ShieldCheck } from "lucide-react";
 import { NativeDialog } from "./Dialog.tsx";
 import { Button } from "./Button.tsx";
 import { useToast } from "./Toast.tsx";
 import { useI18n } from "../i18n/index.tsx";
 import { cn } from "./cn.ts";
+import { createPortal } from "react-dom";
 
 export interface TechDetailEntry {
   label: string;
@@ -23,17 +24,33 @@ export function CopyIdButton({
   compact?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
+  const attempt = useRef(0);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useLayoutEffect(() => {
+    setCopied(false);
+    return () => {
+      attempt.current += 1;
+      if (timer.current !== null) clearTimeout(timer.current);
+    };
+  }, [value]);
   const toast = useToast();
   const { t } = useI18n();
 
   const handleCopy = async () => {
+    const current = ++attempt.current;
+    if (timer.current !== null) clearTimeout(timer.current);
+    setCopied(false);
     try {
       await navigator.clipboard.writeText(value);
+      if (current !== attempt.current) return;
       setCopied(true);
       toast.success(t("copied"));
-      setTimeout(() => setCopied(false), 1800);
+      timer.current = setTimeout(() => {
+        if (current === attempt.current) setCopied(false);
+      }, 1800);
     } catch {
-      toast.error(t("copyUnavailable"));
+      if (current === attempt.current) toast.error(t("copyUnavailable"));
     }
   };
 
@@ -63,6 +80,7 @@ export function TechDetailsButton({
   title,
   subtitle,
   entries,
+  detached = false,
   rawJson,
   label,
   className,
@@ -70,11 +88,18 @@ export function TechDetailsButton({
   title?: string;
   subtitle?: string;
   entries: TechDetailEntry[];
+  detached?: boolean;
   rawJson?: unknown;
   label?: string;
   className?: string;
 }) {
   const [open, setOpen] = useState(false);
+  // A row can move when the next page snapshot arrives. Moving an open
+  // dialog with it would silently remove the dialog from the top layer.
+  const place = (drawer: React.ReactElement) =>
+    open && detached && typeof document !== "undefined" && document.body?.nodeType === 1
+      ? createPortal(drawer, document.body)
+      : drawer;
   const { t } = useI18n();
   const filtered = entries.filter((e) => e.value.trim().length > 0);
 
@@ -93,7 +118,7 @@ export function TechDetailsButton({
         <ChevronRight className="h-3.5 w-3.5 text-[var(--ink-muted)]" aria-hidden="true" />
       </button>
 
-      <NativeDialog
+      {place(<NativeDialog
         open={open}
         onClose={() => setOpen(false)}
         variant="drawer"
@@ -141,7 +166,7 @@ export function TechDetailsButton({
             </div>
           ) : null}
         </div>
-      </NativeDialog>
+      </NativeDialog>)}
     </>
   );
 }

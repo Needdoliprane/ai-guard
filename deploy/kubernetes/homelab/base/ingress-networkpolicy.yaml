@@ -1,0 +1,49 @@
+# M299-B3: Role-to-role micro-segmentation for `app: ingress`.
+# Ingress ONLY from Traefik pods on TCP 4000/8787; Egress ONLY to `app: dashboard` (4000)
+# and `app: gateway` (8787/8788). Zero `podSelector: {}` and zero L4 port 53 in `base/`
+# (Airgap DNS stays governed exclusively by CCNP `ovtp-airgap-dns-l7`, CLD-011).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-guard-ingress-internal
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard
+    app.kubernetes.io/component: ingress
+spec:
+  podSelector:
+    matchLabels:
+      app: ingress
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 4000
+        - protocol: TCP
+          port: 8787
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: dashboard
+      ports:
+        - protocol: TCP
+          port: 4000
+    - to:
+        - podSelector:
+            matchLabels:
+              app: gateway
+      ports:
+        - protocol: TCP
+          port: 8787
+        - protocol: TCP
+          port: 8788

@@ -18,7 +18,9 @@ spec:
         app.kubernetes.io/name: ai-guard
         app.kubernetes.io/component: ingress
     spec:
+      runtimeClassName: gvisor
       automountServiceAccountToken: false
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -61,6 +63,7 @@ spec:
             limits:
               cpu: "500m"
               memory: "192Mi"
+              ephemeral-storage: "128Mi"
           readinessProbe:
             exec:
               command:

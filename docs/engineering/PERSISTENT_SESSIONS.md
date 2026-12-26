@@ -6,6 +6,12 @@
 
 En complément des workers jetables 1-shot (`broker serve` / Jobs Kubernetes éphémères), `ai-guard` propose un mode explicite de **session longue en conteneur persistant dédié**, conçu pour exécuter une séquence d'opérations conservant un état `/workspace` entre commandes, détachements et reconnexions — sans affaiblir l'isolation ni le kill-switch.
 
+### Pagination V2
+
+La requête `GET /api/v1/human/persistent-sessions/pages` accepte de 0 à 200 lignes par segment, avec 50 par défaut. Au moins une des limites `active_limit` et `history_limit` doit être positive.
+
+The session page accepts 0 to 200 rows per segment and defaults to 50. At least one of `active_limit` and `history_limit` must be positive.
+
 ### Activité et expiration / Activity and expiry
 
 SQLite conserve la date d’activité la plus récente. Une commande qui se termine en retard ne raccourcit pas le délai d’inactivité. La durée de vie absolue reste inchangée.

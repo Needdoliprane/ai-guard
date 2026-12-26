@@ -23,8 +23,10 @@ spec:
         app.kubernetes.io/name: ai-guard-web-egress
         app.kubernetes.io/component: web-egress-mediator
     spec:
+      runtimeClassName: gvisor
       serviceAccountName: ai-guard-web-egress
       automountServiceAccountToken: true
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -36,17 +38,19 @@ spec:
         - name: stage-private
           image: ghcr.io/ovpt-production/ai-guard-control:sha-placeholder
           imagePullPolicy: IfNotPresent
-          command:
-            - /bin/sh
-            - -c
-            - >-
-              set -eu; umask 077;
-              for f in web-egress-mediator.json egress-mediator.token; do
-                cp "/run/mediator-raw/$f" "/run/mediator/$f"; chmod 0600 "/run/mediator/$f";
-              done;
-              for f in tls.crt tls.key ca.crt; do
-                cp "/run/mtls-raw/$f" "/run/mtls/$f"; chmod 0600 "/run/mtls/$f";
-              done
+          args:
+            - "container-init"
+            - "stage-files"
+            - "--copy"
+            - "/run/mediator-raw/web-egress-mediator.json:/run/mediator/web-egress-mediator.json"
+            - "--copy"
+            - "/run/mediator-raw/egress-mediator.token:/run/mediator/egress-mediator.token"
+            - "--copy"
+            - "/run/mtls-raw/tls.crt:/run/mtls/tls.crt"
+            - "--copy"
+            - "/run/mtls-raw/tls.key:/run/mtls/tls.key"
+            - "--copy"
+            - "/run/mtls-raw/ca.crt:/run/mtls/ca.crt"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -59,6 +63,7 @@ spec:
             limits:
               cpu: "100m"
               memory: "64Mi"
+              ephemeral-storage: "64Mi"
           volumeMounts:
             - name: mediator-config-raw
               mountPath: /run/mediator-raw
@@ -94,6 +99,7 @@ spec:
             limits:
               cpu: "500m"
               memory: "256Mi"
+              ephemeral-storage: "128Mi"
           readinessProbe:
             tcpSocket:
               port: proxy

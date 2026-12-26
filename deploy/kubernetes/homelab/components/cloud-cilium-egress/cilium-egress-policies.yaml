@@ -1,0 +1,98 @@
+# M299-B3: Cloud Cilium L7 toFQDNs & role-to-role egress micro-segmentation for `ai-guard`.
+# - Eliminates generic `0.0.0.0/0:443` and `podSelector: {}`:
+#   1. `app: gateway`: L7 DNS proxy (`rules.dns: [{matchPattern: "*"}]`) + `toFQDNs`
+#      strictly limited to `api.typesafe.ai:443` (TypeSafe Jev), plus exact role peers
+#      (Traefik OIDC 443/8443, persistent-unleash-workspace:3000, ai-guard-mysql:3306).
+#      (`kube-apiserver` TCP 443/6443 is granted by `ai-guard-gateway-kube-apiserver-egress`.)
+#   2. `app: ingress` and `app: dashboard`: CoreDNS:53 only (internal peers via base NetPols)
+#      plus explicit `egressDeny: [world]` enforcing zero Internet immediately even before
+#      Ops removes `0.0.0.0/0:443` from `ovtp-app-baseline`.
+# - `ai-guard-web-egress` remains the SOLE component allowed dynamic controlled HTTPS egress
+#   (ADR 0001 D2 / Mandat 299 §3 B3).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: ai-guard-cloud-gateway-egress-l7
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard
+    app.kubernetes.io/component: gateway
+spec:
+  endpointSelector:
+    matchLabels:
+      app: gateway
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toFQDNs:
+        - matchName: "api.typesafe.ai"
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: traefik
+            k8s:app.kubernetes.io/name: traefik
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "8443"
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            ai-guard.ovpt.io/component: persistent-unleash-workspace
+      toPorts:
+        - ports:
+            - port: "3000"
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            app: ai-guard-mysql
+      toPorts:
+        - ports:
+            - port: "3306"
+              protocol: TCP
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: ai-guard-cloud-facades-egress
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard
+    app.kubernetes.io/component: facades
+spec:
+  endpointSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          - ingress
+          - dashboard
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+  egressDeny:
+    - toEntities:
+        - world

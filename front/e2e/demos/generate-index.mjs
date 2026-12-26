@@ -12,6 +12,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { requireDemoEvidence } from "./demo-evidence.mjs";
 const DEMO_ROOT = process.env.AI_GUARD_DEMO_OUT_DIR || "/Volumes/Home/MacStudioData/demo/ai-guard";
 
 const SECRET_PATTERNS = [
@@ -111,7 +112,7 @@ function parseSummary(dirPath, slug) {
   const gitSha = (raw.match(/-\s+\*\*SHA Git\*\*\s*:\s*`([^`]+)`/m)?.[1] || "—").trim();
   const recordedAt = (raw.match(/-\s+\*\*Date d[’']enregistrement\*\*\s*:\s*`([^`]+)`/m)?.[1] || "—").trim();
   const replayCmd = (raw.match(/-\s+\*\*Commande de rejeu\*\*\s*:\s*`([^`]+)`/m)?.[1] || `cd front && npx playwright test --config=playwright.demos.config.ts e2e/demos/${slug}.spec.ts`).trim();
-  const videoSizeKb = Math.round(statSync(videoPath).size / 1024);
+  const videoSizeKb = statSync(videoPath).size / 1024;
   const stepCount = existsSync(stepsDir)
     ? readdirSync(stepsDir).filter((f) => f.endsWith(".png")).length
     : 0;
@@ -133,17 +134,16 @@ function parseSummary(dirPath, slug) {
   }
 
   const probesPath = join(dirPath, "backend-probes.json");
-  let oracle = "—";
-  let probesRaw = "";
-  let oraclePass = false;
-  if (existsSync(probesPath)) {
-    probesRaw = readFileSync(probesPath, "utf8");
-    const parsed = JSON.parse(probesRaw);
-    const c = parsed.counts ?? {};
-    oraclePass = parsed.verdict === "PASS";
-    oracle = `${oraclePass ? "✅" : "❌"} ${parsed.verdict} · ${(c.probes ?? 0) - (c.probes_failed ?? 0)}/${c.probes ?? 0} sondes · ${(c.geometry_shots ?? 0) - (c.geometry_failed ?? 0)}/${c.geometry_shots ?? 0} vues`;
-  }
+  const probesRaw = readFileSync(probesPath, "utf8");
+  const { counts } = requireDemoEvidence(slug, JSON.parse(probesRaw), videoInfo, statSync(videoPath).size);
+  const observed = n => n ? n + "/" + n : "—";
+  const oracle = `${observed(counts.probes)} sondes · ${observed(counts.geometry_shots)} vues`;
+  return { slug, title, promise, mode, gitSha, recordedAt, replayCmd, videoSizeKb, videoInfo,
+    stepCount, summaryPath, raw, probesPath, probesRaw, oracle, dirPath };
+}
 
+function addCaptions(entry) {
+  const { dirPath, videoInfo } = entry;
   const chaptersRaw = readFileSync(join(dirPath, "chapters.txt"), "utf8");
   const ytDescRaw = readFileSync(join(dirPath, "youtube-description.md"), "utf8");
   const parsedChapterCues = chaptersRaw
@@ -164,12 +164,18 @@ function parseSummary(dirPath, slug) {
     const ms = Math.round((c - Math.floor(c)) * 1000);
     return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")},${String(Math.min(999, ms)).padStart(3, "0")}`;
   };
-  const totalDurSrt = Math.max(5, videoInfo.duration);
+  const totalDurSrt = videoInfo.duration;
+  // Match demo-kit for both tracks, including very short final chapters.
+  const cueEnds = parsedChapterCues.map((cue, i) => {
+    const boundary = Math.min(totalDurSrt, parsedChapterCues[i + 1]?.startSec ?? totalDurSrt);
+    const available = Math.floor(boundary * 1000) - cue.startSec * 1000;
+    if (!(available > 0)) throw new Error(`Invalid subtitle interval at cue ${i + 1}`);
+    return cue.startSec + (available - Math.min(150, Math.floor(available / 2))) / 1000;
+  });
   const srtPath = join(dirPath, "subtitles.fr.srt");
   if (!existsSync(srtPath)) {
     const srtBlocks = parsedChapterCues.map((cue, idx) => {
-      const nextStart = idx + 1 < parsedChapterCues.length ? parsedChapterCues[idx + 1].startSec : totalDurSrt;
-      const endSec = Math.max(cue.startSec + 1.5, Math.min(totalDurSrt, nextStart - 0.15));
+      const endSec = cueEnds[idx];
       return `${idx + 1}\n${fmtSrt(cue.startSec)} --> ${fmtSrt(endSec)}\n${cue.text}\n`;
     });
     writeFileSync(srtPath, srtBlocks.join("\n"), "utf8");
@@ -177,8 +183,7 @@ function parseSummary(dirPath, slug) {
   const srtEnPath = join(dirPath, "subtitles.en.srt");
   if (!existsSync(srtEnPath)) {
     const srtEnBlocks = parsedChapterCues.map((cue, idx) => {
-      const nextStart = idx + 1 < parsedChapterCues.length ? parsedChapterCues[idx + 1].startSec : totalDurSrt;
-      const endSec = Math.max(cue.startSec + 1.5, Math.min(totalDurSrt, nextStart - 0.15));
+      const endSec = cueEnds[idx];
       const prefix = idx === 0 ? "[ai-guard · Opening]" : `[Step ${idx}/${Math.max(1, parsedChapterCues.length - 1)}]`;
       return `${idx + 1}\n${fmtSrt(cue.startSec)} --> ${fmtSrt(endSec)}\n${prefix} ${cue.text}\n`;
     });
@@ -187,27 +192,14 @@ function parseSummary(dirPath, slug) {
   const srtRaw = readFileSync(srtPath, "utf8");
   const srtEnRaw = readFileSync(srtEnPath, "utf8");
   const toVtt = (srt) =>
-    "WEBVTT\n\n" + srt.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, "$1.$2");
+    "WEBVTT\n\n" + srt.replace(/^(\d{2,}:\d{2}:\d{2}),(\d{3}[ \t]+-->[ \t]+\d{2,}:\d{2}:\d{2}),(\d{3})(?=[ \t]|$)/gm, "$1.$2.$3");
   const vttPath = join(dirPath, "subtitles.fr.vtt");
   const vttEnPath = join(dirPath, "subtitles.en.vtt");
   writeFileSync(vttPath, toVtt(srtRaw), "utf8");
   writeFileSync(vttEnPath, toVtt(srtEnRaw), "utf8");
 
   return {
-    slug,
-    title,
-    promise,
-    mode,
-    gitSha,
-    recordedAt,
-    replayCmd,
-    videoSizeKb,
-    videoInfo,
-    stepCount,
-    summaryPath,
-    raw,
-    probesPath,
-    probesRaw,
+    ...entry,
     chaptersPath: join(dirPath, "chapters.txt"),
     chaptersRaw,
     srtPath,
@@ -216,8 +208,6 @@ function parseSummary(dirPath, slug) {
     srtEnRaw,
     ytDescPath: join(dirPath, "youtube-description.md"),
     ytDescRaw,
-    oracle,
-    oraclePass,
   };
 }
 
@@ -230,19 +220,16 @@ function main() {
     throw new Error(`RESIDUAL WEBM GATE FAILED (${residualWebm.length} files): ${residualWebm.slice(0, 5).join(", ")}`);
   }
   const dirEntries = readdirSync(DEMO_ROOT, { withFileTypes: true }).filter((d) => d.isDirectory());
+  if (!dirEntries.length) throw new Error("No demo folders to index");
   const timestampedParasites = dirEntries.filter((d) => /202\d-\d{2}-\d{2}T/.test(d.name));
   if (timestampedParasites.length > 0) {
     throw new Error(
       `PARASITE TIMESTAMPED DIRS GATE FAILED: ${timestampedParasites.map((d) => d.name).join(", ")}`,
     );
   }
-  const entries = dirEntries
-    .map((d) => parseSummary(join(DEMO_ROOT, d.name), d.name))
-    .filter(Boolean);
-  const failedOracle = entries.filter((e) => !e.oraclePass);
-  if (failedOracle.length > 0) {
-    throw new Error(`ORACLE GATE FAILED on: ${failedOracle.map((e) => e.slug).join(", ")}`);
-  }
+  // Finish all report and metadata checks before the first subtitle write.
+  const verified = dirEntries.map(d => parseSummary(join(DEMO_ROOT, d.name), d.name));
+  const entries = verified.map(addCaptions);
 
   const levels = entries
     .filter((e) => e.slug.startsWith("level-"))
@@ -252,8 +239,8 @@ function main() {
     .sort((a, b) => a.slug.localeCompare(b.slug));
 
   const totalSteps = entries.reduce((sum, e) => sum + e.stepCount, 0);
-  const totalMb = (entries.reduce((sum, e) => sum + e.videoSizeKb, 0) / 1024).toFixed(1);
-  const totalSec = entries.reduce((sum, e) => sum + e.videoInfo.duration, 0);
+  const totalMb = (entries.reduce((sum, e) => sum + e.videoSizeKb * 1024, 0) / 1_048_576).toFixed(1);
+  const totalSec = entries.reduce((sum, e) => sum + Math.round(e.videoInfo.duration * 1_000_000), 0) / 1_000_000;
   const distinctShas = [...new Set(entries.map((e) => e.gitSha).filter((s) => s && s !== "—"))];
 
   const lines = [
@@ -261,9 +248,8 @@ function main() {
     "",
     `- **Dernière mise à jour (UTC)** : \`${new Date().toISOString()}\``,
     `- **SHA Git campagne** : ${distinctShas.length > 0 ? distinctShas.map((s) => `\`${s.slice(0, 12)}\``).join(", ") : "`—`"}`,
-    `- **Catalogue** : **${levels.length} paliers progressifs** (Niveau 1 → Niveau 4 « Config de l’Enfer ») + **${features.length} démonstrations fonctionnelles** = **${entries.length} vidéos Full HD 1080p** (\`${totalMb} Mio\`, \`${Math.round(totalSec)} s\` cumulées, \`${totalSteps}\` captures PNG)`,
-    "- **Qualité YouTube vérifiée `ffprobe`** : **`1920×1080`**, H.264 High (`CRF 18`, `30 fps`, `yuv420p`, **`AAC 48 kHz`**, `+faststart`, durée `> 10 s`), vitesse humaine (`slowMo: 600ms`, pauses lisibles, curseur visuel), déjà authentifié (zéro écran de login), `0` erreur JS/CSP, `0` secret",
-    "- **Zéro-Triche & Honnêteté** : configurations clés saisies à la main à l'écran et/ou via assistant IA Opt-in (zéro pré-injection cachée, zéro mock backend, zéro vidéo recyclée)",
+    `- **Catalogue** : **${levels.length} paliers progressifs** + **${features.length} démonstrations fonctionnelles** = **${entries.length} vidéos Full HD 1080p** (\`${totalMb} Mio\`, \`${Math.round(totalSec)} s\` cumulées, \`${totalSteps}\` captures PNG)`,
+    "- Les mesures vidéo ci-dessous proviennent des lectures de métadonnées de cette campagne.",
     "- **Pipeline reproductible en 1 commande** : `cd front && npm run demos:full`",
     ...(existsSync(join(DEMO_ROOT, "00-ai-guard-master-showcase-1080p.mp4"))
       ? [
@@ -291,39 +277,38 @@ function main() {
         ]
       : []),
     ...(existsSync(join(DEMO_ROOT, "showcase.html"))
-      ? ["- **Portail Studio Cinéma & Preuves Hors-Ligne v13 (Mandat 86)** : [showcase.html](./showcase.html) ([SHOWCASE.html](./SHOWCASE.html)) — lecteur 1080p + AAC 48 kHz + sous-titres WebVTT FR/EN, 5 Reels `xfade`, comparateur Avant/Après interactif, Storyboard Filmstrip cliquable, téléchargement preuves, lightbox clavier, vitesse `0.75×..2×`, matrice `F01..F45 × B1..B6` & sondes Quadruple-Oracle"]
+      ? ["- [Consulter la vitrine hors ligne](./showcase.html)"]
       : []),
-    "- **12 Fichiers Maîtres & Audits (v3 `B1..B6` + M75/M80/M86)** : [INDEX.md](./INDEX.md) · [SHOWCASE.html](./SHOWCASE.html) · [gaps-audit.md](./gaps-audit.md) · [audit-closure-matrix.md](./audit-closure-matrix.md) · [deployments-matrix.md](./deployments-matrix.md) · [providers-backends-matrix.md](./providers-backends-matrix.md) · [functional-matrix.md](./functional-matrix.md) ([JSON](./functional-matrix.json)) · [buttons-coverage.md](./buttons-coverage.md) · [resilience-report.md](./resilience-report.md) · [ux-friction-log.md](./ux-friction-log.md) · [visual-ux-audit.md](./visual-ux-audit.md)",
+    "- Les inventaires et scénarios du mandat 86 restent des références historiques.",
     "",
     "---",
     "",
-    "## Parcours progressif de prise en main & montée en charge (4 paliers)",
+    "## Parcours progressif de prise en main & montée en charge (paliers reçus)",
     "",
     "| Palier | Titre | Durée & `ffprobe` | SHA Git | Date (UTC) | Statut & Oracle | Kit YouTube & Rejeu |",
     "|---|---|---|---|---|---|---|",
     ...levels.map(
       (e) =>
-        `| \`${e.slug}\` | **${e.title}** | \`${e.videoInfo.width}×${e.videoInfo.height} ${e.videoInfo.codec} ${e.videoInfo.pixFmt} ${Math.round(e.videoInfo.fps)}fps\` · ${e.videoInfo.duration.toFixed(1)}s | \`${e.gitSha.slice(0, 9)}\` | \`${e.recordedAt.slice(0, 19)}Z\` | ${e.oracle} | [demo.mp4](./${e.slug}/demo.mp4) (${e.videoSizeKb} Kio) · [thumb](./${e.slug}/thumbnail.png) · [chapitres](./${e.slug}/chapters.txt) · [SRT FR](./${e.slug}/subtitles.fr.srt) · [summary.md](./${e.slug}/summary.md) · \`${e.replayCmd}\` |`,
+        `| \`${e.slug}\` | **${e.title}** | \`${e.videoInfo.width}×${e.videoInfo.height} ${e.videoInfo.codec} ${e.videoInfo.pixFmt} ${Math.round(e.videoInfo.fps)}fps\` · ${e.videoInfo.duration.toFixed(1)}s | \`${e.gitSha.slice(0, 9)}\` | \`${e.recordedAt.slice(0, 19)}Z\` | ${e.oracle} | [demo.mp4](./${e.slug}/demo.mp4) (${Math.round(e.videoSizeKb)} Kio) · [thumb](./${e.slug}/thumbnail.png) · [chapitres](./${e.slug}/chapters.txt) · [SRT FR](./${e.slug}/subtitles.fr.srt) · [summary.md](./${e.slug}/summary.md) · \`${e.replayCmd}\` |`,
     ),
     "",
     "---",
     "",
-    "## Catalogue complet des fonctionnalités & promesses clientes",
+    "## Démonstrations reçues",
     "",
     "| # | Slug & Titre | Durée & `ffprobe` | SHA Git | Date (UTC) | Statut & Oracle | Kit YouTube & Rejeu |",
     "|---|---|---|---|---|---|---|",
     ...features.map(
       (e, idx) =>
-        `| ${String(idx + 1).padStart(2, "0")} | \`${e.slug}\` — **${e.title}** | \`${e.videoInfo.width}×${e.videoInfo.height} ${e.videoInfo.codec} ${e.videoInfo.pixFmt} ${Math.round(e.videoInfo.fps)}fps\` · ${e.videoInfo.duration.toFixed(1)}s | \`${e.gitSha.slice(0, 9)}\` | \`${e.recordedAt.slice(0, 19)}Z\` | ${e.oracle} | [demo.mp4](./${e.slug}/demo.mp4) (${e.videoSizeKb} Kio) · [thumb](./${e.slug}/thumbnail.png) · [chapitres](./${e.slug}/chapters.txt) · [SRT FR](./${e.slug}/subtitles.fr.srt) · [summary.md](./${e.slug}/summary.md) · \`${e.replayCmd}\` |`,
+        `| ${String(idx + 1).padStart(2, "0")} | \`${e.slug}\` — **${e.title}** | \`${e.videoInfo.width}×${e.videoInfo.height} ${e.videoInfo.codec} ${e.videoInfo.pixFmt} ${Math.round(e.videoInfo.fps)}fps\` · ${e.videoInfo.duration.toFixed(1)}s | \`${e.gitSha.slice(0, 9)}\` | \`${e.recordedAt.slice(0, 19)}Z\` | ${e.oracle} | [demo.mp4](./${e.slug}/demo.mp4) (${Math.round(e.videoSizeKb)} Kio) · [thumb](./${e.slug}/thumbnail.png) · [chapitres](./${e.slug}/chapters.txt) · [SRT FR](./${e.slug}/subtitles.fr.srt) · [summary.md](./${e.slug}/summary.md) · \`${e.replayCmd}\` |`,
     ),
     "",
     "---",
     "",
-    "## Audit Zéro-Secret & `ffprobe` automatisés",
+    "## Mesures de la campagne",
     "",
-    `- **Vidéos vérifiées \`ffprobe\`** : \`${entries.length}/${entries.length}\` conformes (\`1920×1080\`, \`h264\`, \`yuv420p\`, \`30 fps\`, \`AAC 48 kHz\`, \`+faststart\`, durée \`> 10 s\`, \`0\` \`.webm\`, \`0\` dossier horodaté)`,
-    `- **Documents vérifiés Zéro-Secret** : \`${entries.length}\` lots complets (\`summary.md\`, \`backend-probes.json\`, \`chapters.txt\`, \`subtitles.fr.srt\`, \`subtitles.en.srt\`, \`youtube-description.md\`) + \`INDEX.md\` + \`gaps-audit.md\` + matrices`,
-    "- **Résultat** : **PASS (`0` clé API, `0` mot de passe, `0` clé privée)**",
+    `- Métadonnées vidéo conformes pour ${entries.length} fichiers. ${totalSteps} captures répertoriées.`,
+    "- Les résultats par scénario portent uniquement sur les sondes et les vues du rapport associé.",
     "",
   ];
 
@@ -392,7 +377,7 @@ function main() {
   }
 
   console.log(
-    `[generate-index] PASS — ${indexPath} updated (${levels.length} levels + ${features.length} features = ${entries.length} YouTube 1080p videos, ${totalSteps} PNGs, 0 secrets).`,
+    `[generate-index] ${entries.length} rapports traités, ${totalSteps} captures répertoriées.`,
   );
 }
 

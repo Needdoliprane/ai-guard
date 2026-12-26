@@ -28,6 +28,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 
+import { requireDemoEvidence } from "./demo-evidence.mjs";
 const DEMO_ROOT = process.env.AI_GUARD_DEMO_OUT_DIR || "/Volumes/Home/MacStudioData/demo/ai-guard";
 
 function findBin(name) {
@@ -85,7 +86,7 @@ function fmtSrt(sec) {
 }
 
 function srtToVtt(srt) {
-  return "WEBVTT\n\n" + srt.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, "$1.$2");
+  return "WEBVTT\n\n" + srt.replace(/^(\d{2,}:\d{2}:\d{2}),(\d{3}[ \t]+-->[ \t]+\d{2,}:\d{2}:\d{2}),(\d{3})(?=[ \t]|$)/gm, "$1.$2.$3");
 }
 
 function escapeHtml(str) {
@@ -119,7 +120,7 @@ function collectDemos() {
     const dir = join(DEMO_ROOT, slug);
     const mp4 = join(dir, "demo.mp4");
     const summaryPath = join(dir, "summary.md");
-    if (!existsSync(mp4) || !existsSync(summaryPath)) continue;
+    if (!existsSync(mp4) || !existsSync(summaryPath)) throw new Error(`Incomplete demo for ${slug}`);
     const summary = readFileSync(summaryPath, "utf8");
     const title = (summary.match(/^#\s+(.+)$/m)?.[1] || slug).trim();
     const promise = (summary.match(/-\s+\*\*Promesse cliente\*\*\s*:\s*(.+)$/m)?.[1] || "").trim();
@@ -137,6 +138,7 @@ function collectDemos() {
           .sort()
       : [];
     const info = ffprobe(mp4);
+    requireDemoEvidence(slug, probes, info, statSync(mp4).size);
     demos.push({
       slug,
       category: slug.startsWith("level-") ? "levels" : "features",
@@ -144,18 +146,21 @@ function collectDemos() {
       promise,
       mode,
       durationSec: Number(info.duration.toFixed(1)),
-      sizeKb: Math.round(statSync(mp4).size / 1024),
+      durationUs: Math.round(info.duration * 1_000_000),
+      sizeKb: statSync(mp4).size / 1024,
       resolution: `${info.width}×${info.height}`,
       codec: info.codec,
       chapters,
       steps,
-      verdict: probes?.verdict ?? "PASS",
+      reportAt: probes.generated_at,
+      verdict: probes.verdict,
       probesTotal: probes?.counts?.probes ?? 0,
       probesFailed: probes?.counts?.probes_failed ?? 0,
       geoTotal: probes?.counts?.geometry_shots ?? 0,
       geoFailed: probes?.counts?.geometry_failed ?? 0,
     });
   }
+  if (!demos.length) throw new Error("No demos to present");
   return demos;
 }
 
@@ -377,14 +382,15 @@ function buildCinemaReel(demos, opts) {
         [
           `# ${opts.title}`,
           "",
-          `${opts.description} (${plan.length} séquences réelles en fondu enchaîné cinéma \`xfade\`, ${finalInfo.duration.toFixed(1)} s, 1920×1080 H.264 High CRF 18, 30 fps, yuv420p, +faststart).`,
+          `Montage de ${plan.length} séquences, durée mesurée ${finalInfo.duration.toFixed(1)} s.`,
+          `Description de référence M86 · ${opts.description}`,
           "",
           "## Chapitres YouTube",
           ...chapters.map((c) => `${c.ts} ${c.label}`),
           "",
-          "## Preuves & Reproductibilité",
-          "- 100 % enregistré contre les vrais composants (agentsandbox Rust, Dashboard React 19, Keycloak OIDC PKCE S256, Docker/Podman, GuardPort v1.1, Mode 2 AIFM, OpenAI/Anthropic).",
-          "- Zéro mock réseau, zéro triche de configuration, 0 erreur console/CSP, 0 secret.",
+          "## Rapports de démonstration",
+          "- Les chapitres suivent les intitulés de référence du catalogue historique M86.",
+          "- Seules les mesures des rapports associés documentent la campagne courante.",
           "- Rejouable en 1 commande : `cd front && npm run demos:full`",
           "",
         ].join("\n"),
@@ -413,8 +419,29 @@ function buildCinemaReel(demos, opts) {
 
 function writeOfflineShowcaseHtml(demos, reels) {
   const matrixPath = join(DEMO_ROOT, "functional-matrix.json");
-  const matrix = existsSync(matrixPath) ? JSON.parse(readFileSync(matrixPath, "utf8")) : null;
+  let stored;
+  if (existsSync(matrixPath)) {
+    const content = readFileSync(matrixPath, "utf8");
+    try {
+      stored = JSON.parse(content);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      console.warn("Local catalogue unreadable. Showing measured demo results only.");
+    }
+  }
 
+  // Only current reports supply results. An unrelated archive supplies no catalogue.
+  const matches = stored?.schema_version === "ovpt.functional-matrix.v4" && stored.product === "ai-guard" &&
+    stored.summary?.measurement_scope === "demo_reports_only" && Array.isArray(stored.demos) &&
+    stored.demos.length === demos.length && demos.every((d, i) => {
+      const row = stored.demos[i];
+      return row?.slug === d.slug && row.report_at === d.reportAt && row.verdict === d.verdict &&
+        row.counts?.probes === d.probesTotal && row.counts?.geometry_shots === d.geoTotal;
+    });
+  const matrix = matches && Array.isArray(stored.features) &&
+    stored.features.every(f => f?.status === "REFERENCE" && f.branches) ? { features: stored.features } : null;
+  const total = field => demos.reduce((sum, item) => sum + item[field], 0);
+  const observed = n => n ? `${n}/${n}` : "—";
   const validReels = reels.filter(Boolean);
   const comparePairs = [
     {
@@ -610,8 +637,8 @@ function writeOfflineShowcaseHtml(demos, reels) {
     matrix,
     comparePairs,
   });
-  const totalSec = Math.round(demos.reduce((s, d) => s + d.durationSec, 0));
-  const totalMb = (demos.reduce((s, d) => s + d.sizeKb, 0) / 1024).toFixed(1);
+  const totalSec = Math.round(demos.reduce((s, d) => s + d.durationUs, 0) / 1_000_000);
+  const totalMb = (demos.reduce((s, d) => s + d.sizeKb * 1024, 0) / 1_048_576).toFixed(1);
 
   const html = `<!doctype html>
 <html lang="fr">
@@ -700,15 +727,15 @@ function writeOfflineShowcaseHtml(demos, reels) {
     <span class="pill">OVPT · ai-guard</span>
     <div>
       <h1 style="font-size:17px">Studio Cinéma Full HD 1080p &amp; Matrice Quadruple-Oracle v13 (Mandat 86)</h1>
-      <div class="muted" style="font-size:12px">100 % hors-ligne · 5 Reels xfade (AAC 48 kHz) · Comparateur Avant/Après (${comparePairs.length} paires) · Storyboard · WebVTT FR/EN · B1..B6 · Zéro mock · Zéro secret · v0.0.1</div>
+      <div class="muted" style="font-size:12px">${validReels.length} montages · ${comparePairs.length} comparaisons · Catalogue de référence M86</div>
     </div>
   </div>
   <div class="kpis">
     <div class="kpi"><strong>${demos.length} + ${validReels.length} Reels</strong>${demos.length + validReels.length} MP4s 1080p</div>
     <div class="kpi"><strong>${totalSec} s (${totalMb} Mio)</strong>Durée démos</div>
-    <div class="kpi"><strong>${matrix?.summary ? `${matrix.summary.oracle_probes_passed}/${matrix.summary.oracle_probes_total}` : "100 %"}</strong>Sondes backend</div>
-    <div class="kpi"><strong>${matrix?.summary ? `${matrix.summary.geometry_views_passed}/${matrix.summary.geometry_views_total}` : "100 %"}</strong>Vues 390/768/1080</div>
-    <div class="kpi"><strong>${matrix?.summary ? `${matrix.summary.interactive_controls_covered}/${matrix.summary.interactive_controls_total}` : "100 %"}</strong>Contrôles UI</div>
+    <div class="kpi"><strong>${observed(total("probesTotal"))}</strong>Sondes déclarées</div>
+    <div class="kpi"><strong>${observed(total("geoTotal"))}</strong>Vues mesurées</div>
+    <div class="kpi"><strong>—</strong>Couverture UI non mesurée</div>
   </div>
 </header>
 
@@ -779,7 +806,7 @@ function writeOfflineShowcaseHtml(demos, reels) {
 
   <section class="card" id="matrix-section" style="overflow-x:auto">
     <div class="toolbar" style="margin-bottom:12px">
-      <h2 style="font-size:16px">Matrice Fonctionnelle 100 % Cas / Boutons / Branches (F01..F${String(matrix?.features?.length ?? 40).padStart(2, "0")} · B1..B6)</h2>
+      <h2 style="font-size:16px">Catalogue de référence M86 · B1..B6</h2>
       <input id="matrix-search" type="search" placeholder="Filtrer la matrice (data_workspace_id, B6, affectation, Kill-Switch B vs D, SSRF, Ed25519, G10...)" />
     </div>
     <div id="matrix-table"></div>
@@ -892,7 +919,7 @@ function selectItem(slug) {
           src: "./" + d.slug + "/demo.mp4",
           vttFr: "./" + d.slug + "/subtitles.fr.vtt",
           vttEn: "./" + d.slug + "/subtitles.en.vtt",
-          meta: d.resolution + " · " + d.durationSec + " s · " + d.sizeKb + " Kio · " + d.probesTotal + " sondes · " + d.geoTotal + " vues",
+          meta: d.resolution + " · " + d.durationSec + " s · " + Math.round(d.sizeKb) + " Kio · " + d.probesTotal + " sondes · " + d.geoTotal + " vues",
           chapters: d.chapters,
           steps: d.steps.map((f) => ({ name: f, href: "./" + d.slug + "/steps/" + f })),
           links: [
@@ -1036,7 +1063,7 @@ function renderCatalog() {
 function renderMatrix() {
   const el = document.getElementById("matrix-table");
   if (!DATA.matrix || !Array.isArray(DATA.matrix.features)) {
-    el.textContent = "Matrice non encore générée.";
+    el.textContent = "Catalogue de référence indisponible pour cette campagne.";
     return;
   }
   const q = (matrixSearchEl.value || "").trim().toLowerCase();
@@ -1049,7 +1076,7 @@ function renderMatrix() {
           "<tr><td><code>" + f.id + "</code></td><td><strong>" + (f.feature || f.name || "") + "</strong></td><td>" +
           (f.branches.B1_nominal || "") + "</td><td>" + (f.branches.B2_edit_delete || "") + "</td><td>" +
           (f.branches.B3_validation_unicode || "") + "</td><td>" + (f.branches.B4_rbac_isolation || "") + "</td><td>" +
-          (f.branches.B5_resilience || "") + "</td><td>" + (f.branches.B6_workspaces_hybrides || "") + '</td><td><span class="badge ok">' + f.status + "</span></td></tr>",
+          (f.branches.B5_resilience || "") + "</td><td>" + (f.branches.B6_workspaces_hybrides || "") + '</td><td><span class="badge">' + f.status + "</span></td></tr>",
       )
       .join("") +
     "</tbody></table>";

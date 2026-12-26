@@ -4,6 +4,10 @@ import { Badge } from "./Badge.tsx";
 import { cn } from "./cn.ts";
 import { useI18n } from "../i18n/index.tsx";
 
+function comparable(text: string) {
+  return text.normalize("NFC").toLowerCase();
+}
+
 export interface ComboboxOption {
   value: string;
   label: string;
@@ -47,7 +51,11 @@ export function Combobox({
   const { locale, t } = useI18n();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [requestedIndex, setActiveIndex] = useState(0);
+  const [cursor, setCursor] = useState<{
+    index: number;
+    value: string | undefined;
+    query: string;
+  } | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -59,11 +67,10 @@ export function Combobox({
   );
 
   const filtered = useMemo(() => {
-    const term = query.trim().toLowerCase();
+    const term = comparable(query.trim());
     if (!term) return options;
     return options.filter((opt) =>
-      `${opt.label} ${opt.value} ${opt.hint ?? ""} ${opt.badge ?? ""} ${opt.keywords ?? ""}`
-        .toLowerCase()
+      comparable(`${opt.label} ${opt.value} ${opt.hint ?? ""} ${opt.badge ?? ""} ${opt.keywords ?? ""}`)
         .includes(term),
     );
   }, [options, query]);
@@ -71,20 +78,39 @@ export function Combobox({
   const trimmedQuery = query.trim();
   const canUseCustom = useMemo(() => {
     if (!allowCustom || !trimmedQuery) return false;
-    const candidate = trimmedQuery.toLowerCase();
-    return !options.some((opt) => opt.value.toLowerCase() === candidate);
+    const candidate = comparable(trimmedQuery);
+    return !options.some((opt) => comparable(opt.value) === candidate);
   }, [allowCustom, options, trimmedQuery]);
 
   const totalCount = filtered.length + (canUseCustom ? 1 : 0);
   const lastIndex = Math.max(0, totalCount - 1);
+  const requestedIndex = useMemo(() => {
+    if (!cursor || cursor.query !== query) return 0;
+    if (cursor.value === undefined && canUseCustom) return filtered.length;
+    if (cursor.value !== undefined && filtered[cursor.index]?.value === cursor.value) return cursor.index;
+    const requested = cursor.value ?? trimmedQuery;
+    const exact = filtered.findIndex((opt) => opt.value === requested);
+    if (exact >= 0) return exact;
+    if (cursor.value !== undefined) return cursor.index;
+
+    // A matching option can replace a custom entry during a refresh.
+    const candidate = trimmedQuery.normalize("NFC").toLowerCase();
+    const match = filtered.findIndex((opt) => opt.value.normalize("NFC").toLowerCase() === candidate);
+    return match < 0 ? cursor.index : match;
+  }, [cursor, query, filtered, canUseCustom, trimmedQuery]);
   const activeIndex = Math.max(0, Math.min(requestedIndex, lastIndex));
-  useEffect(() => {
-    setActiveIndex((previous) => Math.max(0, Math.min(previous, lastIndex)));
-  }, [lastIndex]);
+  const setActiveIndex = (index: number) => setCursor({ index, value: filtered[index]?.value, query });
 
   useEffect(() => {
-    setActiveIndex(0);
-  }, [query, open]);
+    if (!open || totalCount === 0) {
+      if (cursor) setCursor(null);
+      return;
+    }
+    const value = filtered[activeIndex]?.value;
+    if (cursor?.index !== activeIndex || cursor.value !== value || cursor.query !== query) {
+      setCursor({ index: activeIndex, value, query });
+    }
+  }, [open, query, cursor, totalCount, activeIndex, filtered]);
 
   useEffect(() => {
     if (!open) return;
@@ -96,6 +122,10 @@ export function Combobox({
     document.addEventListener("mousedown", onOutsideClick);
     return () => document.removeEventListener("mousedown", onOutsideClick);
   }, [open]);
+
+  useEffect(() => {
+    if (disabled) setOpen(false);
+  }, [disabled]);
 
   const openPanel = () => {
     if (disabled) return;
@@ -124,6 +154,18 @@ export function Combobox({
 
   const activeDescendantId =
     open && totalCount > 0 ? `${listboxId}-opt-${activeIndex}` : undefined;
+
+  useEffect(() => {
+    if (!activeDescendantId) return;
+    const active = inputRef.current?.ownerDocument?.getElementById?.(activeDescendantId);
+    if (!active) return;
+    const list = active.parentElement;
+    if (!list) return;
+    const item = active.getBoundingClientRect();
+    const box = list.getBoundingClientRect();
+    if (item.top < box.top) list.scrollTop += item.top - box.top;
+    else if (item.bottom > box.bottom) list.scrollTop += item.bottom - box.bottom;
+  }, [activeDescendantId, query]);
 
   return (
     <div
@@ -189,10 +231,10 @@ export function Combobox({
                   closeAndRefocus();
                 } else if (e.key === "ArrowDown") {
                   e.preventDefault();
-                  setActiveIndex((i) => (totalCount === 0 ? 0 : (i + 1) % totalCount));
+                  setActiveIndex(totalCount === 0 ? 0 : (activeIndex + 1) % totalCount);
                 } else if (e.key === "ArrowUp") {
                   e.preventDefault();
-                  setActiveIndex((i) => (totalCount === 0 ? 0 : (i - 1 + totalCount) % totalCount));
+                  setActiveIndex(totalCount === 0 ? 0 : (activeIndex - 1 + totalCount) % totalCount);
                 } else if (e.key === "Home") {
                   e.preventDefault();
                   setActiveIndex(0);
@@ -260,7 +302,7 @@ export function Combobox({
                 >
                   <button
                     type="button"
-                    onMouseEnter={() => setActiveIndex(idx)}
+                    onMouseMove={() => { if (!active) setActiveIndex(idx); }}
                     onClick={() => commitOption(opt)}
                     data-testid={dataTestId ? `${dataTestId}-option-${opt.value}` : undefined}
                     className={cn(
@@ -299,7 +341,7 @@ export function Combobox({
               >
                 <button
                   type="button"
-                  onMouseEnter={() => setActiveIndex(filtered.length)}
+                  onMouseMove={() => { if (activeIndex !== filtered.length) setActiveIndex(filtered.length); }}
                   onClick={commitCustom}
                   data-testid={dataTestId ? `${dataTestId}-custom` : undefined}
                   className={cn(

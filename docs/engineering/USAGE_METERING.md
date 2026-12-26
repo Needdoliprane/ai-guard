@@ -21,3 +21,7 @@ La source conserve `authority_id`, `runtime_kind`, `container_id`, `spec_hash` e
 Le registre refuse de produire une allocation en cas d'observation incomplète, de restart ou d'écart de ressources. Le premier `StartedAt` et une incohérence déjà observée restent mémorisés : une observation ultérieure apparemment propre n'efface pas l'incertitude. En l'absence de preuve terminale acceptable, l'état et le quota restent à réconcilier, sans ligne à zéro. La transition terminale valide, sa ligne unique par tentative, la libération du quota et l'audit sont atomiques. La réouverture vérifie les projections contre l'audit ; une divergence bloque les opérations.
 
 Les tests de stockage couvrent doublons, conflits, transactions, incohérences et réouverture ; un premier essai Docker du nouveau parcours confirme le refus HTTP de l'observation terminale, l'absence d'allocation et la conservation du quota et du conteneur. Ce résultat ciblé ne qualifie ni toutes les reprises, ni une panne disque, ni une autorité de facturation cloud. Aucun prix ou prélèvement financier n'est activé.
+
+Pour une seconde intercalaire ou un passage à l’an UTC +10000, le relevé conserve les neuf décimales du registre. Si le navigateur ne peut pas afficher l’instant local, la colonne présente la valeur UTC originale.
+
+For leap seconds and dates crossing into UTC year +10000, the allocation ledger retains all nine fractional digits. If the browser cannot display local time, the table shows the original UTC timestamp.

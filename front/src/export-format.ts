@@ -1,6 +1,6 @@
 // Pure, zero-secret, formula-injection-safe CSV and Markdown exporters for Audit Journal events.
 // Pure: no DOM, no network, no clock.
-import { formatDataWorkspaceLabel } from "./data-workspace-display.ts";
+import { collectDataWorkspaceOptions, formatDataWorkspaceLabel } from "./data-workspace-display.ts";
 import type { HumanEvent } from "./human-model.ts";
 import {
   humanEventKind,
@@ -73,8 +73,30 @@ export function journalResourceIndex(events: readonly HumanEvent[]) {
   return (event: HumanEvent, fallback: number) => ordinals.get(key(event)) ?? fallback;
 }
 
+/** The downloaded subset keeps the workspace labels of the full journal window. */
+export function journalWorkspaces(events: readonly HumanEvent[], locale: Locale) {
+  const choices = collectDataWorkspaceOptions(events.map(e => e.metadata), locale);
+  const groups = new Map<string, string[]>();
+  for (const { id, label } of choices) {
+    const ids = groups.get(label) ?? [];
+    ids.push(id);
+    groups.set(label, ids);
+  }
+  const names = new Map<string, string>();
+  for (const [label, ids] of groups) {
+    ids.sort().forEach((id, i) => names.set(id, ids.length > 1 ? `${label} #${i + 1}` : label));
+  }
+  return {
+    options: choices.map(option => ({ ...option, label: names.get(option.id) ?? option.label })),
+    label: (metadata: HumanEvent["metadata"]) =>
+      names.get(metadata.data_workspace_id ?? "") ??
+      formatDataWorkspaceLabel(metadata.data_workspace_slug, metadata.data_workspace_id, locale),
+  };
+}
+
 export function formatAuditEventsCsv(
   events: readonly HumanEvent[], locale: Locale, resourceIndex = journalResourceIndex(events),
+  workspaceLabel = journalWorkspaces(events, locale).label,
 ): string {
   const headers =
     locale === "fr"
@@ -104,7 +126,7 @@ export function formatAuditEventsCsv(
         decisionLabel(ev.metadata.decision, locale),
         humanEventSource(ev.metadata.source, locale),
         eventCoverageLabel(ev.metadata.coverage, locale),
-        formatDataWorkspaceLabel(ev.metadata.data_workspace_slug, ev.metadata.data_workspace_id, locale) ?? "",
+        workspaceLabel(ev.metadata) ?? "",
       ]
         .map(sanitizeCsvCell)
         .join(","),
@@ -115,9 +137,11 @@ export function formatAuditEventsCsv(
 
 export function formatAuditEventsMarkdown(
   events: readonly HumanEvent[],
-  options: { locale: Locale; workspaceName: string; exportedAtIso: string; filterSummary?: string; resourceIndex?: ReturnType<typeof journalResourceIndex> },
+  options: { locale: Locale; workspaceName: string; exportedAtIso: string; filterSummary?: string; resourceIndex?: ReturnType<typeof journalResourceIndex>;
+    workspaceLabel?: ReturnType<typeof journalWorkspaces>["label"] },
 ): string {
   const { locale, workspaceName, exportedAtIso, filterSummary, resourceIndex = journalResourceIndex(events) } = options;
+  const workspaceLabel = options.workspaceLabel ?? journalWorkspaces(events, locale).label;
   const title = locale === "fr" ? "# Journal d’activité — ai-guard" : "# Activity Log — ai-guard";
   const lines = [
     title,
@@ -160,7 +184,7 @@ export function formatAuditEventsMarkdown(
       decisionLabel(ev.metadata.decision, locale),
       humanEventSource(ev.metadata.source, locale),
       eventCoverageLabel(ev.metadata.coverage, locale),
-      formatDataWorkspaceLabel(ev.metadata.data_workspace_slug, ev.metadata.data_workspace_id, locale) ?? "",
+      workspaceLabel(ev.metadata) ?? "",
     ].map(sanitizeMarkdownCell);
     lines.push(`| ${cols.join(" | ")} |`);
   }

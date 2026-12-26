@@ -752,6 +752,67 @@ mod tests {
     }
 
     #[test]
+    fn allocation_errors_never_turn_into_a_partial_total() {
+        let db = allocation_ledger();
+        let start = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+        let end = DateTime::parse_from_rfc3339("2026-01-01T00:00:01Z").unwrap();
+        let to = "2026-01-02T00:00:00Z";
+        insert_observed_allocation(&db, 1, start, end);
+        let mut row = insert_observed_allocation(&db, 2, start, end);
+        let replace_second = |row: &AllocationV1| {
+            assert_eq!(
+                db.execute(
+                    "UPDATE worker_allocations SET payload_json=?1 WHERE rowid=2",
+                    [serde_json::to_string(row).unwrap()],
+                )
+                .unwrap(),
+                1
+            );
+        };
+        for (version, billable) in [(2, false), (1, true)] {
+            row.method_version = version;
+            row.billable = billable;
+            replace_second(&row);
+            assert_eq!(
+                usage(&db, None, to).unwrap_err().to_string(),
+                "unknown allocation method"
+            );
+        }
+        row.billable = false;
+        row.memory_byte_nanoseconds = u128::MAX.to_string();
+        replace_second(&row);
+        assert_eq!(
+            usage(&db, None, to).unwrap_err().to_string(),
+            "allocation sum overflow"
+        );
+        row.memory_byte_nanoseconds = "1073741824000000000".into();
+        replace_second(&row);
+        let SummarySectionV1::Ready { data, .. } = usage(&db, None, to).unwrap() else {
+            panic!("the corrected ledger must be readable");
+        };
+        assert_eq!(data.allocations, "2");
+        assert_eq!(data.memory_byte_nanoseconds, "2147483648000000000");
+    }
+
+    #[test]
+    fn oversized_ledger_reports_capacity_before_reading_any_payload() {
+        let db = allocation_ledger();
+        // An undecodable sentinel proves that the count short-circuits the scan.
+        db.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+             INSERT INTO worker_allocations SELECT '{}' FROM n",
+            [MAX_ALLOCATION_ROWS + 1],
+        )
+        .unwrap();
+        assert!(matches!(
+            usage(&db, None, "2026-01-02T00:00:00Z"),
+            Ok(SummarySectionV1::Unavailable {
+                code: SummaryUnavailableV1::CapacityExceeded,
+            })
+        ));
+    }
+
+    #[test]
     fn summary_window_counts_a_decision_after_a_backwards_clock_step() -> anyhow::Result<()> {
         let db = Connection::open_in_memory()?;
         db.execute_batch(

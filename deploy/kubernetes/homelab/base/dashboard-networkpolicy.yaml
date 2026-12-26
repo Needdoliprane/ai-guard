@@ -1,5 +1,7 @@
-# OPUS-028: only the ai-guard ingress may reach the dashboard, which relays
-# the browser key set by the ingress (--trust-ingress-client-key).
+# OPUS-028 / M299-B3: only the ai-guard ingress may reach the dashboard, which relays
+# the browser key set by the ingress (--trust-ingress-client-key). Dashboard egress is
+# micro-segmented strictly to `app: gateway` TCP 8787 (zero `podSelector: {}`, zero
+# L4 port 53 in `base/` to preserve Airgap CLD-011 `ovtp-airgap-dns-l7`).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -14,6 +16,7 @@ spec:
       app: dashboard
   policyTypes:
     - Ingress
+    - Egress
   ingress:
     - from:
         - podSelector:
@@ -22,3 +25,11 @@ spec:
       ports:
         - protocol: TCP
           port: 4000
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: gateway
+      ports:
+        - protocol: TCP
+          port: 8787

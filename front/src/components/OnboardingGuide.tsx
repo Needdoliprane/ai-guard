@@ -6,7 +6,7 @@ import { useI18n } from "../i18n/index.tsx";
 import { cn } from "../ui/cn.ts";
 
 export function OnboardingGuide({
-  systemHealthy,
+  versionsMatched,
   hasEgressRules,
   canManageEgress,
   onOpenHealth,
@@ -15,7 +15,7 @@ export function OnboardingGuide({
   onOpenSessions,
   onDismiss,
 }: {
-  systemHealthy: boolean;
+  versionsMatched: boolean;
   hasEgressRules: boolean;
   canManageEgress: boolean;
   onOpenHealth: () => void;
@@ -30,14 +30,14 @@ export function OnboardingGuide({
     {
       id: "health",
       number: "01",
-      done: systemHealthy,
+      done: versionsMatched,
       icon: <ShieldCheck className="h-4 w-4" aria-hidden="true" />,
-      title: locale === "fr" ? "Santé du système" : "System health",
+      title: t("serviceVersions"),
       desc:
         locale === "fr"
-          ? "Vérifiez que la passerelle, l’audit et le mode d’exécution répondent."
-          : "Confirm gateway, durable audit, and deployment mode are healthy.",
-      cta: locale === "fr" ? "Voir le diagnostic" : "Check health",
+          ? "Comparez les versions. Le stockage et l’audit nécessitent des contrôles séparés."
+          : "Compare versions. Storage and audit availability require separate checks.",
+      cta: locale === "fr" ? "Voir les versions" : "View versions",
       testId: "onboarding-step-health",
       onClick: onOpenHealth,
     },

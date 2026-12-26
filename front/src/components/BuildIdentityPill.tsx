@@ -22,7 +22,8 @@ function dotTone(frontend: FrontendIdentity, reading: IdentityReading): "match" 
     !frontend.build.revision ||
     !reading.identity.build.revision ||
     frontend.build.revision.toLowerCase() === reading.identity.build.revision.toLowerCase();
-  return sameVersion && sameId && sameRev ? "match" : "mismatch";
+  if (!sameVersion || !sameId || !sameRev) return "mismatch";
+  return frontend.build.id && reading.identity.build.id ? "match" : "unknown";
 }
 
 export function BuildIdentityPill() {
@@ -48,7 +49,7 @@ export function BuildIdentityPill() {
   const summary = identitySummary(FRONTEND_IDENTITY, state, locale);
   const rows = identityRows(FRONTEND_IDENTITY, state, locale);
   const dots: ("match" | "mismatch" | "unknown")[] = [
-    "match",
+    FRONTEND_IDENTITY.build.id ? "match" : "unknown",
     dotTone(FRONTEND_IDENTITY, state.dashboard),
     dotTone(FRONTEND_IDENTITY, state.gateway),
   ];
@@ -58,9 +59,7 @@ export function BuildIdentityPill() {
     : state.dashboard.kind === "loading" || state.gateway.kind === "loading"
       ? t("buildLoading")
       : summary.complete
-        ? FRONTEND_IDENTITY.build.id
-          ? t("buildConcordant")
-          : t("buildVersionMatchUnknown")
+        ? summary.message
         : t("buildIncomplete");
 
   return (

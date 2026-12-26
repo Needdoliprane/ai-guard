@@ -1,0 +1,52 @@
+# M299-B3: Micro-segmentation for `warm-pool-controller`.
+# Zero ingress; egress strictly to kube-apiserver (443/6443) + CoreDNS (53); zero Internet.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ai-guard-warm-pool-controller-deny-ingress
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard
+    app.kubernetes.io/component: warm-pool-controller
+spec:
+  podSelector:
+    matchLabels:
+      app: warm-pool-controller
+  policyTypes:
+    - Ingress
+  ingress: []
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: ai-guard-warm-pool-controller-egress
+  namespace: ai-guard
+  labels:
+    app.kubernetes.io/name: ai-guard
+    app.kubernetes.io/component: warm-pool-controller
+spec:
+  endpointSelector:
+    matchLabels:
+      app: warm-pool-controller
+  egress:
+    - toEntities:
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+            - port: "6443"
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s:k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+            - port: "53"
+              protocol: TCP
+  egressDeny:
+    - toEntities:
+        - world

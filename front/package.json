@@ -12,6 +12,8 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host 127.0.0.1 --port 4173",
     "test": "node --test tests/*.test.mjs",
+    "test:coverage": "node tests/check-coverage-ratchet.mjs --min-branches=93.0 --min-lines=95.0",
+    "test:ci-hermetic": "npx playwright test --config=tests/ci-e2e-mocked/playwright.ci-hermetic.config.ts",
     "typecheck:e2e": "tsc -p tsconfig.e2e.json --noEmit",
     "test:e2e:live": "node e2e/run-with-local-ca.mjs npx playwright test --config=playwright.config.ts",
     "test:e2e:demos": "node e2e/run-with-local-ca.mjs node node_modules/playwright/cli.js test --config=playwright.demos.config.ts",

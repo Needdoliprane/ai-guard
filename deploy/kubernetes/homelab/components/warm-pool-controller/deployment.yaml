@@ -23,8 +23,10 @@ spec:
         app.kubernetes.io/name: ai-guard
         app.kubernetes.io/component: warm-pool-controller
     spec:
+      runtimeClassName: gvisor
       serviceAccountName: ai-guard-warm-pool-controller
       automountServiceAccountToken: false
+      enableServiceLinks: false
       terminationGracePeriodSeconds: 30
       topologySpreadConstraints:
         - maxSkew: 1
@@ -45,20 +47,19 @@ spec:
         - name: stage-private-inputs
           image: ghcr.io/ovpt-production/ai-guard-control:sha-placeholder
           imagePullPolicy: IfNotPresent
-          command:
-            - "/bin/sh"
-            - "-c"
-            - >-
-              set -eu;
-              umask 077;
-              mkdir -p /run/warm-pool-private;
-              chmod 00700 /run/warm-pool-private;
-              chmod g-s /run/warm-pool-private;
-              cp /run/warm-pool/config.json /run/warm-pool-private/config.json;
-              cp /run/warm-pool/authority.json /run/warm-pool-private/authority.json;
-              cp /var/run/secrets/kubernetes.io/serviceaccount/ca.crt /run/warm-pool-private/ca.crt;
-              cp /var/run/secrets/kubernetes.io/serviceaccount/token /run/warm-pool-private/token;
-              chmod 0600 /run/warm-pool-private/config.json /run/warm-pool-private/authority.json /run/warm-pool-private/ca.crt /run/warm-pool-private/token
+          args:
+            - "container-init"
+            - "stage-files"
+            - "--mkdir"
+            - "/run/warm-pool-private"
+            - "--copy"
+            - "/run/warm-pool/config.json:/run/warm-pool-private/config.json"
+            - "--copy"
+            - "/run/warm-pool/authority.json:/run/warm-pool-private/authority.json"
+            - "--copy"
+            - "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt:/run/warm-pool-private/ca.crt"
+            - "--copy"
+            - "/var/run/secrets/kubernetes.io/serviceaccount/token:/run/warm-pool-private/token"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -71,6 +72,7 @@ spec:
             limits:
               cpu: "200m"
               memory: "64Mi"
+              ephemeral-storage: "64Mi"
           volumeMounts:
             - name: warm-pool-config
               mountPath: /run/warm-pool
@@ -113,29 +115,31 @@ spec:
             - "/tmp/warm-pool-controller.ready"
           lifecycle:
             preStop:
-              exec:
-                command: ["/bin/sh", "-c", "sleep 5"]
+              sleep:
+                seconds: 5
           readinessProbe:
             exec:
               command:
-                - /bin/sh
-                - -ec
-                - |
-                  last=$(stat -c %Y /tmp/warm-pool-controller.ready) || exit 1
-                  age=$(( $(date +%s) - last ))
-                  [ "$age" -ge 0 ] && [ "$age" -le 120 ]
+                - "agentsandbox"
+                - "container-init"
+                - "probe-ready-file"
+                - "--path"
+                - "/tmp/warm-pool-controller.ready"
+                - "--max-age-secs"
+                - "120"
             initialDelaySeconds: 2
             periodSeconds: 5
             timeoutSeconds: 3
           livenessProbe:
             exec:
               command:
-                - /bin/sh
-                - -ec
-                - |
-                  last=$(stat -c %Y /tmp/warm-pool-controller.ready) || exit 1
-                  age=$(( $(date +%s) - last ))
-                  [ "$age" -ge 0 ] && [ "$age" -le 120 ]
+                - "agentsandbox"
+                - "container-init"
+                - "probe-ready-file"
+                - "--path"
+                - "/tmp/warm-pool-controller.ready"
+                - "--max-age-secs"
+                - "120"
             initialDelaySeconds: 10
             periodSeconds: 10
             timeoutSeconds: 3
@@ -151,6 +155,7 @@ spec:
             limits:
               cpu: "250m"
               memory: "128Mi"
+              ephemeral-storage: "128Mi"
           volumeMounts:
             - name: private-inputs
               mountPath: /run/warm-pool-private

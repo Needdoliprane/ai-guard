@@ -377,12 +377,12 @@ export class TripleOracle {
       "utf8",
     );
     const summary = [
-      "## Quadruple-Oracle (OVPT v2 YouTube 1080p)",
+      "## Observations de la campagne OVPT v2",
       `- **Verdict** : **${pass ? "PASS" : "FAIL"}** ([backend-probes.json](./backend-probes.json), source logs : \`${this.sourceLabel}\`)`,
-      `- **Oracle 1 — UI** : \`${this.mutations.length}\` appels mutants enregistrés (statut réel + \`x-request-id\`), \`0\` erreur console/pageerror/HTTP inattendue (watchdog).`,
-      `- **Oracle 2 — Backend/Runtime/Audit** : \`${this.probes.length - failedProbes.length}/${this.probes.length}\` sondes vertes (corrélation logs serveur NDJSON, store, runtime, \`0\` secret).`,
-      `- **Oracle 3 — Services partenaires** : toutes les sondes inter-services vérifiées en parallèle.`,
-      `- **Oracle 4 — Photos & Vidéo Full HD 1080p** : \`${this.geometry.length - failedGeometry.length}/${this.geometry.length}\` vues conformes (Clair 390/768/1920 px, Sombre 1920 px : \`0\` overflow, \`0\` UUID/JSON brut, \`0\` spinner bloqué, \`0\` contrôle tronqué)${videoProbe ? ` · \`ffprobe\` : ${videoProbe.pass ? "✅" : "❌"} \`${videoProbe.width}×${videoProbe.height}\` \`${videoProbe.codec_name}\` \`${videoProbe.pix_fmt}\` \`${videoProbe.duration_sec.toFixed(1)}s\`` : ""}.`,
+      `- ${this.mutations.length} mutations observées.`,
+      `- Sondes réussies sur les observations, ${this.probes.length - failedProbes.length} sur ${this.probes.length}.`,
+      `- Vues conformes, ${this.geometry.length - failedGeometry.length} sur ${this.geometry.length}.`,
+      videoProbe ? `- Relevé vidéo ${videoProbe.width}×${videoProbe.height}, ${videoProbe.duration_sec} s.` : "- Vidéo non mesurée.",
       ...this.geometry.map((g) => `  - ${g.pass ? "✅" : "❌"} \`${g.theme} ${g.width}px\` — [${g.screenshot}](./steps/${g.screenshot})`),
       ...this.probes
         .filter((p) => p.oracle !== "backend" || !p.pass)

@@ -1331,6 +1331,7 @@ pub fn build_kubernetes_workspace_pod_with_ids(
         "spec": {
             "serviceAccountName": service_account_name,
             "automountServiceAccountToken": false,
+            "enableServiceLinks": false,
             "runtimeClassName": runtime_class_name,
             "restartPolicy": "Never",
             "terminationGracePeriodSeconds": 5,
@@ -2830,18 +2831,45 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
             "/apis/networking.k8s.io/v1/namespaces/{}/networkpolicies?{SELECTOR}",
             self.namespace
         );
-        let secrets_url = format!("/api/v1/namespaces/{}/secrets?{SELECTOR}", self.namespace);
         let namespace = self.namespace.clone();
         self.run_async(async move {
             let mut report = K8sOrphanResourcesReport::default();
             let mut live_pod_ws_ids: std::collections::HashSet<Uuid> =
                 std::collections::HashSet::new();
+            // M299-B5 / OPUS-112: Never call `GET /secrets` (`list secrets`), which is
+            // intentionally forbidden (403) by least-privilege gateway RBAC. Derive exact
+            // `{base}-hmac` Secret names from observed orphan Pods, PVCs, and NetworkPolicies
+            // and inspect/delete each individually using permitted `get`/`delete` verbs.
+            let mut candidate_secrets: BTreeMap<String, Option<Uuid>> = BTreeMap::new();
 
             let extract_ws_id = |item: &Value| -> Option<Uuid> {
                 item["metadata"]["labels"]["ai-guard.ovpt.io/workspace-id"]
                     .as_str()
                     .and_then(|raw| Uuid::parse_str(raw).ok())
             };
+            let is_safe_workspace_hmac_secret_name = |name: &str| -> bool {
+                name.starts_with("aig-pw-")
+                    && name.ends_with("-hmac")
+                    && name.len() <= 253
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            };
+            let record_candidate_secret =
+                |candidates: &mut BTreeMap<String, Option<Uuid>>,
+                 name: String,
+                 ws_id: Option<Uuid>| {
+                    if is_safe_workspace_hmac_secret_name(&name) {
+                        candidates
+                            .entry(name)
+                            .and_modify(|existing| {
+                                if existing.is_none() {
+                                    *existing = ws_id;
+                                }
+                            })
+                            .or_insert(ws_id);
+                    }
+                };
 
             if let Ok((200, body)) = self
                 .transport
@@ -2862,6 +2890,18 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
                     }
                     if ws_id.is_none_or(|id| !known_active_workspace_ids.contains(&id)) {
                         report.orphan_pods.push(name.to_owned());
+                        record_candidate_secret(
+                            &mut candidate_secrets,
+                            format!("{name}-hmac"),
+                            ws_id,
+                        );
+                        if let Some(id) = ws_id {
+                            record_candidate_secret(
+                                &mut candidate_secrets,
+                                format!("{}-hmac", workspace_workload_name(id)),
+                                Some(id),
+                            );
+                        }
                     }
                 }
             }
@@ -2882,6 +2922,13 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
                     let ws_id = extract_ws_id(item);
                     if ws_id.is_none_or(|id| !known_active_workspace_ids.contains(&id)) {
                         report.orphan_pvcs.push(name.to_owned());
+                        if let Some(id) = ws_id {
+                            record_candidate_secret(
+                                &mut candidate_secrets,
+                                format!("{}-hmac", workspace_workload_name(id)),
+                                Some(id),
+                            );
+                        }
                     }
                 }
             }
@@ -2902,6 +2949,20 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
                     let ws_id = extract_ws_id(item);
                     if ws_id.is_none_or(|id| !known_active_workspace_ids.contains(&id)) {
                         report.orphan_network_policies.push(name.to_owned());
+                        if let Some(base) = name.strip_suffix("-netpol") {
+                            record_candidate_secret(
+                                &mut candidate_secrets,
+                                format!("{base}-hmac"),
+                                ws_id,
+                            );
+                        }
+                        if let Some(id) = ws_id {
+                            record_candidate_secret(
+                                &mut candidate_secrets,
+                                format!("{}-hmac", workspace_workload_name(id)),
+                                Some(id),
+                            );
+                        }
                         let has_live_pod = ws_id.is_some_and(|id| live_pod_ws_ids.contains(&id));
                         if !has_live_pod {
                             let path = format!(
@@ -2919,34 +2980,24 @@ impl PersistentWorkspaceBackend for KubernetesPersistentWorkspaceBackend {
                 }
             }
 
-            if let Ok((200, body)) = self
-                .transport
-                .get_json(&secrets_url, MissionRequestPurpose::Observation)
-                .await
-                && let Some(items) = body["items"].as_array()
-            {
-                for item in items {
-                    let Some(name) = item["metadata"]["name"].as_str() else {
-                        continue;
-                    };
-                    if !(name.starts_with("aig-pw-") && name.ends_with("-hmac")) {
-                        continue;
-                    }
-                    let ws_id = extract_ws_id(item);
+            for (secret_name, inferred_ws_id) in candidate_secrets {
+                let path = format!("/api/v1/namespaces/{namespace}/secrets/{secret_name}");
+                if let Ok((200, secret_doc)) = self
+                    .transport
+                    .get_json(&path, MissionRequestPurpose::Observation)
+                    .await
+                {
+                    let ws_id = extract_ws_id(&secret_doc).or(inferred_ws_id);
                     if ws_id.is_none_or(|id| !known_active_workspace_ids.contains(&id)) {
-                        report.orphan_secrets.push(name.to_owned());
+                        report.orphan_secrets.push(secret_name.clone());
                         let has_live_pod = ws_id.is_some_and(|id| live_pod_ws_ids.contains(&id));
-                        if !has_live_pod {
-                            let path = format!(
-                                "/api/v1/namespaces/{namespace}/secrets/{name}"
-                            );
-                            if self
+                        if !has_live_pod
+                            && self
                                 .delete_ignore_not_found(&path, "secret", None)
                                 .await
                                 .is_ok()
-                            {
-                                report.cleaned_secrets.push(name.to_owned());
-                            }
+                        {
+                            report.cleaned_secrets.push(secret_name);
                         }
                     }
                 }
@@ -3755,6 +3806,7 @@ mod proxy_key_rotation_tests {
             Some("https://ws-ai-guard.dev.k8s.home.arpa"),
         )
         .expect("k8s workspace pod");
+        assert_eq!(pod["spec"]["enableServiceLinks"], false);
         let container = &pod["spec"]["containers"][0];
         assert_eq!(container["resources"]["requests"]["cpu"], "100m");
         assert_eq!(container["resources"]["requests"]["memory"], "256Mi");
