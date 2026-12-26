@@ -1,10 +1,10 @@
 # Base images are pinned by multi-platform index digest, verified with
-# Docker Hub OCI index resolution on 2026-12-23 (node 24-trixie-slim,
-# rust 1.99.1-trixie, debian trixie-slim). Update tag and digest together,
-# never the digest alone.
-# Runtime stays on Debian 13 (trixie-slim) with `apt-get upgrade` rather than
-# distroless because Kubernetes gateway initContainers (`mkprivate`,
-# `setup-prepare`) and E2E recovery harnesses require `/bin/sh` and coreutils.
+# OCI index resolution on 2026-12-25:
+# - node:24-trixie-slim (static frontend build only)
+# - rust:1.99.1-trixie (Debian 13 glibc 2.41 matching distroless/cc-debian13)
+# - gcr.io/distroless/cc-debian13:nonroot (M299-B2 zero-shell runtime: zero sh/bash/apt/curl/wget/nc/python3;
+#   0C/0H fixable CVEs on Docker Scout; Kubernetes initContainers & probes use native `agentsandbox container-init` & HTTP/TCP)
+# Update tag and digest together, never the digest alone.
 FROM docker.io/library/node:24-trixie-slim@sha256:fc3d17e5f2086c620cceb5410af6a7b1e44e6e3079865fbd991101784c896fe6 AS front-build
 WORKDIR /build/front
 COPY front/package.json front/package-lock.json ./
@@ -38,22 +38,21 @@ ENV AI_GUARD_VERSION=${AI_GUARD_VERSION} \
 ARG CARGO_BUILD_JOBS=1
 ARG CARGO_PROFILE_RELEASE_LTO=off
 ENV CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO}
-RUN cargo build --jobs "$CARGO_BUILD_JOBS" --release --locked --bin agentsandbox --bin ai-guard-audit-checkpoint --bin ai-guard-diagnose
+RUN cargo build --jobs "$CARGO_BUILD_JOBS" --release --locked --bin agentsandbox --bin ai-guard-audit-checkpoint --bin ai-guard-diagnose \
+    && mkdir -p /rootfs/app/front /rootfs/app/policies /rootfs/usr/share/licenses/ai-guard \
+                /rootfs/data /rootfs/run/secrets /rootfs/app/native-projections /rootfs/etc \
+    && chown 0:0 /rootfs/app /rootfs/app/front /rootfs/app/policies /rootfs/usr /rootfs/usr/share /rootfs/usr/share/licenses /rootfs/usr/share/licenses/ai-guard /rootfs/run /rootfs/etc \
+    && chmod 0755 /rootfs/app /rootfs/app/front /rootfs/app/policies /rootfs/usr /rootfs/usr/share /rootfs/usr/share/licenses /rootfs/usr/share/licenses/ai-guard /rootfs/run /rootfs/etc \
+    && chown 1000:1000 /rootfs/data /rootfs/run/secrets /rootfs/app/native-projections \
+    && chmod 0700 /rootfs/data /rootfs/run/secrets /rootfs/app/native-projections \
+    && printf 'root:x:0:0:root:/root:/sbin/nologin\nnobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin\nnonroot:x:65532:65532:nonroot:/home/nonroot:/sbin/nologin\nagent:x:1000:1000:agent:/tmp:/sbin/nologin\n' > /rootfs/etc/passwd \
+    && printf 'root:x:0:\nnogroup:x:65534:\nnonroot:x:65532:\nagent:x:1000:\n' > /rootfs/etc/group \
+    && chmod 0644 /rootfs/etc/passwd /rootfs/etc/group
 
-FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 LABEL ai-guard.image.recipe="images/control.Dockerfile"
 ARG CVE_BASE_REFRESH=0
-RUN DEBIAN_FRONTEND=noninteractive apt-get update \
-    && DEBIAN_FRONTEND=noninteractive apt-get upgrade --yes \
-    && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends ca-certificates libgcc-s1 \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd --gid 1000 agent \
-    && useradd --uid 1000 --gid 1000 --no-create-home --home-dir /tmp --shell /usr/sbin/nologin agent \
-    && mkdir -p /app/front /app/policies /usr/share/licenses/ai-guard /data /run/secrets /app/native-projections \
-    && chmod 0755 /app /app/front /app/policies /usr/share/licenses/ai-guard \
-    && chown 1000:1000 /data /run/secrets /app/native-projections \
-    && chmod 0700 /data /run/secrets /app/native-projections
+COPY --from=rust-build /rootfs/ /
 COPY --from=rust-build --chown=0:0 --chmod=0555 /build/target/release/agentsandbox /usr/local/bin/agentsandbox
 COPY --from=rust-build --chown=0:0 --chmod=0555 /build/target/release/ai-guard-audit-checkpoint /usr/local/bin/ai-guard-audit-checkpoint
 COPY --from=rust-build --chown=0:0 --chmod=0555 /build/target/release/ai-guard-diagnose /usr/local/bin/ai-guard-diagnose
@@ -65,5 +64,5 @@ COPY --chown=0:0 --chmod=0444 LICENSE NOTICE /usr/share/licenses/ai-guard/
 WORKDIR /app
 USER 1000:1000
 EXPOSE 8787 4000
-ENTRYPOINT ["agentsandbox"]
+ENTRYPOINT ["/usr/local/bin/agentsandbox"]
 CMD ["gateway"]

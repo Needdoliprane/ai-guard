@@ -532,6 +532,14 @@ fn dispatch_k8s_rest(
 
     // Secrets
     let sec_base = format!("/api/v1/namespaces/{ns}/secrets");
+    if path == sec_base && method == "GET" {
+        // OPUS-112 / M299-B5: Role `ai-guard-gateway-missions` and
+        // `ai-guard-persistent-workspaces-manager` intentionally forbid `list` on Secrets.
+        return (
+            403,
+            json!({"status":"Failure","code":403,"reason":"Forbidden"}),
+        );
+    }
     if path == sec_base && method == "POST" {
         let name = body["metadata"]["name"].as_str().unwrap_or("").to_owned();
         if st.secrets.contains_key(&name) {
@@ -541,6 +549,12 @@ fn dispatch_k8s_rest(
         return (201, body);
     }
     if let Some(name) = path.strip_prefix(&format!("{sec_base}/")) {
+        if method == "GET" {
+            return match st.secrets.get(name) {
+                Some(v) => (200, v.clone()),
+                None => (404, json!({"status":"Failure","code":404})),
+            };
+        }
         if method == "PATCH" {
             assert_eq!(
                 headers.get("content-type").map(String::as_str),
@@ -561,6 +575,13 @@ fn dispatch_k8s_rest(
 
     // PVCs
     let pvc_base = format!("/api/v1/namespaces/{ns}/persistentvolumeclaims");
+    if path == pvc_base && method == "GET" {
+        let items: Vec<Value> = st.pvcs.values().cloned().collect();
+        return (
+            200,
+            json!({"apiVersion":"v1","kind":"PersistentVolumeClaimList","items":items}),
+        );
+    }
     if path == pvc_base && method == "POST" {
         let name = body["metadata"]["name"].as_str().unwrap_or("").to_owned();
         if st.pvcs.contains_key(&name) {
@@ -608,6 +629,13 @@ fn dispatch_k8s_rest(
 
     // Pods
     let pod_base = format!("/api/v1/namespaces/{ns}/pods");
+    if path == pod_base && method == "GET" {
+        let items: Vec<Value> = st.pods.values().cloned().collect();
+        return (
+            200,
+            json!({"apiVersion":"v1","kind":"PodList","items":items}),
+        );
+    }
     if path == pod_base && method == "POST" {
         let name = body["metadata"]["name"].as_str().unwrap_or("").to_owned();
         if st.pods.contains_key(&name) {
@@ -1910,4 +1938,162 @@ async fn cld_087_kill_never_attests_volume_removed_on_retain_or_archive_storage_
         observed.push((r, mock_state.lock().unwrap().pvcs.contains_key(CLAIM)));
     }
     assert_eq!(observed, cases.map(|(_, expected)| expected));
+}
+
+/// M299-B5 / OPUS-112: `scan_and_reconcile_orphans` MUST NEVER call `GET /secrets` (`list secrets`),
+/// which returns 403 under the least-privilege `ai-guard-gateway` RBAC (`get/create/patch/delete` only).
+/// Instead, it derives candidate `{base}-hmac` secret names from observed orphan Pods, NetworkPolicies,
+/// and PVCs, inspects each via individual `GET /secrets/{name}`, cleans those with no live Pod via
+/// `DELETE /secrets/{name}`, reports live-pod orphan secrets without deleting them, and leaves active
+/// workspace secrets untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m299_b5_orphan_reconciliation_never_lists_secrets_and_cleans_derived_hmac_secrets() {
+    use agentsandbox::aifm::{
+        PersistentWorkspaceBackend, workspace_volume_name, workspace_workload_name,
+    };
+    use std::collections::HashSet;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let tenant_id = Uuid::new_v4();
+    let active_ws_id = Uuid::new_v4();
+    let orphan_netpol_ws_id = Uuid::new_v4();
+    let orphan_pvc_ws_id = Uuid::new_v4();
+    let orphan_live_pod_ws_id = Uuid::new_v4();
+
+    let active_wl = workspace_workload_name(active_ws_id);
+    let orphan_netpol_wl = workspace_workload_name(orphan_netpol_ws_id);
+    let orphan_pvc_wl = workspace_workload_name(orphan_pvc_ws_id);
+    let orphan_pvc_vol = workspace_volume_name(tenant_id, orphan_pvc_ws_id);
+    let orphan_live_pod_wl = workspace_workload_name(orphan_live_pod_ws_id);
+
+    let active_secret = format!("{active_wl}-hmac");
+    let orphan_netpol_secret = format!("{orphan_netpol_wl}-hmac");
+    let orphan_pvc_secret = format!("{orphan_pvc_wl}-hmac");
+    let orphan_live_pod_secret = format!("{orphan_live_pod_wl}-hmac");
+
+    let mk_labels = |ws_id: Uuid| {
+        json!({
+            "app.kubernetes.io/managed-by": "ai-guard",
+            "ai-guard.ovpt.io/component": "persistent-unleash-workspace",
+            "ai-guard.ovpt.io/workspace-id": ws_id.to_string(),
+        })
+    };
+
+    let mock_state = Arc::new(Mutex::new(MockK8sState {
+        pods: HashMap::from([
+            (
+                active_wl.clone(),
+                json!({ "metadata": { "name": active_wl, "labels": mk_labels(active_ws_id) } }),
+            ),
+            (
+                orphan_live_pod_wl.clone(),
+                json!({ "metadata": { "name": orphan_live_pod_wl, "labels": mk_labels(orphan_live_pod_ws_id) } }),
+            ),
+        ]),
+        workspace_netpols: HashMap::from([
+            (
+                format!("{active_wl}-netpol"),
+                json!({ "metadata": { "name": format!("{active_wl}-netpol"), "labels": mk_labels(active_ws_id) } }),
+            ),
+            (
+                format!("{orphan_netpol_wl}-netpol"),
+                json!({ "metadata": { "name": format!("{orphan_netpol_wl}-netpol"), "labels": mk_labels(orphan_netpol_ws_id) } }),
+            ),
+        ]),
+        pvcs: HashMap::from([(
+            orphan_pvc_vol.clone(),
+            json!({ "metadata": { "name": orphan_pvc_vol, "labels": mk_labels(orphan_pvc_ws_id) } }),
+        )]),
+        secrets: HashMap::from([
+            (
+                active_secret.clone(),
+                json!({ "metadata": { "name": active_secret, "labels": { "ai-guard.ovpt.io/workspace-id": active_ws_id.to_string() } } }),
+            ),
+            (
+                orphan_netpol_secret.clone(),
+                json!({ "metadata": { "name": orphan_netpol_secret, "labels": { "ai-guard.ovpt.io/workspace-id": orphan_netpol_ws_id.to_string() } } }),
+            ),
+            (
+                orphan_pvc_secret.clone(),
+                json!({ "metadata": { "name": orphan_pvc_secret, "labels": { "ai-guard.ovpt.io/workspace-id": orphan_pvc_ws_id.to_string() } } }),
+            ),
+            (
+                orphan_live_pod_secret.clone(),
+                json!({ "metadata": { "name": orphan_live_pod_secret, "labels": { "ai-guard.ovpt.io/workspace-id": orphan_live_pod_ws_id.to_string() } } }),
+            ),
+        ]),
+        ..Default::default()
+    }));
+    let server = start_mock_k8s_server(&root, Arc::clone(&mock_state)).await;
+    let tok_path = root.join("m299-b5.tok");
+    fs::write(&tok_path, K8S_BEARER_TOKEN).unwrap();
+    fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let authority = KubernetesAuthorityV1::new(
+        Uuid::new_v4(),
+        &server.endpoint,
+        CLUSTER_UID,
+        K8S_NAMESPACE,
+        NAMESPACE_UID,
+        &server.ca_sha256,
+    )
+    .unwrap();
+    let backend = K8sPwBackendAlias::connect(
+        &authority,
+        KubernetesCredentials::bearer(
+            PrivateFile::open(&server.ca_path, 65_536).unwrap(),
+            PrivateFile::open(&tok_path, 8192).unwrap(),
+        ),
+        K8S_NAMESPACE.into(),
+        "truenas-nfs-dev-workspaces".into(),
+        "ai-guard-unleash-workspace-worker".into(),
+        "gvisor".into(),
+        None,
+    )
+    .unwrap();
+
+    let active_ids = HashSet::from([active_ws_id]);
+    let report =
+        tokio::task::spawn_blocking(move || backend.scan_and_reconcile_orphans(&active_ids))
+            .await
+            .unwrap()
+            .expect("scan_and_reconcile_orphans");
+
+    let st = mock_state.lock().unwrap();
+    let sec_list_path = format!("/api/v1/namespaces/{K8S_NAMESPACE}/secrets");
+    assert!(
+        !st.calls
+            .iter()
+            .any(|(m, p)| m == "GET" && p == &sec_list_path),
+        "M299-B5: gateway MUST NEVER emit `GET /secrets` (list secrets), observed calls: {:?}",
+        st.calls
+    );
+
+    // Individual GET + DELETE cleaned both Pod-less orphan secrets (netpol-derived & pvc-derived).
+    assert!(report.orphan_secrets.contains(&orphan_netpol_secret));
+    assert!(report.cleaned_secrets.contains(&orphan_netpol_secret));
+    assert!(!st.secrets.contains_key(&orphan_netpol_secret));
+
+    assert!(report.orphan_secrets.contains(&orphan_pvc_secret));
+    assert!(report.cleaned_secrets.contains(&orphan_pvc_secret));
+    assert!(!st.secrets.contains_key(&orphan_pvc_secret));
+
+    // Orphan secret whose Pod is still live is reported, NOT deleted.
+    assert!(report.orphan_secrets.contains(&orphan_live_pod_secret));
+    assert!(!report.cleaned_secrets.contains(&orphan_live_pod_secret));
+    assert!(st.secrets.contains_key(&orphan_live_pod_secret));
+
+    // Active workspace secret is completely untouched.
+    assert!(!report.orphan_secrets.contains(&active_secret));
+    assert!(!report.cleaned_secrets.contains(&active_secret));
+    assert!(st.secrets.contains_key(&active_secret));
+    assert!(
+        !st.calls
+            .iter()
+            .any(|(m, p)| m == "DELETE" && p == &format!("{sec_list_path}/{active_secret}")),
+        "active workspace secret must never be deleted"
+    );
 }

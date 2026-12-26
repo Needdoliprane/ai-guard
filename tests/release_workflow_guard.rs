@@ -19,7 +19,16 @@ fn rootless_control_build_prepares_public_files_before_the_final_layer() {
             || runtime
                 .contains("COPY --chown=0:0 --chmod=0444 policies/default.json /app/policies/")
     );
-    assert!(runtime.contains("chmod 0700 /data /run/secrets /app/native-projections"));
+    // M299-B2: control runtime is distroless `cc-debian13:nonroot` (zero shell / zero `RUN`, 0C/0H Scout),
+    // so private 0700 directories are prepared in `/rootfs/` during `rust-build` and copied cleanly.
+    assert!(
+        build
+            .contains("chmod 0700 /rootfs/data /rootfs/run/secrets /rootfs/app/native-projections")
+    );
+    assert!(runtime.starts_with("gcr.io/distroless/cc-debian13:nonroot@sha256:"));
+    assert!(runtime.contains("COPY --from=rust-build /rootfs/ /"));
+    assert!(!runtime.contains("\nRUN "));
+    assert!(!runtime.contains("apt-get"));
     assert!(runtime.contains("USER 1000:1000"));
 }
 
@@ -34,7 +43,11 @@ fn podman_and_docker_use_the_same_pinned_public_bases() {
             let mut words = line.split_whitespace();
             let image = words.next().unwrap();
             if !stages.contains(&image) {
-                assert!(image.starts_with("docker.io/library/"), "{image}");
+                assert!(
+                    image.starts_with("docker.io/library/")
+                        || image.starts_with("gcr.io/distroless/"),
+                    "{image}"
+                );
                 let (_, digest) = image.split_once("@sha256:").expect("digest pin");
                 assert_eq!(digest.len(), 64);
                 assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
@@ -1821,7 +1834,7 @@ fn aud_guard_011_slsa_and_spdx_jq_filters_reject_wrong_revision_and_missing_fiel
 }
 
 const CANONICAL_RENDER_SCRIPT_SHA256: &str =
-    "b98a4ecc8f7f988f8518567659f5ac7db85cf8b1cddeb4e0b8c82fdefdd4095a";
+    "6f49355502f1aee1b78258b54df946017b3abf365033e658e98c335ba7bbdda2";
 
 #[test]
 fn ovpt_release_v1_canonical_script_sha256_and_manifest_contract() {
@@ -1951,7 +1964,7 @@ fn ovpt_release_v1_workflow_enforces_github_hosted_sha_pinning_scout_sbom_slsa_a
     for required in [
         "push:\n    tags:\n      - 'v[0-9]+.[0-9]+.[0-9]+*'",
         "dry_run:",
-        "RENDER_SCRIPT_SHA256: b98a4ecc8f7f988f8518567659f5ac7db85cf8b1cddeb4e0b8c82fdefdd4095a",
+        "RENDER_SCRIPT_SHA256: 6f49355502f1aee1b78258b54df946017b3abf365033e658e98c335ba7bbdda2",
         "COSIGN_VERSION: v3.1.7",
         "COSIGN_SHA256: 51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe",
         "is_valid_calver_date",

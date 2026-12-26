@@ -391,14 +391,16 @@ fn astra_130_persistent_workspace_lifecycle_audits_preserve_data_workspace_id() 
 
 #[test]
 fn astra_123_126_128_129_static_contracts_stay_locked() {
-    // ASTRA-123: warm-pool-controller Deployment checks marker age <= 120s.
+    // ASTRA-123 / M299-B2: warm-pool-controller Deployment checks marker age <= 120s
+    // via native zero-shell `agentsandbox container-init probe-ready-file`.
     let deploy =
         repo_file("deploy/kubernetes/homelab/components/warm-pool-controller/deployment.yaml");
     assert!(
-        deploy.contains("stat -c %Y /tmp/warm-pool-controller.ready")
-            && deploy.contains("-le 120")
-            && deploy.contains("-ge 0"),
-        "ASTRA-123: warm-pool-controller probes must enforce 120s marker freshness"
+        deploy.contains("\"probe-ready-file\"")
+            && deploy.contains("\"/tmp/warm-pool-controller.ready\"")
+            && deploy.contains("\"--max-age-secs\"")
+            && deploy.contains("\"120\""),
+        "ASTRA-123 / M299-B2: warm-pool-controller probes must enforce 120s marker freshness natively"
     );
 
     // ASTRA-126: gateway_server emits structured service.drain_timeout, never raw eprintln!

@@ -8,4 +8,5 @@ resources:
   - dashboard.yaml
   - dashboard-networkpolicy.yaml
   - ingress-proxy.yaml
+  - ingress-networkpolicy.yaml
   - traefik-ingress.yaml

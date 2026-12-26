@@ -27,23 +27,29 @@ spec:
         - name: gateway
           lifecycle:
             preStop:
-              exec:
-                command: ["/bin/sh", "-c", "sleep 5"]
+              sleep:
+                seconds: 5
           startupProbe:
-            exec:
-              command: ["agentsandbox", "healthcheck", "--url", "http://127.0.0.1:8787/healthz"]
+            httpGet:
+              path: /healthz
+              port: http
+              scheme: HTTP
             failureThreshold: 12
             periodSeconds: 5
             timeoutSeconds: 5
           readinessProbe:
-            exec:
-              command: ["agentsandbox", "healthcheck", "--url", "http://127.0.0.1:8787/healthz"]
+            httpGet:
+              path: /healthz
+              port: http
+              scheme: HTTP
             initialDelaySeconds: 2
             periodSeconds: 5
             timeoutSeconds: 5
           livenessProbe:
-            exec:
-              command: ["agentsandbox", "healthcheck", "--url", "http://127.0.0.1:8787/healthz"]
+            httpGet:
+              path: /healthz
+              port: http
+              scheme: HTTP
             initialDelaySeconds: 5
             periodSeconds: 10
             timeoutSeconds: 5
