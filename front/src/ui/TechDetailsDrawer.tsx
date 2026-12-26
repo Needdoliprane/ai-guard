@@ -5,6 +5,7 @@ import { Button } from "./Button.tsx";
 import { useToast } from "./Toast.tsx";
 import { useI18n } from "../i18n/index.tsx";
 import { cn } from "./cn.ts";
+import { createPortal } from "react-dom";
 
 export interface TechDetailEntry {
   label: string;
@@ -79,6 +80,7 @@ export function TechDetailsButton({
   title,
   subtitle,
   entries,
+  detached = false,
   rawJson,
   label,
   className,
@@ -86,11 +88,18 @@ export function TechDetailsButton({
   title?: string;
   subtitle?: string;
   entries: TechDetailEntry[];
+  detached?: boolean;
   rawJson?: unknown;
   label?: string;
   className?: string;
 }) {
   const [open, setOpen] = useState(false);
+  // A row can move when the next page snapshot arrives. Moving an open
+  // dialog with it would silently remove the dialog from the top layer.
+  const place = (drawer: React.ReactElement) =>
+    open && detached && typeof document !== "undefined" && document.body?.nodeType === 1
+      ? createPortal(drawer, document.body)
+      : drawer;
   const { t } = useI18n();
   const filtered = entries.filter((e) => e.value.trim().length > 0);
 
@@ -109,7 +118,7 @@ export function TechDetailsButton({
         <ChevronRight className="h-3.5 w-3.5 text-[var(--ink-muted)]" aria-hidden="true" />
       </button>
 
-      <NativeDialog
+      {place(<NativeDialog
         open={open}
         onClose={() => setOpen(false)}
         variant="drawer"
@@ -157,7 +166,7 @@ export function TechDetailsButton({
             </div>
           ) : null}
         </div>
-      </NativeDialog>
+      </NativeDialog>)}
     </>
   );
 }

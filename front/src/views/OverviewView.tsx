@@ -287,6 +287,16 @@ export function OverviewView({
     ? Object.values(attentionSec.by_kind).reduce((sum, count) => sum + BigInt(count), 0n)
     : 0n;
 
+  // One subject can account for several facts in this response.
+  const subjectNumbers = useMemo(() => {
+    const ordinals = new Map<string, number>();
+    return attentionSec?.items.map((item) => {
+      const key = `${item.subject_kind}:${item.subject_id}`;
+      if (!ordinals.has(key)) ordinals.set(key, ordinals.size + 1);
+      return ordinals.get(key);
+    });
+  }, [attentionSec]);
+
   const totalResources = useMemo(() => {
     if (!resourcesSec) return null;
     return Object.values(resourcesSec.by_kind).reduce((acc, v) => acc + BigInt(v), 0n);
@@ -728,7 +738,7 @@ export function OverviewView({
                         <time dateTime={partialSummary.oldest_counted_at}>
                           {new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", {
                             dateStyle: "medium",
-                            timeStyle: "short",
+                            timeStyle: "long",
                           }).format(new Date(partialSummary.oldest_counted_at))}
                         </time>
                       </p>
@@ -761,7 +771,7 @@ export function OverviewView({
               <time dateTime={trends.evaluated_at}>
                 {new Intl.DateTimeFormat(locale === "fr" ? "fr-FR" : "en-US", {
                   dateStyle: "medium",
-                  timeStyle: "short",
+                  timeStyle: "long",
                 }).format(new Date(trends.evaluated_at))}
               </time>
               <TechDetailsButton
@@ -874,7 +884,7 @@ export function OverviewView({
                       <div className="min-w-0">
                         <p className="font-medium text-[var(--ink)]">{humanAttentionKind(item.kind, locale)}</p>
                         <p className="text-[var(--ink-muted)]">
-                          {item.subject_kind === "worker" ? "Worker" : "Broker"} #{i + 1}
+                          {item.subject_kind === "worker" ? "Worker" : "Broker"} #{subjectNumbers?.[i]}
                         </p>
                       </div>
                       <div className="flex items-center gap-2 shrink-0">

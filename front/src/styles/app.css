@@ -242,6 +242,29 @@ dialog::backdrop {
   .ag-table-stack thead {
     display: none;
   }
+  .ag-table-stack thead.ag-measure-head {
+    display: block;
+  }
+  .ag-table-stack .ag-measure-head tr {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.375rem;
+  }
+  .ag-table-stack .ag-measure-head th:not(.ag-measure-sort) {
+    display: none;
+  }
+  .ag-table-stack .ag-measure-sort {
+    position: static;
+    background: transparent;
+    border: 0;
+    padding: 0;
+  }
+  .ag-table-stack .ag-measure-sort button {
+    min-block-size: 2.25rem;
+    padding-inline: 0.625rem;
+    border: 1px solid var(--border-strong);
+    border-radius: 0.5rem;
+  }
   .ag-table-stack,
   .ag-table-stack tbody,
   .ag-table-stack tr,
